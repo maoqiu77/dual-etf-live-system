@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, date
 import hashlib
 import hmac
+import math
 import re
 import time
 from urllib.parse import quote_plus
@@ -12,7 +13,7 @@ import requests
 
 from .calendar_utils import ExecutionWindow
 from .config import AppConfig, NotificationConfig
-from .portfolio import PortfolioPlan
+from .portfolio import OrderInstruction, PortfolioPlan
 from .strategy_drawdown import DrawdownStrategyResult
 from .strategy_ibs import IbsStrategyResult
 
@@ -66,8 +67,63 @@ def _cards(title: str, color: str, blocks: list[str], footer_note: str | None = 
                  {'msgtype': 'markdown', 'markdown': {'title': title, 'text': text}})
 
 
-def _orders(plan: PortfolioPlan, cfg: AppConfig, window: ExecutionWindow,
-            tonight: bool, mode: str) -> str:
+def _sleeve_weights(ticker: str, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
+                    cfg: AppConfig, idx: int = -1) -> tuple[float, float]:
+    p = cfg.portfolio
+    w_ibs = p.ibs_sleeve_weight * float(ibs.weights[ticker].iloc[idx]) if ticker in ibs.weights.columns else 0.0
+    w_dd = p.drawdown_sleeve_weight * float(dd.weights[ticker].iloc[idx]) if ticker in dd.weights.columns else 0.0
+    return w_ibs, w_dd
+
+
+def _split_shares(total: int, w1: float, w2: float) -> tuple[int, int]:
+    if total <= 0 or w1 + w2 <= 0:
+        return 0, 0
+    s1 = min(max(int(math.floor(total * w1 / (w1 + w2) + 0.5)), 0), total)
+    return s1, total - s1
+
+
+def _order_attribution(o: OrderInstruction, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
+                       cfg: AppConfig) -> str:
+    if o.ticker == 'SGOV':
+        source = '闲置现金管理'
+    else:
+        w1_curr, w2_curr = _sleeve_weights(o.ticker, ibs, dd, cfg, -1)
+        w1_prev, w2_prev = _sleeve_weights(o.ticker, ibs, dd, cfg, -2)
+        qty = abs(o.delta_shares)
+        if o.action == 'BUY':
+            if o.baseline_shares == 0:
+                a1, a2 = w1_curr, w2_curr
+            else:
+                d1, d2 = max(0.0, w1_curr - w1_prev), max(0.0, w2_curr - w2_prev)
+                a1, a2 = (d1, d2) if d1 + d2 > 1e-12 else (w1_curr, w2_curr)
+        else:
+            if o.target_shares == 0:
+                a1, a2 = (w1_prev, w2_prev) if w1_prev + w2_prev > 1e-12 else (0.0, 0.0)
+            else:
+                d1, d2 = max(0.0, w1_prev - w1_curr), max(0.0, w2_prev - w2_curr)
+                a1, a2 = (d1, d2) if d1 + d2 > 1e-12 else (
+                    (w1_curr, w2_curr) if w1_curr + w2_curr > 1e-12 else (w1_prev, w2_prev))
+        if a1 > 1e-12 and a2 > 1e-12:
+            s1, s2 = _split_shares(qty, a1, a2)
+            source = f'来自策略一 {s1} 股，策略二 {s2} 股' if (s1 > 0 and s2 > 0) else '来自策略一、策略二合并'
+        elif a1 > 1e-12:
+            source = '来自策略一'
+        elif a2 > 1e-12:
+            source = '来自策略二'
+        else:
+            source = ''
+    parts = []
+    if o.action == 'SELL' and o.target_shares == 0:
+        parts.append('全部清仓')
+    if source:
+        parts.append(source)
+    if o.baseline_shares > 0 and o.target_shares > 0:
+        parts.append(f'目标共 {o.target_shares} 股')
+    return f'（{"，".join(parts)}）' if parts else ''
+
+
+def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
+            cfg: AppConfig, window: ExecutionWindow, tonight: bool, mode: str) -> str:
     when = '今晚' if tonight else f'{window.execution_date:%m-%d}（{window.weekday_cn}）'
     season = '夏令时' if window.is_dst else '冬令时'
     baseline = ('对比实际持仓' if plan.baseline_source == 'actual_shares'
@@ -92,10 +148,9 @@ def _orders(plan: PortfolioPlan, cfg: AppConfig, window: ExecutionWindow,
             note = '（微小漂移忽略）' if o.noise_filtered else ''
             holds.append(f'{o.ticker} {o.baseline_shares} 股{note}')
             continue
-        side = '🔴 卖出 (SELL)' if o.action == 'SELL' else '🟢 买入 (BUY)'
-        note = f'{o.note}，' if o.action == 'SELL' else ''
-        rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**'
-                    f'（{note}目标共 {o.target_shares} 股 · 约 ${o.delta_usd:,.0f}）')
+        side = '🔴 卖出' if o.action == 'SELL' else '🟢 买入'
+        attr = _order_attribution(o, ibs, dd, cfg)
+        rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**{attr}')
         rows.append(f"  <font color='grey'>昨收 ${o.raw_close:.2f} · 限价示例 "
                     f'${o.limit_price_low:.2f}–${o.limit_price_high:.2f}</font>')
     if holds:
@@ -115,13 +170,62 @@ def _orders(plan: PortfolioPlan, cfg: AppConfig, window: ExecutionWindow,
     return '\n'.join(rows)
 
 
-def _allocation(plan: PortfolioPlan) -> str:
+def _dd_defense_context(dd: DrawdownStrategyResult) -> str:
+    r = dd.diagnostics
+    state = '处于防御状态' if r.code == 'DRAWDOWN_ACUTE' else f'处于修复期（转稳 {r.calm_streak}/5 天）'
+    held = '、'.join(f'{s} {h.weight:.0%}' for s, h in r.candidates.items() if h.weight > 0)
+    haven = f'避险仓配置 {held}' if held else '避险仓暂未入选'
+    parts = [f'目前大盘风险 {r.stress_score}/5 {state}', haven]
+    b = r.bounce
+    if b.force_exit_exec_date:
+        parts.append(f'超卖反弹已是第 {b.hold_days+1}/4 天、最晚 {b.force_exit_exec_date:%m-%d} 结束')
+    return '，'.join(parts)
+
+
+def _allocation(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult, cfg: AppConfig) -> str:
     rows = [f'**💰 目标资金分布**（资金 ${plan.capital_usd:,.0f} · 缓冲 {plan.cash_buffer:.1%}）']
-    for o in plan.targets.values():
-        if o.target_shares > 0 or o.target_weight > 0:
-            rows.append(f'- **{o.ticker}**：{o.target_shares} 股（约 ${o.target_shares * o.raw_close:,.0f}，'
-                        f'策略权重 {o.target_weight:.1%}）')
-    rows.append(f'- **美元现金**：${plan.cash_dollars:,.0f}（占 {plan.cash_weight_pct:.1f}%，含缓冲及取整余款）')
+    r = dd.diagnostics
+    held_items = [o for o in plan.targets.values() if o.target_shares > 0 or o.target_weight > 0]
+    held_items.sort(key=lambda o: (o.ticker == 'SGOV', o.ticker))
+    for o in held_items:
+        amt = o.target_shares * o.raw_close
+        head = f'- **{o.ticker} {o.target_shares} 股**（权重 {o.target_weight:.1%}，约 ${amt:,.0f}）：'
+        if o.ticker == 'SGOV':
+            detail = '闲置现金管理。'
+        else:
+            w1, w2 = _sleeve_weights(o.ticker, ibs, dd, cfg, -1)
+            if w1 > 1e-12 and w2 > 1e-12:
+                if r.code == 'NORMAL_BULL':
+                    detail = f'由两部分合并而成——策略一（短线反转）{w1:.1%} + 策略二（正常底仓）{w2:.1%}。'
+                else:
+                    detail = (f'由两部分合并而成——策略一（短线反转）{w1:.1%} + '
+                              f'策略二（防御期超卖反弹）{w2:.1%}（{_dd_defense_context(dd)}）。')
+            elif w1 > 1e-12:
+                detail = '来自策略一（短线反转）。'
+            elif w2 > 1e-12:
+                if o.ticker == 'SPY':
+                    if r.code == 'NORMAL_BULL':
+                        detail = '来自策略二（全周期防御 · 正常底仓）。'
+                    else:
+                        detail = f'来自策略二（防御期超卖反弹，{_dd_defense_context(dd)}）。'
+                else:
+                    detail = '来自策略二（防御期避险仓）。'
+            else:
+                detail = '策略配置。'
+        rows.append(head + detail)
+    ibs_idle = cfg.portfolio.ibs_sleeve_weight * max(0.0, 1.0 - float(ibs.weights.iloc[-1].sum())) > 1e-9
+    dd_idle = cfg.portfolio.drawdown_sleeve_weight * max(0.0, 1.0 - float(dd.weights.iloc[-1].sum())) > 1e-9
+    if plan.enable_sgov:
+        cash_note = '预留缓冲及整股取整余款（其余闲置现金已配 SGOV）。'
+    elif ibs_idle and dd_idle:
+        cash_note = '留给策略一短线机会、策略二避险仓/后续调仓的预留预算及整股取整余款。'
+    elif dd_idle:
+        cash_note = '留给策略二避险仓/后续调仓的预留预算及整股取整余款。'
+    elif ibs_idle:
+        cash_note = '留给策略一短线反转后续进场的预留预算及整股取整余款。'
+    else:
+        cash_note = '预留缓冲及整股取整余款。'
+    rows.append(f'- **剩余现金约 ${plan.cash_dollars:,.0f}**（{plan.cash_weight_pct:.1f}%）：{cash_note}')
     return '\n'.join(rows)
 
 
@@ -168,14 +272,13 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
         title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
-    blocks = [_orders(plan, cfg, window, tonight, mode)]
+    blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode)]
     if mode == 'morning_digest':
-        blocks.extend([_allocation(plan), _strategy_summary(ibs, dd, cfg)])
+        blocks.extend([_allocation(plan, ibs, dd, cfg), _strategy_summary(ibs, dd, cfg)])
     if plan.baseline_source == 'actual_shares':
-        footer = ('仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后更新实仓，'
-                  '或在持仓对齐后改回 actual_shares: null，免逐笔记账。')
+        footer = '仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后请确认云端已更新 config.yaml 实际持仓。'
     else:
-        footer = '仅作手动下单参考，下单前请核对嘉信实际股数与实时盘口，按「目标共 X 股」核对差额。'
+        footer = '仅作手动下单参考，下单前请核对嘉信实际股数与实时盘口；如有偏离请更新云端 config.yaml 实际持仓。'
     return _cards(f'{title}（{plan.signal_date}）', 'red' if plan.has_trade_action else 'green', blocks, footer)
 
 

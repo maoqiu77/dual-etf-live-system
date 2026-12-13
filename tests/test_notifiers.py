@@ -49,9 +49,13 @@ def test_signal_card_contents():
     elements = cards.feishu['card']['elements']
     assert [el['tag'] for el in elements] == ['markdown','hr','markdown','hr','markdown','note']
     orders, allocation, summary = [el['content'] for el in elements if el['tag']=='markdown']
-    assert orders.index('先等所有卖单成交') < orders.index('卖出 (SELL)') < orders.index('买入 (BUY)')
-    assert '|' not in orders and '目标共 0 股' in orders
+    assert orders.index('先等所有卖单成交') < orders.index('卖出 SHY') < orders.index('买入 QQQ')
+    assert '|' not in orders and '全部清仓' in orders
+    assert '来自策略一）' in orders and '来自策略一 92 股，策略二 37 股' in orders
     assert 'SHY' not in allocation and 'GLD' not in allocation and 'SPY' in allocation
+    assert '来自策略一（短线反转）。' in allocation
+    assert '由两部分合并而成——策略一（短线反转）25.0% + 策略二（防御期超卖反弹）10.0%' in allocation
+    assert '剩余现金约' in allocation
     lines = summary.splitlines()
     assert len(lines) == 5 and max(map(len, lines)) <= 50
     assert lines[0] == '**📊 策略状态速览**'
@@ -60,15 +64,15 @@ def test_signal_card_contents():
     for jargon in ('DRAWDOWN_ACUTE','急性承压','退出冷静','反弹子仓','重平衡'):
         assert jargon not in summary
     footer = elements[-1]['elements'][0]['content']
-    assert '成交后' in footer and '核对嘉信持仓' in footer
+    assert '成交后' in footer and '核对嘉信持仓' in footer and 'config.yaml' in footer
     ding = cards.dingtalk['markdown']['text']
     preview = n.render_dry_run_preview(cards.title,cards.feishu,cards.dingtalk)
     assert '<font' in orders and '<font' not in ding and '</font>' not in ding
     assert '<font' not in preview and preview.count(footer)==2
     for body in (str(cards.feishu),ding):
-        for value in ('买入 (BUY)','卖出 (SELL)','昨收','限价示例','短线反转','全周期防御',
+        for value in ('🟢 买入','🔴 卖出','昨收','限价示例','短线反转','全周期防御',
                       '大盘走弱','风险','避险仓','再检查','超卖反弹','临时买 SPY','12-18','非清仓',
-                      '22:31–22:33','卖一','买一','美元现金',footer):
+                      '22:31–22:33','卖一','买一','剩余现金约',footer):
             assert value in body
     weekend = signal(True,NOW.replace(day=12))
     assert '下个开盘' in weekend.title and '12-14（周一）' in str(weekend.feishu)
@@ -85,10 +89,10 @@ def test_pre_open_alert_minimal_card():
     footer = elements[-1]['elements'][0]['content']
     assert '核对嘉信' in footer
     for body in (str(cards.feishu), cards.dingtalk['markdown']['text']):
-        assert body.index('先等所有卖单成交') < body.index('卖出 (SELL)') < body.index('买入 (BUY)')
-        for value in ('22:31–22:33', '限价示例', '实时卖一价', '实时买一价', footer):
+        assert body.index('先等所有卖单成交') < body.index('🔴 卖出') < body.index('🟢 买入')
+        for value in ('22:31–22:33', '限价示例', '实时卖一价', '实时买一价', '来自策略一', footer):
             assert value in body
-        for hidden in ('目标资金分布', '美元现金', '策略状态速览', '短线反转', '全周期防御',
+        for hidden in ('目标资金分布', '剩余现金约', '策略状态速览', '短线反转', '全周期防御',
                        '避险仓', '超卖反弹', '保持不动', '继续持有'):
             assert hidden not in body
 
@@ -99,7 +103,7 @@ def test_pre_open_alert_minimal_card():
     assert plan.targets['SPY'].action == 'HOLD'
     mixed = n.build_signal_cards(plan, ibs, dd, cfg, get_execution_window(NOW.date()), NOW, 'pre_open_alert')
     for body in (str(mixed.feishu), mixed.dingtalk['markdown']['text']):
-        assert '卖出 (SELL) QQQ' in body and 'SPY' not in body and '保持不动' not in body
+        assert '🔴 卖出 QQQ' in body and 'SPY' not in body and '保持不动' not in body
 
     quiet = signal(False, mode='pre_open_alert')
     for body in (str(quiet.feishu), quiet.dingtalk['markdown']['text']):
@@ -117,7 +121,26 @@ def test_hold_and_cash_wording():
     assert '保持美元现金观望' in first_block(100.,{'SPY':0})
     mixed = first_block(30000.,{'SPY':146,'QQQ':2})
     assert '保持不动' in mixed and 'SPY 146 股（微小漂移忽略）' in mixed
-    assert '卖出 (SELL) QQQ' in mixed and '买入 (BUY)' not in mixed
+    assert '🔴 卖出 QQQ' in mixed and '🟢 买入' not in mixed
+
+
+def test_strategy_attribution_split_and_partial_adjustments():
+    assert n._split_shares(3, 0.25, 0.217) == (2, 1)
+    assert n._split_shares(129, 0.25, 0.10) == (92, 37)
+    data = bundle(True)
+    ibs, dd = run_ibs_strategy(data), run_drawdown_strategy(data)
+    cfg = AppConfig(PortfolioConfig(6000.), actual_shares={'SPY': 2, 'QQQ': 2})
+    # Force a partial sell from strategy 2 only while strategy 1 stays constant.
+    ibs_adj = type(ibs)(ibs.weights.copy(), ibs.diagnostics, ibs.signals)
+    dd_adj = type(dd)(dd.weights.copy(), dd.regime, dd.haven, dd.bounce, dd.diagnostics)
+    ibs_adj.weights.iloc[-2:, ibs_adj.weights.columns.get_loc('SPY')] = 0.5
+    ibs_adj.weights.iloc[-2:, ibs_adj.weights.columns.get_loc('QQQ')] = 0.5
+    dd_adj.weights.iloc[-2, dd_adj.weights.columns.get_loc('SPY')] = 0.5
+    dd_adj.weights.iloc[-1, dd_adj.weights.columns.get_loc('SPY')] = 0.0
+    plan = build_portfolio_plan(data, ibs_adj, dd_adj, AppConfig(PortfolioConfig(6000.), actual_shares={'SPY': 30, 'QQQ': 18}))
+    card = n.build_signal_cards(plan, ibs_adj, dd_adj, cfg, get_execution_window(NOW.date()), NOW, 'morning_digest')
+    orders_text = card.feishu['card']['elements'][0]['content']
+    assert '🔴 卖出 SPY' in orders_text and '来自策略二，目标共' in orders_text
 
 
 def test_error_and_connectivity_cards():

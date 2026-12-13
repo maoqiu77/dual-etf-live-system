@@ -136,7 +136,7 @@ def test_pre_open_silence_trade_and_preview(app):
     send.assert_not_called()
     assert cli.main(args)==0
     send.assert_called_once()
-    assert 'BUY' in str(send.call_args.args[0])
+    assert '买入 SPY' in str(send.call_args.args[0])
 
 
 def test_holiday_and_replay_guard(app, monkeypatch):

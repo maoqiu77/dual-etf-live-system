@@ -4,12 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime, date
 import hashlib
 import hmac
+import re
 import time
 from urllib.parse import quote_plus
 
 import requests
 
-from .calendar_utils import ExecutionWindow, format_execution_hint_cn
+from .calendar_utils import ExecutionWindow
 from .config import AppConfig, NotificationConfig
 from .portfolio import PortfolioPlan
 from .strategy_drawdown import DrawdownStrategyResult
@@ -43,70 +44,132 @@ class Cards:
     dingtalk: dict
 
 
-def _cards(title: str, color: str, blocks: list[str]) -> Cards:
+def _plain_markdown(text: str) -> str:
+    return re.sub(r"<font color='(?:red|grey)'>|</font>", '', text)
+
+
+def _cards(title: str, color: str, blocks: list[str], footer_note: str | None = None) -> Cards:
     elements = []
     for block in blocks:
         if elements:
-            elements.append({'tag':'hr'})
-        elements.append({'tag':'markdown','content':block})
-    card = {'header':{'title':{'tag':'plain_text','content':title},'template':color},
-            'config':{'wide_screen_mode':True}, 'elements':elements}
-    text = '### ' + title + '\n\n' + '\n\n'.join(b.replace('\n','  \n') for b in blocks)
-    return Cards(title, {'msg_type':'interactive','card':card},
-                 {'msgtype':'markdown','markdown':{'title':title,'text':text}})
+            elements.append({'tag': 'hr'})
+        elements.append({'tag': 'markdown', 'content': block})
+    if footer_note:
+        elements.append({'tag': 'note', 'elements': [{'tag': 'plain_text', 'content': footer_note}]})
+    card = {'header': {'title': {'tag': 'plain_text', 'content': title}, 'template': color},
+            'config': {'wide_screen_mode': True}, 'elements': elements}
+    text = '### ' + title + '\n\n' + '\n\n'.join(
+        _plain_markdown(block).replace('\n', '  \n') for block in blocks)
+    if footer_note:
+        text += '\n\n' + footer_note
+    return Cards(title, {'msg_type': 'interactive', 'card': card},
+                 {'msgtype': 'markdown', 'markdown': {'title': title, 'text': text}})
+
+
+def _orders(plan: PortfolioPlan, cfg: AppConfig, window: ExecutionWindow,
+            tonight: bool, mode: str) -> str:
+    when = '今晚' if tonight else f'{window.execution_date:%m-%d}（{window.weekday_cn}）'
+    season = '夏令时' if window.is_dst else '冬令时'
+    baseline = ('对比实际持仓' if plan.baseline_source == 'actual_shares'
+                else f'对比 {plan.prev_signal_date} 理论目标（非实仓）')
+    label = '晨报' if mode == 'morning_digest' else '盘前提醒'
+    rows = []
+    if plan.has_trade_action:
+        rows.append(f'⏰ **{when} {window.recommended_window_bjt_str} 下单**')
+        rows.append(f"<font color='grey'>北京时间 · {window.open_bjt_str} 开盘（{season}）</font>")
+    rows.append(f"<font color='grey'>{label} · {baseline}</font>")
+    if plan.has_both_sell_and_buy:
+        rows.append("<font color='red'>**⚠️ 先等所有卖单成交，再挂买单**</font>")
+    holds = []
+    for o in plan.orders:
+        if o.action == 'HOLD':
+            # A filtered rebalance leaves the baseline holding unchanged.
+            note = '（微小漂移忽略）' if o.noise_filtered else ''
+            holds.append(f'{o.ticker} {o.baseline_shares} 股{note}')
+            continue
+        side = '🔴 卖出 (SELL)' if o.action == 'SELL' else '🟢 买入 (BUY)'
+        note = f'{o.note}，' if o.action == 'SELL' else ''
+        rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**'
+                    f'（{note}目标共 {o.target_shares} 股 · 约 ${o.delta_usd:,.0f}）')
+        rows.append(f"  <font color='grey'>昨收 ${o.raw_close:.2f} · 限价示例 "
+                    f'${o.limit_price_low:.2f}–${o.limit_price_high:.2f}</font>')
+    if holds:
+        prefix = '⚪ **保持不动**：' if plan.has_trade_action else '✅ **本次无买卖指令**，继续持有：'
+        rows.append(prefix + '、'.join(holds))
+    elif not plan.has_trade_action:
+        rows.append('✅ **本次无买卖指令**，保持美元现金观望')
+    if plan.has_trade_action:
+        e = cfg.execution
+        offset = f'{e.limit_offset_low_pct:.2%}–{e.limit_offset_high_pct:.2%}'
+        rules = []
+        if any(o.action == 'BUY' for o in plan.orders):
+            rules.append(f'买单按实时卖一价上浮 {offset}')
+        if any(o.action == 'SELL' for o in plan.orders):
+            rules.append(f'卖单按实时买一价下浮 {offset}')
+        rows.append('💡 嘉信选 **Limit（限价）+ Day（当日）**：' + '，'.join(rules))
+    return '\n'.join(rows)
+
+
+def _allocation(plan: PortfolioPlan) -> str:
+    rows = [f'**💰 目标资金分布**（资金 ${plan.capital_usd:,.0f} · 缓冲 {plan.cash_buffer:.1%}）']
+    for o in plan.targets.values():
+        if o.target_shares > 0 or o.target_weight > 0:
+            rows.append(f'- **{o.ticker}**：{o.target_shares} 股（约 ${o.target_shares * o.raw_close:,.0f}，'
+                        f'策略权重 {o.target_weight:.1%}）')
+    rows.append(f'- **美元现金**：${plan.cash_dollars:,.0f}（占 {plan.cash_weight_pct:.1f}%，含缓冲及取整余款）')
+    return '\n'.join(rows)
+
+
+def _strategy_summary(ibs: IbsStrategyResult, dd: DrawdownStrategyResult, cfg: AppConfig) -> str:
+    slots = ibs.diagnostics
+    if all(d.prev_held and d.curr_held for d in slots.values()):
+        short = '策略持有 SPY、QQQ，暂未到卖点'
+    elif all(not d.prev_held and not d.curr_held for d in slots.values()):
+        short = 'SPY、QQQ 均空仓，暂未到买点'
+    else:
+        states = {(False, True): '低位触发买入', (True, False): '高位触发卖出',
+                  (True, True): '继续持有', (False, False): '空仓观望'}
+        short = '；'.join(f'{s} {states[d.prev_held, d.curr_held]}' for s, d in slots.items())
+    lines = ['**📊 策略状态速览**', f'- **短线反转**：{short}']
+    r = dd.diagnostics
+    risk = f'风险 {r.stress_score}/5'
+    if r.code == 'NORMAL_BULL':
+        lines.append(f'- **全周期防御**：🟢 大盘正常（{risk}），该策略全配 SPY')
+        return '\n'.join(lines)
+
+    if r.code == 'DRAWDOWN_ACUTE':
+        defense = f'🔴 大盘走弱（{risk}），已开启防御'
+    else:
+        defense = f'🟠 大盘修复中（{risk}），继续防御'
+    if r.calm_streak or r.code == 'DRAWDOWN_REPAIR':
+        defense += f'（转稳 {r.calm_streak}/5 天）'
+    lines.append(f'- **全周期防御**：{defense}')
+
+    held = '、'.join(f'{s} {h.weight:.0%}' for s, h in r.candidates.items() if h.weight > 0)
+    haven = f'配置 {held}' if held else '暂未买美债或黄金'
+    lines.append(f'- **避险仓**：{haven}，{r.next_rebal_date:%m-%d} 再检查')
+    b = r.bounce
+    if b.force_exit_signal_date:
+        bounce = f'临时买 SPY（第 {b.hold_days+1}/4 天），最晚 {b.force_exit_exec_date:%m-%d} 结束，非清仓'
+    else:
+        bounce = '暂未触发，等待恐慌急跌机会'
+    lines.append(f'- **超卖反弹**：{bounce}')
+    return '\n'.join(lines)
 
 
 def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
                        cfg: AppConfig, window: ExecutionWindow, now_bjt: datetime, mode: str) -> Cards:
-    title = '✅【今日无操作】双策略状态简报'
+    tonight = window.execution_date == now_bjt.date()
+    title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
-        when = '今晚' if window.execution_date == now_bjt.date() else '下个交易日'
-        title = f'🚨【{when}开盘需操作】双策略信号'
-    title += f'（美股收盘日 {plan.signal_date}）'
-    label = '早间全量日报' if mode == 'morning_digest' else '盘前操作提醒'
-    timing = f'**① {label} · {window.execution_date}**\n' + format_execution_hint_cn(window, now_bjt)
-    baseline = ('实际持仓 actual_shares（未列视为 0）' if plan.baseline_source == 'actual_shares'
-                else f'{plan.prev_signal_date} 理论目标，非实仓')
-    rows = [f'**② 嘉信合并净单** · 对比{baseline}']
-    if plan.has_both_sell_and_buy:
-        rows.append('**⚠️ 操作顺序：先执行所有 SELL 卖单，确认成交后再挂 BUY 买单**')
-    rows.append('标的 | 指令 | 净变动股数 | 目标总股数 | 昨收参考价 | 下单建议（限价区间）')
-    for o in plan.orders:
-        qty = '0' if o.action == 'HOLD' else f'{o.delta_shares:+d}'
-        rows.append(f'**{o.ticker} | {o.action} | {qty}** | {o.target_shares} | ${o.raw_close:.2f} | {o.order_hint}')
-    if not plan.orders:
-        rows.append('全部保持 USD 现金观望')
-    rows.append('核对实际持仓、未成交单与可用资金；按开盘实时盘口重算，勿照抄昨收。')
-    p = cfg.portfolio
-    lines = [f'**③ S1_IBS（{p.ibs_sleeve_weight:.0%}）**']
-    for s, d in ibs.diagnostics.items():
-        hit = '<0.20' if d.entry_signal else '>0.80' if d.exit_signal else '中性'
-        lines.append(f'{s} IBS {d.ibs:.4f}（{hit}）· {d.status_cn} · 组合 {p.ibs_sleeve_weight*d.sleeve_weight:.1%}')
-    r = dd.diagnostics
-    regime = {'NORMAL_BULL':'正常','DRAWDOWN_ACUTE':'急性承压','DRAWDOWN_REPAIR':'修复观察'}[r.code]
-    lines += [f'**Flagship_LO（{p.drawdown_sleeve_weight:.0%}）· {r.code} {regime}**',
-              f'压力 {r.stress_score}/5 · 退出冷静 {r.calm_streak}/5 · C1–C5 '+''.join('●' if v else '○' for v in r.factors),
-              f'SPY 回撤 {r.dd252:.2%} · VIX {r.vix:.2f} · 行业广度 50/200 日 {r.breadth50:.0%}/{r.breadth200:.0%}']
-    countdown = (f'距重平衡 {r.days_until_next_rebal} 个交易日（{r.next_rebal_date}）'
-                 if r.next_rebal_date else '未启动，进入下跌体制当日重平衡')
-    lines.append('**引擎 A · 避险（10 日计数）** '+countdown)
-    for s, h in r.candidates.items():
-        lines.append(f'{s} {"合格" if h.eligible else "不合格"} · 63 日超额 {h.excess:+.2%} · 子仓 {h.weight:.1%}')
-    b = r.bounce
-    lines.append(f'**引擎 B · SPY 反弹** 子仓 {b.weight:.1%}\nRSI(2) {b.rsi2:.2f} · IBS {b.ibs:.4f} · '
-                 f'VIX 拉伸 {b.stretch:.3f}× · {"高于" if b.above_sma5 else "未高于"} SMA5')
-    if b.force_exit_signal_date:
-        lines.append(f'下一开盘进入第 {b.hold_days+1}/4 日；若未提前退出，{b.force_exit_signal_date} 收盘满 4 日，'
-                     f'{b.force_exit_exec_date} 开盘强平该子仓，以合并净单为准。')
-    allocation = [f'**④ 资金 ${plan.capital_usd:,.2f} · 缓冲 {plan.cash_buffer:.1%}**', '策略权重 → 整股目标市值']
-    allocation += [f'{o.ticker} {o.target_weight:.2%} → ${o.target_shares*o.raw_close:,.2f}' for o in plan.targets.values()]
-    allocation.append(f'USD 现金（含缓冲和取整余额）{plan.cash_weight_pct:.2f}% · ${plan.cash_dollars:,.2f}')
-    return _cards(title, 'red' if plan.has_trade_action else 'green',
-                  [timing, '\n'.join(rows), '\n'.join(lines), '\n'.join(allocation)])
+        title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
+    blocks = [_orders(plan, cfg, window, tonight, mode), _allocation(plan), _strategy_summary(ibs, dd, cfg)]
+    return _cards(f'{title}（{plan.signal_date}）', 'red' if plan.has_trade_action else 'green', blocks,
+                  '仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后请更新 config.yaml 实际持仓。')
 
 
 def build_error_cards(expected: date, details: dict[str,str]) -> Cards:
-    return _cards('⚠️【数据异常·切勿盲目下单】行情核验失败', 'yellow', [
+    return _cards('⚠️【数据异常·切勿盲目下单】双策略行情核验失败', 'yellow', [
         f'双策略监控 · 期望 NYSE 收盘日 {expected}，已阻断交易指令。',
         '\n'.join(f'{s}：{detail}' for s, detail in details.items()),
         '**严禁基于旧数据盲目下单，请人工检查 Yahoo Finance 行情与嘉信盘口。**'])
@@ -115,7 +178,7 @@ def build_error_cards(expected: date, details: dict[str,str]) -> Cards:
 def build_test_cards(cfg: AppConfig, now_bjt: datetime) -> Cards:
     p, n = cfg.portfolio, cfg.notifications
     channels = ' '.join(name for name,url in [('飞书',n.feishu_webhook_url),('钉钉',n.dingtalk_webhook_url)] if url)
-    return _cards('🔔【推送连通性测试成功】双策略实盘监控系统','blue', [
+    return _cards('🔔 推送连通性测试成功 · 双策略监控','blue', [
         f'{now_bjt:%Y-%m-%d %H:%M:%S} BJT · 渠道：{channels or "未配置"}',
         f'配置资金 ${p.capital_usd:,.2f} · S1_IBS {p.ibs_sleeve_weight:.0%} · Flagship_LO {p.drawdown_sleeve_weight:.0%} · '
         f'SGOV {"开" if cfg.cash_management.enable_sgov else "关"}',
@@ -124,7 +187,15 @@ def build_test_cards(cfg: AppConfig, now_bjt: datetime) -> Cards:
 
 def render_dry_run_preview(title: str, feishu_payload: dict, dingtalk_payload: dict, extra_banner='') -> str:
     card = feishu_payload['card']
-    body = '\n'.join(el.get('content','─'*32) for el in card['elements'])
+    lines = []
+    for el in card['elements']:
+        if el['tag'] == 'note':
+            lines.extend(item['content'] for item in el['elements'])
+        elif el['tag'] == 'hr':
+            lines.append('─' * 32)
+        else:
+            lines.append(_plain_markdown(el['content']))
+    body = '\n'.join(lines)
     return (f'{extra_banner}\n━━ 飞书 Interactive Card · {card["header"]["template"]} ━━\n{title}\n{body}'
             f'\n\n━━ 钉钉 Markdown ━━\n{dingtalk_payload["markdown"]["text"]}')
 

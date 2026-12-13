@@ -46,13 +46,50 @@ def test_signal_card_contents():
     assert cards.feishu['msg_type']=='interactive' and cards.dingtalk['msgtype']=='markdown'
     assert cards.feishu['card']['header']['template']=='red'
     assert '今晚开盘需操作' in cards.title
-    for body in (cards.feishu,cards.dingtalk):
-        for value in ('先执行所有 SELL','下单建议','目标总股数','净变动股数','S1_IBS','Flagship_LO',
-                      'DRAWDOWN_ACUTE','满 4 日','2026-12-17','2026-12-18','距重平衡 11',
-                      '22:31–22:33','卖一','买一','压力','退出冷静','USD 现金'):
-            assert value in str(body)
-    assert '下个交易日' in signal(True,NOW.replace(day=12)).title
-    assert signal(False).feishu['card']['header']['template']=='green'
+    elements = cards.feishu['card']['elements']
+    assert [el['tag'] for el in elements] == ['markdown','hr','markdown','hr','markdown','note']
+    orders, allocation, summary = [el['content'] for el in elements if el['tag']=='markdown']
+    assert orders.index('先等所有卖单成交') < orders.index('卖出 (SELL)') < orders.index('买入 (BUY)')
+    assert '|' not in orders and '目标共 0 股' in orders
+    assert 'SHY' not in allocation and 'GLD' not in allocation and 'SPY' in allocation
+    lines = summary.splitlines()
+    assert len(lines) == 5 and max(map(len, lines)) <= 50
+    assert lines[0] == '**📊 策略状态速览**'
+    for line, label in zip(lines[1:], ('短线反转','全周期防御','避险仓','超卖反弹'), strict=True):
+        assert line.startswith(f'- **{label}**：')
+    for jargon in ('DRAWDOWN_ACUTE','急性承压','退出冷静','反弹子仓','重平衡'):
+        assert jargon not in summary
+    footer = elements[-1]['elements'][0]['content']
+    assert '成交后' in footer and '核对嘉信持仓' in footer
+    ding = cards.dingtalk['markdown']['text']
+    preview = n.render_dry_run_preview(cards.title,cards.feishu,cards.dingtalk)
+    assert '<font' in orders and '<font' not in ding and '</font>' not in ding
+    assert '<font' not in preview and preview.count(footer)==2
+    for body in (str(cards.feishu),ding):
+        for value in ('买入 (BUY)','卖出 (SELL)','昨收','限价示例','短线反转','全周期防御',
+                      '大盘走弱','风险','避险仓','再检查','超卖反弹','临时买 SPY','12-18','非清仓',
+                      '22:31–22:33','卖一','买一','美元现金',footer):
+            assert value in body
+    weekend = signal(True,NOW.replace(day=12))
+    assert '下个开盘' in weekend.title and '12-14（周一）' in str(weekend.feishu)
+    green = signal(False)
+    assert green.feishu['card']['header']['template']=='green'
+    assert '继续持有：SPY' in str(green.feishu) and '限价示例' not in str(green.feishu)
+    assert '非实仓' in str(green.feishu) and '大盘正常' in str(green.feishu)
+
+
+def test_hold_and_cash_wording():
+    data = bundle()
+    ibs, dd = run_ibs_strategy(data), run_drawdown_strategy(data)
+    def first_block(cash, actual):
+        cfg = AppConfig(PortfolioConfig(cash),actual_shares=actual)
+        plan = build_portfolio_plan(data,ibs,dd,cfg)
+        card = n.build_signal_cards(plan,ibs,dd,cfg,get_execution_window(NOW.date()),NOW,'morning_digest')
+        return card.feishu['card']['elements'][0]['content']
+    assert '保持美元现金观望' in first_block(100.,{'SPY':0})
+    mixed = first_block(30000.,{'SPY':146,'QQQ':2})
+    assert '保持不动' in mixed and 'SPY 146 股（微小漂移忽略）' in mixed
+    assert '卖出 (SELL) QQQ' in mixed and '买入 (BUY)' not in mixed
 
 
 def test_error_and_connectivity_cards():

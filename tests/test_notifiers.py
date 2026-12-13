@@ -33,12 +33,12 @@ def test_signatures():
         assert n.build_dingtalk_signed_url(url,None)==url
 
 
-def signal(trade,now=NOW):
+def signal(trade,now=NOW,mode='morning_digest'):
     data = bundle(trade)
     cfg = AppConfig(PortfolioConfig(30000.),actual_shares={'SHY':10} if trade else None)
     ibs,dd = run_ibs_strategy(data),run_drawdown_strategy(data)
     plan = build_portfolio_plan(data,ibs,dd,cfg)
-    return n.build_signal_cards(plan,ibs,dd,cfg,get_execution_window(NOW.date()),now,'pre_open_alert')
+    return n.build_signal_cards(plan,ibs,dd,cfg,get_execution_window(NOW.date()),now,mode)
 
 
 def test_signal_card_contents():
@@ -76,6 +76,34 @@ def test_signal_card_contents():
     assert green.feishu['card']['header']['template']=='green'
     assert '继续持有：SPY' in str(green.feishu) and '限价示例' not in str(green.feishu)
     assert '非实仓' in str(green.feishu) and '大盘正常' in str(green.feishu)
+
+
+def test_pre_open_alert_minimal_card():
+    cards = signal(True, mode='pre_open_alert')
+    elements = cards.feishu['card']['elements']
+    assert [el['tag'] for el in elements] == ['markdown', 'note']
+    footer = elements[-1]['elements'][0]['content']
+    assert '核对嘉信' in footer
+    for body in (str(cards.feishu), cards.dingtalk['markdown']['text']):
+        assert body.index('先等所有卖单成交') < body.index('卖出 (SELL)') < body.index('买入 (BUY)')
+        for value in ('22:31–22:33', '限价示例', '实时卖一价', '实时买一价', footer):
+            assert value in body
+        for hidden in ('目标资金分布', '美元现金', '策略状态速览', '短线反转', '全周期防御',
+                       '避险仓', '超卖反弹', '保持不动', '继续持有'):
+            assert hidden not in body
+
+    data = bundle()
+    cfg = AppConfig(PortfolioConfig(30000.), actual_shares={'SPY':146, 'QQQ':2})
+    ibs, dd = run_ibs_strategy(data), run_drawdown_strategy(data)
+    plan = build_portfolio_plan(data, ibs, dd, cfg)
+    assert plan.targets['SPY'].action == 'HOLD'
+    mixed = n.build_signal_cards(plan, ibs, dd, cfg, get_execution_window(NOW.date()), NOW, 'pre_open_alert')
+    for body in (str(mixed.feishu), mixed.dingtalk['markdown']['text']):
+        assert '卖出 (SELL) QQQ' in body and 'SPY' not in body and '保持不动' not in body
+
+    quiet = signal(False, mode='pre_open_alert')
+    for body in (str(quiet.feishu), quiet.dingtalk['markdown']['text']):
+        assert '本次无买卖指令' in body and '继续持有' not in body and 'SPY' not in body
 
 
 def test_hold_and_cash_wording():

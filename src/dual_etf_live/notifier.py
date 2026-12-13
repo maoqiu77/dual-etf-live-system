@@ -72,17 +72,22 @@ def _orders(plan: PortfolioPlan, cfg: AppConfig, window: ExecutionWindow,
     season = '夏令时' if window.is_dst else '冬令时'
     baseline = ('对比实际持仓' if plan.baseline_source == 'actual_shares'
                 else f'对比 {plan.prev_signal_date} 理论目标（非实仓）')
-    label = '晨报' if mode == 'morning_digest' else '盘前提醒'
+    minimal = mode == 'pre_open_alert'
+    if minimal and not plan.has_trade_action:
+        return '✅ **本次无买卖指令**'
     rows = []
     if plan.has_trade_action:
         rows.append(f'⏰ **{when} {window.recommended_window_bjt_str} 下单**')
         rows.append(f"<font color='grey'>北京时间 · {window.open_bjt_str} 开盘（{season}）</font>")
-    rows.append(f"<font color='grey'>{label} · {baseline}</font>")
+    if not minimal:
+        rows.append(f"<font color='grey'>晨报 · {baseline}</font>")
     if plan.has_both_sell_and_buy:
         rows.append("<font color='red'>**⚠️ 先等所有卖单成交，再挂买单**</font>")
     holds = []
     for o in plan.orders:
         if o.action == 'HOLD':
+            if minimal:
+                continue
             # A filtered rebalance leaves the baseline holding unchanged.
             note = '（微小漂移忽略）' if o.noise_filtered else ''
             holds.append(f'{o.ticker} {o.baseline_shares} 股{note}')
@@ -163,7 +168,9 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
         title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
-    blocks = [_orders(plan, cfg, window, tonight, mode), _allocation(plan), _strategy_summary(ibs, dd, cfg)]
+    blocks = [_orders(plan, cfg, window, tonight, mode)]
+    if mode == 'morning_digest':
+        blocks.extend([_allocation(plan), _strategy_summary(ibs, dd, cfg)])
     if plan.baseline_source == 'actual_shares':
         footer = ('仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后更新实仓，'
                   '或在持仓对齐后改回 actual_shares: null，免逐笔记账。')

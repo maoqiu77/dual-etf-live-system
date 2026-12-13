@@ -94,24 +94,25 @@ def evaluate_schedule(mode: str, now_utc: datetime | None = None, as_of: date | 
         return ScheduleDecision(True, '历史回放', signal, window, False)
     if mode == 'morning_digest':
         today_bjt = now.astimezone(TZ_BJT).date()
-        if today_bjt.weekday() == 0:
-            # Revisit the last confirmed close only if NYSE opens this Monday.
+        yesterday_bjt = today_bjt - DAY
+        if is_nyse_trading_day(yesterday_bjt):
+            target = yesterday_bjt
+            ready = target == latest
+            holiday_reason = ''
+        else:
+            # Revisit the last confirmed close on the first NYSE session after any weekend or holiday.
             target = today_bjt
             ready = target == window.execution_date
-            label = '今日'
-        else:
-            target = today_bjt - DAY
-            ready = target == latest
-            label = '昨日'
+            holiday_reason = f'昨日（{yesterday_bjt}）与今日（{today_bjt}）NYSE 均休市，静默退出'
     elif mode == 'pre_open_alert':
         target = now.astimezone(TZ_ET).date()
         ready = target == window.execution_date
-        label = '今晚'
+        holiday_reason = f'今晚（{target}）NYSE 休市，静默退出'
     else:
         raise ValueError('未知模式')
     holiday = not is_nyse_trading_day(target)
     if holiday:
-        reason = f'{label}（{target}）NYSE 休市，静默退出'
+        reason = holiday_reason
     elif now >= window.market_open_utc or not ready:
         reason = '尚未确认收盘或已错过盘前窗口，静默退出'
     else:

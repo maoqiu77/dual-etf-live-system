@@ -13,10 +13,15 @@ def local(day,hour):
 
 
 @pytest.mark.parametrize('day',['2026-11-26','2026-07-03','2026-12-25','2026-05-25','2026-12-12','2026-01-01'])
-def test_holiday_silence(day):
+def test_holiday_pre_open_silence(day):
     decision = cal.evaluate_schedule('pre_open_alert', local(day,21))
-    digest = cal.evaluate_schedule('morning_digest',local(day,11)+timedelta(days=1))
-    assert all(not d.should_run and d.is_market_holiday_or_weekend for d in (decision,digest))
+    assert not decision.should_run and decision.is_market_holiday_or_weekend
+
+
+@pytest.mark.parametrize('day',['2026-07-04','2026-12-26','2026-12-13','2026-05-25'])
+def test_consecutive_closed_days_digest_silent(day):
+    digest = cal.evaluate_schedule('morning_digest', local(day, 11))
+    assert not digest.should_run and digest.is_market_holiday_or_weekend
 
 
 @pytest.mark.parametrize('fri,execution,opening,window',[
@@ -32,17 +37,19 @@ def test_friday_to_next_session(fri,execution,opening,window):
     assert a.execution_window.recommended_window_bjt_str==window
 
 
-def test_monday_digest_uses_latest_friday_close():
-    digest = cal.evaluate_schedule('morning_digest', local('2026-12-14', 11))
+@pytest.mark.parametrize('reopen,expected_signal', [
+    ('2026-12-14', '2026-12-11'),  # Normal Monday after weekend
+    ('2026-05-26', '2026-05-22'),  # Tuesday after Memorial Day Monday
+    ('2026-11-27', '2026-11-25'),  # Friday after Thanksgiving Thursday
+    ('2026-01-02', '2025-12-31'),  # Friday after New Year's Day Thursday
+    ('2026-12-28', '2026-12-24'),  # Monday after Christmas Friday
+    ('2025-12-26', '2025-12-24'),  # Friday after Christmas Thursday
+])
+def test_reopen_morning_digest_recaps_last_close(reopen, expected_signal):
+    digest = cal.evaluate_schedule('morning_digest', local(reopen, 11))
     assert digest.should_run and not digest.is_market_holiday_or_weekend
-    assert digest.expected_signal_date == date(2026, 12, 11)
-    assert digest.execution_window.execution_date == date(2026, 12, 14)
-
-
-@pytest.mark.parametrize('day', ['2026-05-25', '2026-12-13'])
-def test_holiday_monday_and_sunday_digest_silent(day):
-    digest = cal.evaluate_schedule('morning_digest', local(day, 11))
-    assert not digest.should_run and digest.is_market_holiday_or_weekend
+    assert digest.expected_signal_date == date.fromisoformat(expected_signal)
+    assert digest.execution_window.execution_date == date.fromisoformat(reopen)
 
 
 def test_early_close_and_buffer():

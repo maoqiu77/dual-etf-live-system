@@ -1,0 +1,20 @@
+portfolio:
+  capital_usd: 6000.0  # 总计划 $20,000 的 30% 试跑资金（4–8 周跑顺后再逐步上调）
+  cash_buffer: 0.015
+  ibs_sleeve_weight: 0.50
+  drawdown_sleeve_weight: 0.50
+execution:
+  min_trade_usd: 300.0
+  min_weight_change_pct: 0.015
+  limit_offset_low_pct: 0.0005
+  limit_offset_high_pct: 0.0010
+cash_management:
+  enable_sgov: false
+# null 或 {}：昨日理论目标。非空则未列标的按 0 股，如 {SPY: 10, QQQ: 8}。
+# 首次空仓请用 {SPY: 0, QQQ: 0}，成交后及时同步。
+actual_shares: {SPY: 0, QQQ: 0}
+data:
+  lookback_calendar_days: 1500
+  min_history_trading_days: 300
+  max_retries: 3
+  retry_backoff_seconds: 2.0

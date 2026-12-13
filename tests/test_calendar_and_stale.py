@@ -1,0 +1,136 @@
+from datetime import date, datetime, timedelta
+from unittest.mock import Mock
+import pytest
+import pandas as pd
+import numpy as np
+from dual_etf_live import calendar_utils as cal, market_data as md, cli
+from dual_etf_live.config import AppConfig, PortfolioConfig, DataConfig, NotificationConfig
+from . import frames,bundle
+
+
+def local(day,hour):
+    return datetime.fromisoformat(day).replace(hour=hour,tzinfo=cal.TZ_BJT).astimezone(cal.TZ_UTC)
+
+
+@pytest.mark.parametrize('day',['2026-11-26','2026-07-03','2026-12-25','2026-05-25','2026-12-12','2026-01-01'])
+def test_holiday_silence(day):
+    decision = cal.evaluate_schedule('pre_open_alert', local(day,21))
+    digest = cal.evaluate_schedule('morning_digest',local(day,11)+timedelta(days=1))
+    assert all(not d.should_run and d.is_market_holiday_or_weekend for d in (decision,digest))
+
+
+@pytest.mark.parametrize('fri,execution,opening,window',[
+    ('2026-12-11','2026-12-14','22:30','22:31–22:33'),
+    ('2026-05-22','2026-05-26','21:30','21:31–21:33'),
+    ('2026-03-06','2026-03-09','21:30','21:31–21:33')])
+def test_friday_to_next_session(fri,execution,opening,window):
+    a = cal.evaluate_schedule('morning_digest',local(fri,11)+timedelta(days=1))
+    b = cal.evaluate_schedule('pre_open_alert',local(execution,21))
+    assert a.should_run and b.should_run and a.expected_signal_date==b.expected_signal_date==date.fromisoformat(fri)
+    assert a.execution_window==b.execution_window and a.execution_window.execution_date.isoformat()==execution
+    assert a.execution_window.open_bjt_str==opening
+    assert a.execution_window.recommended_window_bjt_str==window
+
+
+def test_early_close_and_buffer():
+    now = datetime(2026,11,27,18,14,tzinfo=cal.TZ_UTC)
+    assert cal.last_closed_nyse_session(now)==date(2026,11,25)
+    assert cal.last_closed_nyse_session(now+timedelta(minutes=1))==date(2026,11,27)
+
+
+@pytest.mark.parametrize('symbol',['SPY','QQQ','^VIX','GLD'])
+def test_block_stale_critical_close(symbol):
+    f = frames()
+    f[symbol] = f[symbol].iloc[:-1]
+    sleeps = []
+    with pytest.raises(md.StaleMarketDataError) as err:
+        md.fetch_live_market_data(date(2026,12,11),DataConfig(),fetcher=lambda s,*_:f[s],sleep_fn=sleeps.append)
+    assert sleeps==[2.,4.,8.] and symbol in err.value.stale_details
+
+
+def test_retry_recovery_and_lagged_irx():
+    f = frames()
+    f['^IRX'].iloc[-3:,0] = [-2.,5.,np.nan]
+    attempts = []
+    def get(s,*_):
+        if s=='SPY':
+            attempts.append(s)
+            if len(attempts)==1:
+                raise TimeoutError
+            if len(attempts)==2:
+                return f[s].iloc[:-1]
+        return f[s]
+    waits = []
+    data = md.fetch_live_market_data(date(2026,12,11),DataConfig(),fetcher=get,sleep_fn=waits.append)
+    assert waits==[2.,4.] and data.rf_daily.iloc[-2]==0. and data.rf_daily.iloc[-1]==.05/252
+    assert data.irx_pct.iloc[-1]==5.
+
+
+def test_unadjusted_quote_and_exclusive_end(monkeypatch):
+    ticker = Mock()
+    ticker.history.return_value = pd.DataFrame({'Open':[9.,11.], 'Close':[10.,12.], 'High':[11.,13.],
+        'Low':[8.,9.],'Adj Close':[5.,6.]},index=pd.date_range('2026-12-10',periods=2,tz=cal.TZ_ET))
+    monkeypatch.setattr(md.yf,'Ticker',lambda _:ticker)
+    df = md._fetch_single_ticker_yf('SPY',date(2026,1,1),date(2026,12,10))
+    assert len(df)==1 and df.raw_close.iloc[0]==10 and df.adj_high.iloc[0]==5.5
+    assert ticker.history.call_args.kwargs['auto_adjust'] is False
+    assert ticker.history.call_args.kwargs['end']=='2026-12-11'
+
+
+@pytest.fixture
+def app(monkeypatch):
+    class Clock(datetime):
+        @classmethod
+        def now(cls,tz):
+            return local('2026-12-14',21).astimezone(tz)
+    monkeypatch.setattr(cli,'datetime',Clock)
+    sender = Mock(return_value=[Mock(success=True)])
+    monkeypatch.setattr(cli,'dispatch_notifications',sender)
+    fetch = Mock()
+    monkeypatch.setattr(cli,'fetch_live_market_data',fetch)
+    def configure(actual=None):
+        cfg = AppConfig(PortfolioConfig(30000.),actual_shares=actual,notifications=NotificationConfig('https://example.invalid'))
+        monkeypatch.setattr(cli,'load_config',lambda _:cfg)
+    configure()
+    return sender,fetch,configure
+
+
+def test_stale_only_alert(app):
+    send,fetch,_ = app
+    fetch.side_effect = md.StaleMarketDataError(date(2026,12,11),{'QQQ':'实际 2026-12-10'})
+    assert cli.main(['--mode','pre_open_alert'])==1
+    send.assert_called_once()
+    cards = send.call_args.args[0]
+    assert '切勿盲目下单' in cards.title and 'BUY' not in str(cards)
+    assert '2026-12-10' in str(cards)
+
+
+def test_pre_open_silence_trade_and_preview(app):
+    send,fetch,configure = app
+    fetch.return_value = bundle()
+    args = ['--mode','pre_open_alert']
+    assert cli.main(args)==0
+    send.assert_not_called()
+    configure({'SPY':0})
+    assert cli.main(args+['--dry-run'])==0
+    send.assert_not_called()
+    assert cli.main(args)==0
+    send.assert_called_once()
+    assert 'BUY' in str(send.call_args.args[0])
+
+
+def test_holiday_and_replay_guard(app):
+    send,fetch,_ = app
+    assert cli.main([])==0  # Monday morning: yesterday was Sunday
+    assert cli.main(['--as-of','2025-04-08','--force'])==2
+    fetch.assert_not_called()
+    send.assert_not_called()
+
+
+def test_invalid_prices_and_history():
+    f = frames()
+    with pytest.raises(md.StaleMarketDataError):
+        md.build_market_data_bundle({s:x.tail(299) for s,x in f.items()})
+    f['SHY'].iloc[-1,f['SHY'].columns.get_loc('raw_close')]=0.
+    with pytest.raises(md.StaleMarketDataError):
+        md.build_market_data_bundle(f)

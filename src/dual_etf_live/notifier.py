@@ -164,8 +164,12 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     if plan.has_trade_action:
         title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
     blocks = [_orders(plan, cfg, window, tonight, mode), _allocation(plan), _strategy_summary(ibs, dd, cfg)]
-    return _cards(f'{title}（{plan.signal_date}）', 'red' if plan.has_trade_action else 'green', blocks,
-                  '仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后请更新 config.yaml 实际持仓。')
+    if plan.baseline_source == 'actual_shares':
+        footer = ('仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后更新实仓，'
+                  '或在持仓对齐后改回 actual_shares: null，免逐笔记账。')
+    else:
+        footer = '仅作手动下单参考，下单前请核对嘉信实际股数与实时盘口，按「目标共 X 股」核对差额。'
+    return _cards(f'{title}（{plan.signal_date}）', 'red' if plan.has_trade_action else 'green', blocks, footer)
 
 
 def build_error_cards(expected: date, details: dict[str,str]) -> Cards:

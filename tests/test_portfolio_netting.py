@@ -32,8 +32,18 @@ def test_raw_previous_close_and_buffer():
     p = make_plan({'SPY':(.5,.5)},price=705.,prior=680.,capital=30000.,buffer=.015)
     o = p.orders[0]
     assert (o.baseline_shares,o.target_shares,o.delta_shares)==(21,20,-1)
-    assert o.action=='SELL' and p.cash_dollars==15900.
-    assert o.limit_price_low == pytest.approx(705*.999)
+    assert o.action == 'HOLD' and o.noise_filtered is True
+    assert p.has_trade_action is False and p.cash_dollars == 15900.
+
+    changed = make_plan({'SPY':(.5,.45)},price=705.,prior=680.,capital=30000.,buffer=.015)
+    sale = changed.orders[0]
+    assert sale.action == 'SELL' and sale.noise_filtered is False
+    assert sale.limit_price_low == pytest.approx(705*.999)
+
+    actual = make_plan({'SPY':(.5,.5)},actual={'SPY':21},price=705.,prior=680.,capital=30000.,buffer=.015)
+    correction = actual.orders[0]
+    assert correction.action == 'SELL' and correction.delta_shares == -1
+    assert correction.noise_filtered is False
 
 
 def test_sell_first_and_actual_override():

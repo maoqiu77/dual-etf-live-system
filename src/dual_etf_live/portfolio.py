@@ -73,8 +73,11 @@ def _order(symbol: str, prev: float, weight: float, yesterday: float, px: float,
     delta = target - base
     amount, change = abs(delta)*px, abs(weight-prev)
     e = cfg.execution
-    noise = (delta != 0 and target > 0 and base > 0 and amount < e.min_trade_usd
-             and change < e.min_weight_change_pct)
+    partial = delta != 0 and target > 0 and base > 0
+    # Only the theoretical baseline may ignore a rounding change at constant weight.
+    price_only_drift = cfg.actual_shares is None and partial and change < 1e-12
+    noise = price_only_drift or (partial and amount < e.min_trade_usd
+                                 and change < e.min_weight_change_pct)
     low = high = None
     if noise or not delta:
         action = 'HOLD'

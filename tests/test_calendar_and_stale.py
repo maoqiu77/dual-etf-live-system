@@ -32,6 +32,19 @@ def test_friday_to_next_session(fri,execution,opening,window):
     assert a.execution_window.recommended_window_bjt_str==window
 
 
+def test_monday_digest_uses_latest_friday_close():
+    digest = cal.evaluate_schedule('morning_digest', local('2026-12-14', 11))
+    assert digest.should_run and not digest.is_market_holiday_or_weekend
+    assert digest.expected_signal_date == date(2026, 12, 11)
+    assert digest.execution_window.execution_date == date(2026, 12, 14)
+
+
+@pytest.mark.parametrize('day', ['2026-05-25', '2026-12-13'])
+def test_holiday_monday_and_sunday_digest_silent(day):
+    digest = cal.evaluate_schedule('morning_digest', local(day, 11))
+    assert not digest.should_run and digest.is_market_holiday_or_weekend
+
+
 def test_early_close_and_buffer():
     now = datetime(2026,11,27,18,14,tzinfo=cal.TZ_UTC)
     assert cal.last_closed_nyse_session(now)==date(2026,11,25)
@@ -119,9 +132,10 @@ def test_pre_open_silence_trade_and_preview(app):
     assert 'BUY' in str(send.call_args.args[0])
 
 
-def test_holiday_and_replay_guard(app):
+def test_holiday_and_replay_guard(app, monkeypatch):
     send,fetch,_ = app
-    assert cli.main([])==0  # Monday morning: yesterday was Sunday
+    monkeypatch.setattr(cli.datetime, 'now', staticmethod(lambda tz: local('2026-05-25', 11).astimezone(tz)))
+    assert cli.main([])==0  # Memorial Day Monday
     assert cli.main(['--as-of','2025-04-08','--force'])==2
     fetch.assert_not_called()
     send.assert_not_called()

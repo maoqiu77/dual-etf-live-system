@@ -93,9 +93,16 @@ def evaluate_schedule(mode: str, now_utc: datetime | None = None, as_of: date | 
     if as_of:
         return ScheduleDecision(True, '历史回放', signal, window, False)
     if mode == 'morning_digest':
-        target = now.astimezone(TZ_BJT).date() - DAY
-        ready = target == latest
-        label = '昨日'
+        today_bjt = now.astimezone(TZ_BJT).date()
+        if today_bjt.weekday() == 0:
+            # Revisit the last confirmed close only if NYSE opens this Monday.
+            target = today_bjt
+            ready = target == window.execution_date
+            label = '今日'
+        else:
+            target = today_bjt - DAY
+            ready = target == latest
+            label = '昨日'
     elif mode == 'pre_open_alert':
         target = now.astimezone(TZ_ET).date()
         ready = target == window.execution_date

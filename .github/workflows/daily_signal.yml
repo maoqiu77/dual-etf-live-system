@@ -1,8 +1,8 @@
 name: Dual ETF Live Signal
-'on':
+on:
   schedule:
-    - cron: '0 3 * * 1-6'   # 北京周一至周六 11:00
-    - cron: '0 13 * * 1-5'  # 北京周一至周五 21:00
+    - cron: '47 2 * * 1-6'   # 北京周一至周六 10:47（错峰避开整点队列拥堵）
+    - cron: '37 12 * * 1-5'  # 北京周一至周五 20:37（错峰并为夏令时留足余量）
   workflow_dispatch:
     inputs:
       mode:
@@ -48,8 +48,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$GITHUB_EVENT_NAME:$CRON" in
-            'schedule:0 3 * * 1-6') args=(--mode morning_digest) ;;
-            'schedule:0 13 * * 1-5') args=(--mode pre_open_alert) ;;
+            'schedule:47 2 * * 1-6') args=(--mode morning_digest) ;;
+            'schedule:37 12 * * 1-5') args=(--mode pre_open_alert) ;;
             workflow_dispatch:)
               case "$MODE" in
                 test_notify) args=(--test-notify) ;;

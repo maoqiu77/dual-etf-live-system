@@ -28,10 +28,13 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server, WSGIRequestHandler
 
 from .calendar_utils import TZ_BJT
+from .portfolio_attribution import ATTRIBUTION_RANGES, classify_external_asset, compute_external_attribution
 from .config import load_config
 from .notifier import build_live_switch_cards, build_token_reauth_success_cards, dispatch_notifications
 from .schwab_readonly import (
     _import_schwab, create_readonly_client, fetch_readonly_diagnostics, load_schwab_config,
+    enrich_positions_with_quotes, fetch_account_orders, fetch_account_snapshot, fetch_account_transactions,
+    fetch_account_transactions_range, fetch_daily_price_histories,
     make_secure_token_writer, read_token_health, sanitize_text, SchwabReadOnlyError,
 )
 
@@ -282,6 +285,142 @@ def run_command(command, timeout, redactions):
     return dict(ok=proc.returncode == 0, output=text.strip()[-64000:])
 
 
+def _pct(value, base):
+    return 100 * value / base if value is not None and base is not None and base > 1e-9 else None
+
+
+def _total(items, key, *, absolute=False):
+    values = [getattr(item, key, None) for item in items]
+    if None in values:
+        return None  # A missing price or P&L is not a zero.
+    return math.fsum(map(abs, values) if absolute else values)
+
+
+def _fields(item, names):
+    return {key: getattr(item, key, None) for key in names.split()}
+
+
+def _serialize_position(pos, *, ext_mv_total=None, acct_liq=None):
+    row = _fields(pos, 'symbol asset_type asset_sub_type description underlying_symbol put_call net_quantity '
+                       'average_price market_value mark_price cost_basis open_pl open_pl_pct day_pl day_pl_pct')
+    key, label = classify_external_asset(pos)
+    value = pos.market_value
+    row.update(category_key=key, category_label=label, weight_account_pct=_pct(value, acct_liq),
+               weight_external_pct=_pct(abs(value) if value is not None else None, ext_mv_total))
+    return row
+
+
+def _serialize_order(order):
+    return _fields(order, 'order_id_masked symbol asset_type underlying_symbol instruction order_type duration '
+                          'status is_active is_strategy_managed quantity filled_quantity remaining_quantity '
+                          'limit_price stop_price avg_fill_price estimated_open_buy_usd entered_time close_time leg_count')
+
+
+def _serialize_transaction(tx):
+    # Broker free-text descriptions can contain transfer details and account numbers.
+    return _fields(tx, 'time trade_date tx_type symbol asset_type action quantity price net_amount fees is_strategy_managed')
+
+
+def build_external_portfolio_payload(acct, external_positions, active_orders=()):
+    positions = sorted(external_positions, key=lambda p: abs(p.market_value or 0), reverse=True)
+    strategy = [p for p in acct.positions if p.is_strategy_managed]
+    active = [o for o in active_orders or () if o.is_active and not o.is_strategy_managed]
+    buys = [o for o in active if o.is_open_buy]
+    net = acct.liquidation_value
+    managed = _total(strategy, 'market_value')
+    value = _total(positions, 'market_value')
+    gross = _total(positions, 'market_value', absolute=True)
+    basis = _total(positions, 'cost_basis')
+    pnl, day = _total(positions, 'open_pl'), _total(positions, 'day_pl')
+    previous = None
+    if value is not None and day is not None and gross == value:
+        previous = value - day
+    known = [p.open_pl for p in positions if p.open_pl is not None]
+    winners = sum(v > 0 for v in known)
+    rows = [_serialize_position(p, ext_mv_total=gross, acct_liq=net) for p in positions]
+    groups = {}
+    for p in positions:
+        groups.setdefault(classify_external_asset(p), []).append(p)
+    categories = []
+    for (key, label), items in groups.items():
+        cost, gain = _total(items, 'cost_basis'), _total(items, 'open_pl')
+        categories.append(dict(key=key, label=label, count=len(items), market_value=_total(items, 'market_value'),
+                               weight_pct=_pct(_total(items, 'market_value', absolute=True), gross),
+                               cost_basis=cost, open_pl=gain, open_pl_pct=_pct(gain, cost), day_pl=_total(items, 'day_pl')))
+    categories.sort(key=lambda c: abs(c['market_value'] or 0), reverse=True)
+    summary = dict(account_number_masked=acct.account_number_masked, account_type=acct.account_type,
+                   liquidation_value=net, cash_balance=acct.cash_balance, settled_funds=acct.settled_funds,
+                   unsettled_cash=acct.unsettled_cash, strategy_market_value=managed, external_market_value=value,
+                   external_cost_basis=basis, external_open_pl=pnl, external_open_pl_pct=_pct(pnl, basis),
+                   external_day_pl=day, external_day_pl_pct=_pct(day, previous),
+                   external_weight_of_account_pct=_pct(value, net), strategy_weight_of_account_pct=_pct(managed, net),
+                   cash_weight_of_account_pct=_pct(acct.cash_balance, net), position_count=len(rows),
+                   winning_count=winners, losing_count=sum(v < 0 for v in known), flat_count=known.count(0),
+                   win_rate_pct=_pct(winners, len(known)), has_external_etf=any(k == 'ETF' for k, _ in groups),
+                   external_open_buy_usd=sum(o.estimated_open_buy_usd or 0 for o in buys) if active_orders is not None else None,
+                   external_active_order_count=len(active) if active_orders is not None else None,
+                   has_unpriced_open_buy=any(o.estimated_open_buy_usd is None for o in buys))
+    concentration = {f'top{n}_pct': _pct(_total(positions[:n], 'market_value', absolute=True), gross)
+                     for n in (1, 3, 5)}
+    concentration.update(top1_symbol=rows[0]['symbol'] if rows else None,
+                         single_over_25_symbols=[r['symbol'] for r in rows if (r['weight_external_pct'] or 0) > 25])
+    leaders = {}
+    for prefix, field in [('top', 'open_pl'), ('day', 'day_pl')]:
+        for direction, sign in [('gainers', 1), ('losers', -1)]:
+            ranked = [p for p in positions if (getattr(p, field) or 0) * sign > 0]
+            ranked.sort(key=lambda p: -sign * getattr(p, field))
+            leaders[f'{prefix}_{direction}'] = [_fields(p, 'symbol open_pl open_pl_pct day_pl day_pl_pct market_value')
+                                                 for p in ranked[:3]]
+    return dict(summary=summary, positions=rows,
+                analysis=dict(by_category=categories, concentration=concentration, pnl_leaders=leaders))
+
+
+def build_orders_payload(orders, *, scope, days):
+    selected = [o for o in orders if scope == 'all' or not o.is_strategy_managed]
+    active = [_serialize_order(o) for o in selected if o.is_active]
+    return dict(scope=scope, days=days, total_count=len(selected), active_count=len(active),
+                filled_count=sum(o.status == 'FILLED' for o in selected),
+                canceled_count=sum(o.status == 'CANCELED' for o in selected), active_orders=active,
+                orders=[_serialize_order(o) for o in selected[:200]], possibly_truncated=len(orders) >= 500)
+
+
+def build_transactions_payload(txs, *, scope, days):
+    selected = [t for t in txs if scope == 'all' or not t.is_strategy_managed]
+    groups = {}
+    totals = dict(total_count=len(selected), trade_count=0, buy_count=0, sell_count=0, buy_total_usd=0.,
+                  sell_total_usd=0., net_trade_cashflow_usd=0., dividend_usd=0., interest_usd=0.,
+                  deposit_usd=0., withdrawal_usd=0., total_fees_usd=0., missing_amount_count=0)
+    for tx in selected:
+        row = None
+        amount = tx.net_amount or 0.0
+        totals['missing_amount_count'] += tx.net_amount is None
+        totals['total_fees_usd'] += tx.fees
+        if tx.symbol:
+            row = groups.setdefault(tx.symbol, dict(symbol=tx.symbol, buy_count=0, sell_count=0, buy_usd=0.,
+                                                    sell_usd=0., dividend_usd=0., net_cashflow_usd=0., fees_usd=0.))
+            row['fees_usd'] += tx.fees
+            row['net_cashflow_usd'] += amount
+        action = tx.action.lower()
+        if action in ('buy', 'sell'):
+            totals['trade_count'] += 1
+            totals[action + '_count'] += 1
+            totals[action + '_total_usd'] += abs(amount)
+            totals['net_trade_cashflow_usd'] += amount
+            if row:
+                row[action + '_count'] += 1
+                row[action + '_usd'] += abs(amount)
+        elif action in ('dividend', 'interest'):
+            totals[action + '_usd'] += amount
+            if row and action == 'dividend':
+                row['dividend_usd'] += amount
+        elif action in ('deposit', 'withdrawal'):
+            totals[action + '_usd'] += abs(amount)
+    totals['dividend_and_interest_usd'] = totals['dividend_usd'] + totals['interest_usd']
+    ranked = sorted(groups.values(), key=lambda r: r['buy_usd'] + r['sell_usd'] + abs(r['dividend_usd']), reverse=True)
+    return dict(scope=scope, days=days, summary=totals, by_symbol=ranked[:50],
+                transactions=[_serialize_transaction(t) for t in selected[:150]])
+
+
 def create_app(cfg: OpsPanelConfig | None = None):
     from .ops_panel_ui import PAGE
     cfg = cfg or load_ops_panel_config()
@@ -373,10 +512,82 @@ def create_app(cfg: OpsPanelConfig | None = None):
         tickers = load_config(cfg.config, env_path=cfg.env).managed_execution_tickers()
         _, acct, _ = fetch_readonly_diagnostics(create_readonly_client(broker),
             configured_account_hash=broker.account_hash, symbols=list(tickers), managed_tickers=tuple(tickers))
+        strategy = [p for p in acct.positions if p.is_strategy_managed]
         return dict(account_number_masked=acct.account_number_masked, liquidation_value=acct.liquidation_value,
                     cash_balance=acct.cash_balance, settled_funds=acct.settled_funds,
-                    positions=[dict(symbol=p.symbol, net_quantity=p.net_quantity, average_price=p.average_price,
-                                    market_value=p.market_value) for p in acct.positions if p.is_strategy_managed])
+                    account_type=getattr(acct, 'account_type', None), unsettled_cash=getattr(acct, 'unsettled_cash', None),
+                    strategy_market_value=_total(strategy, 'market_value'), strategy_open_pl=_total(strategy, 'open_pl'),
+                    strategy_day_pl=_total(strategy, 'day_pl'), external_count=len(getattr(acct, 'other_positions', [])),
+                    positions=[_fields(p, 'symbol net_quantity average_price market_value mark_price cost_basis '
+                                          'day_pl day_pl_pct open_pl open_pl_pct') for p in strategy])
+
+    @app.get('/api/external-portfolio')
+    def external_portfolio():
+        if not broker.account_hash:
+            return {'error': '请先锁定嘉信账户'}, 409
+        tickers = load_config(cfg.config, env_path=cfg.env).managed_execution_tickers()
+        client = create_readonly_client(broker)
+        acct = fetch_account_snapshot(client, configured_account_hash=broker.account_hash, managed_tickers=tickers)
+        positions = enrich_positions_with_quotes(client, acct.other_positions, secrets=redactions)
+        try:
+            orders = fetch_account_orders(client, broker.account_hash, days=60, managed_tickers=tickers)
+        except Exception:
+            orders = None  # Distinguish an unavailable estimate from no open buys.
+        return build_external_portfolio_payload(acct, positions, orders)
+
+    attribution_lock = threading.Lock()
+    tx_cache, price_cache = {}, {}
+
+    @app.get('/api/external-attribution')
+    def attribution():
+        if not broker.account_hash:
+            return {'error': '请先锁定嘉信账户'}, 409
+        key = request.args.get('range', '1m')
+        if key not in ATTRIBUTION_RANGES:
+            return {'error': '不支持的归因区间'}, 400
+        force = request.args.get('force') == '1'
+        tickers = load_config(cfg.config, env_path=cfg.env).managed_execution_tickers()
+        client = create_readonly_client(broker)
+        acct = fetch_account_snapshot(client, configured_account_hash=broker.account_hash, managed_tickers=tickers)
+        positions = enrich_positions_with_quotes(client, acct.other_positions, secrets=redactions)
+        # Bound to the locked account for this app. Invalidate classification after config or share changes.
+        signature = (tickers, tuple((p.symbol, p.net_quantity) for p in positions))
+        with attribution_lock:
+            now = time.monotonic()
+            if force or tx_cache.get('key') != signature or now >= tx_cache['expiry']:
+                result = fetch_account_transactions_range(client, broker.account_hash, days=720, managed_tickers=tickers)
+                tx_cache.update(key=signature, expiry=now+300, result=result)
+            txs, limited = tx_cache['result']
+            symbols = {p.symbol for p in positions if p.asset_type != 'OPTION'}
+            symbols.update(t.symbol for t in txs if t.symbol and not t.is_strategy_managed and t.asset_type != 'OPTION')
+            stale = [s for s in symbols if force or s not in price_cache or now >= price_cache[s][0]]
+            if stale:
+                histories = fetch_daily_price_histories(client, sorted(stale), days=740, secrets=redactions)
+                for sym in stale:
+                    price_cache[sym] = now+900, histories.get(sym, {})
+            prices = {s: price_cache[s][1] for s in symbols}
+            for sym in price_cache.keys() - symbols:
+                del price_cache[sym]
+        return compute_external_attribution(acct, positions, txs, prices, range_key=key, history_limited=limited)
+
+    def history(fetch, build, default_days):
+        if not broker.account_hash:
+            return {'error': '请先锁定嘉信账户'}, 409
+        scope = request.args.get('scope', 'external')
+        days = request.args.get('days', str(default_days))
+        if scope not in ('external', 'all') or not re.fullmatch('[0-9]{1,3}', days) or not 1 <= int(days) <= 360:
+            return {'error': '范围须为 external 或 all，天数须为 1 到 360'}, 400
+        tickers = load_config(cfg.config, env_path=cfg.env).managed_execution_tickers()
+        records = fetch(create_readonly_client(broker), broker.account_hash, days=int(days), managed_tickers=tickers)
+        return build(records, scope=scope, days=int(days))
+
+    @app.get('/api/orders')
+    def orders():
+        return history(fetch_account_orders, build_orders_payload, 30)
+
+    @app.get('/api/transactions')
+    def transactions():
+        return history(fetch_account_transactions, build_transactions_payload, 90)
 
     @app.post('/api/live-switch')
     def switch():

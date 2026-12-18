@@ -2,13 +2,13 @@
 
 This module intentionally contains ZERO order-placement, order-replacement,
 or order-cancellation calls. It only supports OAuth token creation/refresh,
-account/balance/position inspection, and market quote queries.
+account, position, order history, transaction and market quote queries.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, replace
+from datetime import date, datetime, timedelta, timezone
 import fcntl
 import json
 import math
@@ -101,6 +101,14 @@ class PositionSnapshot:
     day_pl: float | None
     day_pl_pct: float | None
     is_strategy_managed: bool
+    description: str | None = None
+    underlying_symbol: str | None = None
+    put_call: str | None = None
+    open_pl: float | None = None
+    open_pl_pct: float | None = None
+    cost_basis: float | None = None
+    mark_price: float | None = None
+    asset_sub_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +188,11 @@ class QuoteSnapshot:
     high_price: float | None = None
     low_price: float | None = None
     trade_time_ms: int | None = None
+    description: str | None = None
+    asset_main_type: str | None = None
+    asset_sub_type: str | None = None
+    net_change: float | None = None
+    net_percent_change: float | None = None
 
 
 def mask_account_number(raw: str | None) -> str:
@@ -557,6 +570,10 @@ def select_account_ref(refs: list[AccountRef], configured_hash: str | None) -> A
     return refs[0]
 
 
+def _code(value: Any) -> str:
+    return value.strip().upper() if isinstance(value, str) else ''
+
+
 def parse_account_snapshot(
     payload: dict[str, Any],
     account_hash: str,
@@ -642,6 +659,24 @@ def parse_account_snapshot(
         short_qty = _to_float(item.get('shortQuantity')) or 0.0
         net_qty = long_qty - short_qty
         is_managed = symbol in managed_set and asset_type in _MANAGED_ASSET_TYPES
+        avg = _to_float(item.get('averagePrice'))
+        if avg is None:
+            avg = _to_float(item.get('averageLongPrice' if long_qty > 0 else 'averageShortPrice'))
+        units = abs(net_qty) * (100 if asset_type == 'OPTION' else 1)
+        basis = avg * units if avg is not None and abs(net_qty) > 1e-9 else None
+        value = _to_float(item.get('marketValue'))
+        long_pl = _to_float(item.get('longOpenProfitLoss'))
+        short_pl = _to_float(item.get('shortOpenProfitLoss'))
+        pnl = None
+        if long_qty and short_qty:
+            if long_pl is not None and short_pl is not None:
+                pnl = long_pl + short_pl
+        elif long_qty:
+            pnl = long_pl
+        elif short_qty:
+            pnl = short_pl
+        if pnl is None and basis is not None and value is not None:
+            pnl = value - basis if net_qty > 0 else basis - abs(value)
         positions.append(
             PositionSnapshot(
                 symbol=symbol,
@@ -649,8 +684,14 @@ def parse_account_snapshot(
                 long_quantity=long_qty,
                 short_quantity=short_qty,
                 net_quantity=net_qty,
-                average_price=_to_float(item.get('averagePrice')),
-                market_value=_to_float(item.get('marketValue')),
+                average_price=avg, market_value=value,
+                description=inst.get('description'),
+                underlying_symbol=_code(inst.get('underlyingSymbol')) or None,
+                put_call=_code(inst.get('putCall')) or None,
+                asset_sub_type=_code(inst.get('assetSubType')) or None,
+                cost_basis=basis, open_pl=pnl,
+                open_pl_pct=100 * pnl / basis if pnl is not None and basis and basis > 1e-9 else None,
+                mark_price=abs(value) / units if value is not None and abs(net_qty) > 1e-9 else None,
                 day_pl=_to_float(item.get('currentDayProfitLoss')),
                 day_pl_pct=_to_float(item.get('currentDayProfitLossPercentage')),
                 is_strategy_managed=is_managed,
@@ -729,19 +770,17 @@ def parse_quotes(payload: Any, symbols: list[str]) -> list[QuoteSnapshot]:
                 high_price=high_px,
                 low_price=low_px,
                 trade_time_ms=_to_int(q.get('tradeTime')),
+                description=ref.get('description'),
+                asset_main_type=_code(entry.get('assetMainType')) or None,
+                asset_sub_type=_code(entry.get('assetSubType')) or None,
+                net_change=_to_float(q.get('netChange')),
+                net_percent_change=_to_float(q.get('netPercentChange')),
             )
         )
     return results
 
 
-def fetch_readonly_diagnostics(
-    client: Any,
-    *,
-    configured_account_hash: str | None = None,
-    symbols: list[str] | None = None,
-    managed_tickers: tuple[str, ...] = VALID_ACTUAL_SHARE_TICKERS,
-) -> tuple[list[AccountRef], AccountSnapshot, list[QuoteSnapshot]]:
-    """Call strictly read-only Schwab endpoints: account numbers, account+positions, quotes."""
+def _fetch_account(client, configured_account_hash, managed_tickers):
     _, schwab_client_cls = _import_schwab()
 
     refs_payload = _check_http_ok(client.get_account_numbers(), '获取账户列表')
@@ -758,6 +797,23 @@ def fetch_readonly_diagnostics(
     )
     account = parse_account_snapshot(acct_payload, selected.hash_value, managed_tickers=managed_tickers)
 
+    return refs, account
+
+
+def fetch_account_snapshot(client, *, configured_account_hash=None,
+                           managed_tickers=VALID_ACTUAL_SHARE_TICKERS) -> AccountSnapshot:
+    return _fetch_account(client, configured_account_hash, managed_tickers)[1]
+
+
+def fetch_readonly_diagnostics(
+    client: Any,
+    *,
+    configured_account_hash: str | None = None,
+    symbols: list[str] | None = None,
+    managed_tickers: tuple[str, ...] = VALID_ACTUAL_SHARE_TICKERS,
+) -> tuple[list[AccountRef], AccountSnapshot, list[QuoteSnapshot]]:
+    refs, account = _fetch_account(client, configured_account_hash, managed_tickers)
+    _, schwab_client_cls = _import_schwab()
     quote_symbols = list(dict.fromkeys(s.strip().upper() for s in (symbols or list(TRADABLE_ETFS)) if s.strip()))
     quotes_payload = _check_http_ok(
         client.get_quotes(
@@ -825,3 +881,268 @@ def fetch_macro_quotes_resilient(
             except Exception:
                 continue
     return out
+
+
+def enrich_positions_with_quotes(client, positions, *, secrets=()) -> list[PositionSnapshot]:
+    positions = list(positions)
+    symbols = list(dict.fromkeys(p.symbol for p in positions
+                                 if p.asset_type in _MANAGED_ASSET_TYPES or p.asset_type == 'OPTION'))
+    quotes = {}
+    for i in range(0, len(symbols), 50):
+        batch = symbols[i:i + 50]
+        try:
+            _, sdk = _import_schwab()
+            resp = client.get_quotes(batch, fields=[sdk.Quote.Fields.QUOTE, sdk.Quote.Fields.REFERENCE])
+            payload = _check_http_ok(resp, '读取持仓报价', secrets=secrets)
+            quotes.update((q.symbol, q) for q in parse_quotes(payload, batch))
+        except Exception:
+            # Quotes are optional; retain the account snapshot for this batch.
+            continue
+    result = []
+    for p in positions:
+        q = quotes.get(p.symbol)
+        if q:
+            px = q.mark_price or q.last_price or q.close_price
+            p = replace(p, description=p.description or q.description,
+                        asset_sub_type=p.asset_sub_type or q.asset_sub_type,
+                        mark_price=px if px and px > 0 else p.mark_price)
+        result.append(p)
+    return result
+
+
+ACTIVE_ORDER_STATUSES = frozenset({
+    'AWAITING_PARENT_ORDER', 'AWAITING_CONDITION', 'AWAITING_STOP_CONDITION',
+    'AWAITING_MANUAL_REVIEW', 'ACCEPTED', 'AWAITING_UR_OUT', 'PENDING_ACTIVATION',
+    'QUEUED', 'WORKING', 'PENDING_CANCEL', 'PENDING_REPLACE', 'NEW',
+    'AWAITING_RELEASE_TIME', 'PENDING_ACKNOWLEDGEMENT', 'PENDING_RECALL',
+})
+_BUY_SIDES = frozenset({'BUY', 'BUY_TO_OPEN', 'BUY_TO_COVER'})
+
+
+@dataclass(frozen=True)
+class OrderSnapshot:
+    order_id_masked: str
+    symbol: str
+    description: str | None
+    asset_type: str
+    underlying_symbol: str | None
+    instruction: str
+    order_type: str
+    duration: str
+    status: str
+    is_active: bool
+    is_strategy_managed: bool
+    quantity: float
+    filled_quantity: float
+    remaining_quantity: float
+    limit_price: float | None
+    stop_price: float | None
+    avg_fill_price: float | None
+    estimated_open_buy_usd: float | None
+    entered_time: str | None
+    close_time: str | None
+    leg_count: int = 1
+
+    @property
+    def is_open_buy(self):
+        return self.is_active and self.remaining_quantity > 0 and bool(_BUY_SIDES.intersection(self.instruction.split(' / ')))
+
+
+def _records(value):
+    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
+
+
+def _instrument(item):
+    inst = item.get('instrument')
+    return inst if isinstance(inst, dict) else {}
+
+
+def _fill_price(order):
+    amount = count = 0.0
+    for activity in _records(order.get('orderActivityCollection')):
+        for fill in _records(activity.get('executionLegs')):
+            qty, price = _to_float(fill.get('quantity')), _to_float(fill.get('price'))
+            if qty and qty > 0 and price is not None:
+                amount += qty * price
+                count += qty
+    return amount / count if count else None
+
+
+def parse_orders(payload: Any, *, managed_tickers=VALID_ACTUAL_SHARE_TICKERS) -> list[OrderSnapshot]:
+    orders = []
+    for raw in _records(payload):
+        legs = _records(raw.get('orderLegCollection'))
+        if not legs:
+            continue
+        instruments = [_instrument(leg) for leg in legs]
+        primary = instruments[0]
+        symbols = [_code(inst.get('symbol')) for inst in instruments]
+        assets = [_code(inst.get('assetType')) for inst in instruments]
+        managed = any(s in managed_tickers and a in _MANAGED_ASSET_TYPES for s, a in zip(symbols, assets))
+        sides = [_code(leg.get('instruction')) for leg in legs]
+        qty = _to_float(raw.get('quantity'))
+        if qty is None:
+            qty = _to_float(legs[0].get('quantity')) or 0.0
+        filled = _to_float(raw.get('filledQuantity')) or 0.0
+        remaining = _to_float(raw.get('remainingQuantity'))
+        remaining = max(0.0, qty - filled if remaining is None else remaining)
+        status = _code(raw.get('status'))
+        active = status in ACTIVE_ORDER_STATUSES
+        limit, stop = _to_float(raw.get('price')), _to_float(raw.get('stopPrice'))
+        px = limit or stop
+        estimate = None
+        if active and not managed and remaining and _BUY_SIDES.intersection(sides) and px and px > 0:
+            estimate = remaining * px * (100 if 'OPTION' in assets else 1)
+        orders.append(OrderSnapshot(
+            order_id_masked=mask_account_number(str(raw.get('orderId') or '')),
+            symbol=' / '.join(dict.fromkeys(symbols)), description=primary.get('description'),
+            asset_type=assets[0], underlying_symbol=_code(primary.get('underlyingSymbol')) or None,
+            instruction=' / '.join(dict.fromkeys(sides)), order_type=_code(raw.get('orderType')),
+            duration=_code(raw.get('duration')), status=status, is_active=active, is_strategy_managed=managed,
+            quantity=qty, filled_quantity=filled, remaining_quantity=remaining, limit_price=limit,
+            stop_price=stop, avg_fill_price=_fill_price(raw), estimated_open_buy_usd=estimate,
+            entered_time=raw.get('enteredTime'), close_time=raw.get('closeTime'), leg_count=len(legs)))
+    return sorted(orders, key=lambda o: o.entered_time or o.close_time or '', reverse=True)
+
+
+def _history_window(days, now_utc):
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    return now - timedelta(days=max(1, min(int(days), 360))), now + timedelta(minutes=5)
+
+
+def fetch_account_orders(client, account_hash, *, days=30, managed_tickers=VALID_ACTUAL_SHARE_TICKERS,
+                         now_utc=None, max_results=500, secrets=()) -> list[OrderSnapshot]:
+    start, end = _history_window(days, now_utc)
+    response = client.get_orders_for_account(account_hash, max_results=max_results,
+                                             from_entered_datetime=start, to_entered_datetime=end)
+    payload = _check_http_ok(response, '读取委托', secrets=(account_hash, *secrets))
+    if not isinstance(payload, list):
+        raise SchwabReadOnlyError('委托格式异常')
+    return parse_orders(payload, managed_tickers=managed_tickers)
+
+
+@dataclass(frozen=True)
+class TransactionSnapshot:
+    time: str | None
+    trade_date: str | None
+    tx_type: str
+    symbol: str | None
+    asset_type: str | None
+    description: str | None
+    action: str
+    quantity: float | None
+    price: float | None
+    net_amount: float | None
+    fees: float
+    is_strategy_managed: bool
+    activity_id: str | None = None
+
+
+def _transaction_action(kind, symbol, quantity, net):
+    if kind == 'TRADE':
+        if quantity:
+            return 'BUY' if quantity > 0 else 'SELL'
+        return 'SELL' if (net or 0) > 0 else 'BUY'
+    if kind == 'DIVIDEND_OR_INTEREST':
+        return 'DIVIDEND' if symbol else 'INTEREST'
+    if kind in ('ACH_RECEIPT', 'WIRE_IN', 'CASH_RECEIPT'):
+        return 'DEPOSIT'
+    if kind in ('ACH_DISBURSEMENT', 'WIRE_OUT', 'CASH_DISBURSEMENT'):
+        return 'WITHDRAWAL'
+    if kind in ('ELECTRONIC_FUND', 'JOURNAL') and net:
+        return 'DEPOSIT' if net > 0 else 'WITHDRAWAL'
+    return 'OTHER'
+
+
+def parse_transactions(payload: Any, *, managed_tickers=VALID_ACTUAL_SHARE_TICKERS) -> list[TransactionSnapshot]:
+    transactions = []
+    for raw in _records(payload):
+        fees = 0.0
+        security = {}
+        for item in _records(raw.get('transferItems')):
+            inst = _instrument(item)
+            if item.get('feeType'):
+                fees += abs(_to_float(item.get('cost')) or 0.0)
+            elif not security and _code(inst.get('assetType')) != 'CURRENCY' and _code(inst.get('symbol')):
+                security = item
+        inst = _instrument(security)
+        symbol = _code(inst.get('symbol')) or None
+        asset = _code(inst.get('assetType')) or None
+        kind = _code(raw.get('type'))
+        qty, net = _to_float(security.get('amount')), _to_float(raw.get('netAmount'))
+        managed = symbol in managed_tickers and (asset in _MANAGED_ASSET_TYPES or kind == 'DIVIDEND_OR_INTEREST')
+        transactions.append(TransactionSnapshot(
+            time=raw.get('time'), trade_date=raw.get('tradeDate'), tx_type=kind, symbol=symbol, asset_type=asset,
+            description=inst.get('description') or raw.get('description'),
+            action=_transaction_action(kind, symbol, qty, net), quantity=qty, price=_to_float(security.get('price')),
+            net_amount=net, fees=fees, is_strategy_managed=managed,
+            activity_id=str(raw.get('activityId') or '').strip() or None))
+    return sorted(transactions, key=lambda t: t.time or t.trade_date or '', reverse=True)
+
+
+def fetch_account_transactions(client, account_hash, *, days=90, managed_tickers=VALID_ACTUAL_SHARE_TICKERS,
+                               now_utc=None, secrets=()) -> list[TransactionSnapshot]:
+    start, end = _history_window(days, now_utc)
+    response = client.get_transactions(account_hash, start_date=start, end_date=end)
+    payload = _check_http_ok(response, '读取交易流水', secrets=(account_hash, *secrets))
+    if not isinstance(payload, list):
+        raise SchwabReadOnlyError('流水格式异常')
+    return parse_transactions(payload, managed_tickers=managed_tickers)
+
+
+def fetch_account_transactions_range(client, account_hash, *, days=720, managed_tickers=VALID_ACTUAL_SHARE_TICKERS,
+                                     now_utc=None, secrets=()) -> tuple[list[TransactionSnapshot], bool]:
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    result, seen = [], set()
+    days = min(720, max(1, int(days)))
+    for offset in range(0, days, 360):
+        try:
+            batch = fetch_account_transactions(client, account_hash, days=min(360, days-offset),
+                                               now_utc=now-timedelta(days=offset), managed_tickers=managed_tickers,
+                                               secrets=secrets)
+        except Exception:
+            if not offset:
+                raise
+            return result, True
+        # The five-minute overlap must not double-count fills. Keep identical anonymous fills within a batch.
+        keys = set()
+        for tx in batch:
+            key = (tx.activity_id,) if tx.activity_id else (
+                tx.time, tx.trade_date, tx.tx_type, tx.symbol, tx.quantity, tx.net_amount)
+            if key not in seen and not (tx.activity_id and key in keys):
+                result.append(tx)
+            keys.add(key)
+        seen.update(keys)
+    return sorted(result, key=lambda t: t.time or t.trade_date or '', reverse=True), False
+
+
+def parse_daily_price_history(payload: Any) -> dict[date, float]:
+    closes = {}
+    for candle in _records(payload.get('candles') if isinstance(payload, dict) else None):
+        ms, close = _to_float(candle.get('datetime')), _to_float(candle.get('close'))
+        if ms is None or close is None or close <= 0:
+            continue
+        try:
+            # Daily timestamps label sessions; midnight UTC must not shift into the prior ET day.
+            closes[datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date()] = close
+        except (ValueError, OverflowError, OSError):
+            continue
+    return dict(sorted(closes.items()))
+
+
+def fetch_daily_price_history(client, symbol, *, days=740, now_utc=None, secrets=()) -> dict[date, float]:
+    now = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    response = client.get_price_history_every_day(
+        symbol, start_datetime=now-timedelta(days=min(760, max(7, int(days)))),
+        end_datetime=now+timedelta(days=1), need_extended_hours_data=False)
+    return parse_daily_price_history(_check_http_ok(response, '读取历史日线', secrets=secrets))
+
+
+def fetch_daily_price_histories(client, symbols, *, days=740, now_utc=None, secrets=()) -> dict[str, dict[date, float]]:
+    histories = {}
+    for symbol in dict.fromkeys(symbols):
+        try:
+            histories[symbol] = fetch_daily_price_history(client, symbol, days=days, now_utc=now_utc, secrets=secrets)
+        except Exception:
+            histories[symbol] = {}
+    return histories

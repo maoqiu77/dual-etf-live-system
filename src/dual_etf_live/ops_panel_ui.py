@@ -8,18 +8,35 @@ PAGE = r"""<!doctype html>
 <meta name="referrer" content="no-referrer">
 <meta name="csrf-token" content="{{ csrf }}">
 <title>双策略 ETF · 交易运维台</title>
+<script nonce="{{ nonce }}">
+(() => {
+  let theme;
+  try { theme = localStorage.getItem('ops-theme'); } catch {}
+  document.documentElement.dataset.theme = ['dark','light'].includes(theme) ? theme :
+    (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
+})();
+</script>
 <style nonce="{{ nonce }}">
+ :root, :root[data-theme=dark] {
+  color-scheme:dark; --bg:#0a101a; --panel:#111c2b; --line:#2b394b; --text:#edf3fc;
+  --muted:#a6b6ca; --mint:#67e6c0; --blue:#93c6ff; --amber:#ffd282; --red:#ff9b9d;
+  --gain:#67e6a7; --loss:#ff909b; --soft:#192638; --ink:#062720; --hero:#153139;
+  --shadow:#0002; --veil:#02060dbb; --cash:#889cb5; --code:#09111d;
+}
+:root[data-theme=light] {
+  color-scheme:light; --bg:#f4f6fa; --panel:#fff; --line:#dce3ee; --text:#122338;
+  --muted:#52657d; --mint:#006c61; --blue:#245daa; --amber:#905000; --red:#b82535;
+  --gain:#087344; --loss:#be243c; --soft:#eef3f9; --ink:#fff; --hero:#e3f5f1;
+  --shadow:#18447709; --veil:#0e203969; --cash:#8294ad; --code:#f1f5fa;
+}
 :root {
-  color-scheme:dark; --bg:#0a101a; --panel:#111c2b; --line:#28374b; --text:#edf3fc;
-  --muted:#a0b1c7; --mint:#67e6c0; --blue:#93c6ff; --amber:#ffd282; --red:#ff9b9d;
   font:14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
   font-variant-numeric:tabular-nums; background:var(--bg); color:var(--text);
 }
 * {box-sizing:border-box}
 [hidden] {display:none!important}
 body,h1,h2,p,dl,dd,pre {margin:0}
-body {background:radial-gradient(ellipse at 25% 0,#142637 0,transparent 40rem)}
-header {background:#0d1622; border-bottom:1px solid var(--line)}
+header {position:sticky; top:0; z-index:5; background:var(--panel); border-bottom:1px solid var(--line)}
 .wrap {width:min(1140px,92%); margin:auto}
 .row,.actions,.heading,.brand {display:flex; align-items:center; gap:10px; flex-wrap:wrap}
 .row,.heading {justify-content:space-between}
@@ -27,29 +44,26 @@ header .row {padding:15px 0; gap:8px 14px}
 .brand {font-size:17px; font-weight:700; letter-spacing:.03em}
 .brand svg {width:30px; height:30px}
 .identity {font-size:13px; color:var(--muted); overflow-wrap:anywhere}
-nav {display:flex; gap:20px; overflow-x:auto; white-space:nowrap; font-weight:500}
-nav a {color:var(--muted); text-decoration:none; padding:12px 0; border-bottom:2px solid transparent}
-nav a:hover,nav a:focus-visible {color:var(--mint); border-color:currentColor}
-main {padding:22px 0 56px; display:grid; gap:16px; grid-template-columns:minmax(0,1fr)}
+nav {display:flex; gap:22px; white-space:nowrap}
+nav button {padding:9px 0; background:none; color:var(--muted); border:none; border-radius:0; border-bottom:3px solid transparent}
+nav button[aria-selected=true] {color:var(--mint); border-color:currentColor}
+.view,.stack {display:grid; gap:18px; grid-template-columns:minmax(0,1fr)}
+main {padding:26px 0 64px}
 .heading {margin-bottom:16px}
 h1 {font-size:24px; letter-spacing:.03em}
 h2,summary {font-size:17px; font-weight:650}
 p,dt,.note {color:var(--muted); font-size:13px; overflow-wrap:anywhere}
 p+p,.actions,.message:not(:empty) {margin-top:12px}
 .message {overflow-wrap:anywhere; font-size:13px; color:var(--blue)}
+.badge,.tag {display:inline-flex; align-items:center; gap:7px; padding:3px 10px; border-radius:20px;
+  font-size:12px; font-weight:600; background:var(--soft); color:var(--blue)}
+.badge:before {content:""; display:block; width:7px; height:7px; border-radius:50%; background:currentColor}
 [data-tone=good] {color:var(--mint)}
 [data-tone=warn] {color:var(--amber)}
 [data-tone=bad] {color:var(--red)}
-.badge,.tag {display:inline-flex; align-items:center; gap:7px; padding:3px 10px; border-radius:20px;
-  font-size:12px; font-weight:600; background:#203249; color:var(--blue)}
-.badge:before {content:""; display:block; width:7px; height:7px; border-radius:50%; background:currentColor}
-.badge[data-tone=good] {background:#12352f; color:var(--mint)}
-.badge[data-tone=warn] {background:#3b3020; color:var(--amber)}
-.badge[data-tone=bad] {background:#412533; color:var(--red)}
-section,details,dialog {background:var(--panel); border:1px solid var(--line); border-radius:16px;
-  padding:18px; min-width:0; scroll-margin-top:16px; box-shadow:0 6px 18px #0001}
-section:target,details:target {border-color:#458677}
-#strategy {background:linear-gradient(115deg,#152f39 0%,#132434 55%,var(--panel)); border-color:#294654}
+section,dialog {background:var(--panel); border:1px solid var(--line); border-radius:16px;
+  padding:18px; min-width:0; scroll-margin-top:148px; box-shadow:0 6px 18px var(--shadow)}
+#strategy-config {background:linear-gradient(110deg,var(--hero),var(--panel) 68%)}
 .value {font-size:clamp(24px,6vw,32px); font-weight:650; letter-spacing:-.02em; overflow-wrap:anywhere}
 .stats {display:grid; gap:12px; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); margin-bottom:18px}
 dd {font-size:16px; font-weight:600; overflow-wrap:anywhere}
@@ -57,18 +71,18 @@ dd {font-size:16px; font-weight:600; overflow-wrap:anywhere}
   padding:14px 0; margin-top:12px; border-block:1px solid var(--line)}
 .facts dd {text-align:right; font-size:14px; font-weight:500}
 progress {display:block; width:100%; height:7px; margin:12px 0; border:none; border-radius:8px;
-  overflow:hidden; background:#28384c; accent-color:currentColor; color:var(--blue)}
-progress::-webkit-progress-bar {background:#28384c}
+  overflow:hidden; background:var(--line); accent-color:currentColor; color:var(--blue)}
+progress::-webkit-progress-bar {background:var(--line)}
 progress::-webkit-progress-value {background:currentColor; border-radius:8px}
 progress::-moz-progress-bar {background:currentColor}
-button,select,input,.button {font:inherit; color:inherit; background:#1c2a3e; border:1px solid #364860;
+button,select,input,.button {font:inherit; color:inherit; background:var(--soft); border:1px solid var(--line);
   padding:9px 14px; border-radius:9px; min-height:44px; max-width:100%}
 button,select,.button,summary {cursor:pointer}
 button,.button {display:inline-flex; align-items:center; justify-content:center; gap:6px; font-weight:600; text-decoration:none}
-button:hover:not(:disabled),select:hover,.button:hover {filter:brightness(1.2)}
+button:hover:not(:disabled),select:hover,.button:hover {border-color:var(--mint)}
 button:disabled,select:disabled {cursor:not-allowed; opacity:.52}
-button.primary,.button {background:var(--mint); border-color:transparent; color:#09251f}
-button.risk {color:var(--amber); border-color:#765835; background:#382d20}
+button.primary,.button {background:var(--mint); border-color:transparent; color:var(--ink)}
+button.risk {color:var(--amber); border-color:var(--amber); background:var(--soft)}
 :focus-visible {outline:3px solid var(--blue); outline-offset:3px}
 .actions>* {flex:1 1 auto}
 #auth-flow {border-top:1px solid var(--line); margin-top:16px; padding-top:16px}
@@ -77,31 +91,77 @@ input {font-size:16px; width:100%; background:var(--bg)}
 .scroll,pre {overflow:auto; max-height:360px; overscroll-behavior:contain}
 table {width:100%; border-collapse:collapse; white-space:nowrap; text-align:left; font-size:13px}
 th,td {padding:11px 14px; border-bottom:1px solid var(--line)}
-th {position:sticky; top:0; color:var(--muted); background:#192638; font-weight:500}
+th {position:sticky; top:0; color:var(--muted); background:var(--soft); font-weight:500}
 td:first-child {font-weight:600}
-tbody tr:hover {background:#162334}
+tbody tr:hover {background:var(--soft)}
 .num {text-align:right}
 .empty {padding:24px 0; text-align:center; color:var(--muted)}
-pre {background:#09111d; color:#c5d7eb; margin-top:14px; padding:14px; border-radius:8px;
+pre {background:var(--code); color:var(--text); margin-top:14px; padding:14px; border-radius:8px;
   font:13px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere}
 pre:empty {display:none}
 dialog {width:min(92%,430px); color:var(--text); padding:24px}
-dialog::backdrop {background:#02060dcc}
+dialog::backdrop {background:var(--veil)}
 dialog p {font-size:15px; margin-top:12px}
 dialog .actions {margin-top:24px}
+#theme {padding:8px; margin-left:auto; min-width:42px}
+#theme svg {width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round}
+[data-theme=light] .sun,[data-theme=dark] .moon {display:none}
+.small,small {display:block; color:var(--muted); font-size:12px; font-weight:400}
+.gain {color:var(--gain)} .loss {color:var(--loss)}
+.notice {background:var(--soft); color:var(--amber); padding:12px 16px; border-radius:10px; margin-bottom:14px}
+a {color:var(--blue)}
+summary {font-size:15px; padding:12px 0}
+details, #mode-note {margin-top:12px; border-top:1px solid var(--line)}
+#mode-note {padding-top:12px}
+.danger {border:1px dashed var(--red)} .danger summary {color:var(--red)}
+#ack {width:18px; min-height:18px; vertical-align:middle}
+#timers {scroll-margin-top:150px}
+.stats {gap:16px; grid-template-columns:repeat(2,minmax(0,1fr)); margin:16px 0}
+.stats dd {font-size:clamp(17px,2vw,23px); letter-spacing:-.02em}
+.statline {margin:14px 0; gap:8px; display:flex; flex-wrap:wrap; align-items:center}
+.statline button {border-radius:18px; font-size:13px; padding:5px 12px; min-height:36px}
+[aria-pressed=true] {color:var(--mint); border-color:var(--mint)}
+#search {width:190px; font-size:14px}
+#allocation svg,.meter {display:block; width:100%; height:9px; border-radius:5px; overflow:hidden}
+.meter {width:78px; height:5px; margin:5px 0 0 auto}
+.track {fill:var(--line)} .ext {color:var(--mint)} .managed {color:var(--blue)} .cash {color:var(--cash)}
+rect:not(.track) {fill:currentColor}
+.ranks {margin:18px 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px}
+.ranks .row {padding:8px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere}
+.ranks strong {font-size:13px}
+.scroll {margin:14px 0; border:1px solid var(--line); border-radius:10px}
+.scroll tr:last-child td {border:0}
+.name {max-width:200px; white-space:normal; overflow-wrap:anywhere}
+#overview-error:not(:empty) {margin-bottom:14px}
 @media(min-width:680px) {
-  .identity {margin-left:auto}
-  nav {gap:32px}
-  main {padding-top:32px; gap:20px}
-  section,details {padding:24px}
-  .actions>* {flex:0 1 auto}
-  .stats {grid-template-columns:repeat(3,minmax(0,1fr))}
+  .actions>* {flex:0 1 auto} nav {gap:34px}
+  .stats {grid-template-columns:repeat(4,minmax(0,1fr))}
+  section {padding:24px}
+  #strategy-config {display:grid; grid-template-columns:1fr 1.65fr; align-items:center; gap:28px}
+  .facts {margin:0; border:0; padding:0 0 0 24px; border-left:1px solid var(--line)}
 }
-@media(min-width:880px) {
-  main {grid-template-columns:minmax(0,1.12fr) minmax(0,1fr)}
-  .wide {grid-column:1/-1}
-  #strategy,#reauth {display:flex; flex-direction:column}
-  #strategy>.actions,#auth-options {margin-top:auto; padding-top:16px}
+#attr-ranges {margin:0}
+#attr-ranges [aria-pressed=true] {background:var(--mint); color:var(--ink)}
+#attr-include-closed {width:16px; min-height:16px; vertical-align:middle; accent-color:var(--mint)}
+#attr-data label {margin:0; font-size:13px}
+#attr-chart svg {width:100%; height:155px; display:block; margin:10px 0}
+.axis {stroke:var(--muted); stroke-width:.7}
+.bar-gain {color:var(--gain)} .bar-loss {color:var(--loss)}
+#attr-chart rect {opacity:.68}
+.cum-line {stroke:var(--blue); fill:none; stroke-width:2; stroke-linejoin:round; vector-effect:non-scaling-stroke}
+.cum-dot {fill:var(--blue)} .chart-label {fill:var(--muted); font-size:12px}
+#attr-notes {margin-top:8px; color:var(--amber)}
+.ranks .meter {margin:0; width:100%} .ranks>div {min-width:0}
+.ranks .row {gap:2px 10px} .ranks .row>span {overflow-wrap:anywhere; min-width:0}
+@media(max-width:540px) {.ranks {grid-template-columns:minmax(0,1fr)} #attr-chart svg {height:auto}}
+@media(max-width:679px) {
+  .identity {display:none} .brand {font-size:15px} .brand svg {width:22px}
+  header .row {gap:5px; padding:8px 0} .badge {padding:3px 6px; font-size:11px}
+  nav {justify-content:space-between; gap:6px} h1 {font-size:21px}
+  .wrap {width:94%} section {padding:15px} .view,.stack {gap:12px}
+  #header-auth {order:4} #theme {order:5}
+  #search {width:100%} .statline {gap:6px} .ranks {gap:10px}
+  button,select {padding:8px 10px} #theme {min-width:36px; padding:6px}
 }
 </style>
 </head>
@@ -111,42 +171,176 @@ dialog .actions {margin-top:24px}
     <div class="row">
       <div class="brand">
         <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <path d="M2 26 12 6h8L10 26Z" fill="#67e6c0"/>
-          <path d="M14 26 24 6h6L20 26Z" fill="#93c6ff"/>
+          <path d="M2 26 12 6h8L10 26Z" fill="var(--mint)"/>
+          <path d="M14 26 24 6h6L20 26Z" fill="var(--blue)"/>
         </svg>双策略 ETF
       </div>
       <span class="badge" id="mode">读取中</span>
+      <span class="badge" id="header-auth">授权状态</span>
+      <button id="theme" aria-label="切换浅色或深色主题">
+        <svg viewBox="0 0 24 24" class="sun" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+        <svg viewBox="0 0 24 24" class="moon" aria-hidden="true"><path d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/></svg>
+      </button>
       <span class="identity">{{ email }}</span>
     </div>
-    <nav aria-label="面板导航">
-      <a href="#overview">总览</a><a href="#reauth">授权</a><a href="#account">账户</a>
-      <a href="#ledger">执行记录</a><a href="#check">检查</a><a href="#logs">日志</a>
+    <nav role="tablist" aria-label="面板导航">
+      <button role="tab" id="tab-strategy" aria-controls="view-strategy" aria-selected="true">我的策略</button>
+      <button role="tab" id="tab-external" aria-controls="view-external" aria-selected="false">策略外持仓</button>
+      <button role="tab" id="tab-ops" aria-controls="view-ops" aria-selected="false">运维与设置</button>
     </nav>
   </div>
 </header>
-<main class="wrap" id="overview">
-  <div class="wide">
+<main class="wrap">
+  <div class="notice" id="warning" hidden><span id="warning-text"></span>　<a href="#reauth">前往运维页续签 →</a></div>
+  <div class="message" role="alert" id="overview-error"></div>
+  <noscript>请启用 JavaScript 后使用运维台。</noscript>
+  <div class="view" id="view-strategy" role="tabpanel" aria-labelledby="tab-strategy">
     <div class="row">
-      <div><h1>交易运维台</h1><p id="updated">正在读取策略状态…</p></div>
+      <div><h1>我的策略</h1><p id="updated">正在读取策略状态…</p></div>
       <button id="refresh" type="button">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
           <path d="M14 2v4h-4M14 6a6 6 0 1 0 0 4"/>
         </svg>刷新总览
       </button>
     </div>
-    <div class="message" role="alert" id="overview-error"></div>
-    <noscript>请启用 JavaScript 后使用运维台。</noscript>
-  </div>
-  <section id="strategy">
-    <div class="heading"><h2>策略配置</h2><span class="tag">USD</span></div>
-    <p>策略预算（非账户余额）</p><div class="value" id="capital">—</div>
+  <section id="strategy-config">
+    <div><p>策略预算 · USD（非账户余额）</p><div class="value" id="capital">—</div>
+      <strong id="mode-note" class="small"></strong><p>实盘开关与授权续签位于「运维与设置」。</p></div>
     <dl class="facts">
       <dt>执行时点</dt><dd id="timing">—</dd>
       <dt>托管标的</dt><dd id="tickers">—</dd>
       <dt>标的映射</dt><dd id="mapping">—</dd>
     </dl>
-    <div class="actions"><button type="button" id="switch" disabled>切换模式</button><span id="mode-note" class="note"></span></div>
-    <div class="message" role="status" id="switch-result"></div>
+  </section>
+  <section class="wide" id="account">
+    <div class="row">
+      <div><h2>账户与策略持仓</h2><p id="account-note">按需读取嘉信账户快照，金额单位为美元。</p></div>
+      <button type="button" id="load-account">读取策略实仓</button>
+    </div>
+    <div class="message" role="status" id="account-result"></div>
+    <div id="balances" hidden>
+      <dl class="stats">
+        <div><dt>账户净值</dt><dd id="net">—</dd></div>
+        <div><dt>策略持仓市值</dt><dd id="strategy-value">—</dd></div>
+        <div><dt>现金余额</dt><dd id="cash">—</dd></div>
+        <div><dt>已结算资金</dt><dd id="settled">—</dd></div>
+      </dl>
+      <div class="scroll" tabindex="0" role="region" aria-label="当前持仓">
+        <table><thead><tr><th>标的</th><th class="num">净持仓</th><th class="num">参考价 / 均价</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">当日盈亏</th></tr></thead>
+          <tbody id="positions"></tbody></table>
+      </div>
+    </div>
+  </section>
+  <section class="wide" id="ledger">
+    <div class="heading"><h2>策略执行记录</h2><span class="note">最近 30 个执行日</span></div>
+    <div class="scroll" tabindex="0" role="region" aria-label="交易执行记录">
+      <table><thead><tr><th>日期</th><th>执行状态</th><th>标的</th><th>方向</th><th class="num">已成交</th><th>订单状态</th></tr></thead>
+        <tbody id="entries"></tbody></table>
+    </div>
+  </section>
+  <section id="check">
+    <div class="heading"><h2>交易检查</h2><span class="tag">只读</span></div>
+    <p>本地演练生成计划，嘉信预检调用券商校验。两者均不会下单。</p>
+    <div class="actions">
+      <button type="button" id="dry-run">本地演练</button>
+      <button type="button" id="preview">嘉信预检</button>
+    </div>
+    <div class="message" id="check-result" role="status"></div>
+    <pre id="check-output" tabindex="0"></pre>
+  </section>
+  </div>
+  <div class="view" id="view-external" role="tabpanel" aria-labelledby="tab-external" hidden>
+    <div class="row">
+      <div><h1>策略外持仓</h1><p>同一嘉信账户 · 只读 · USD。按当前托管代码划分，同代码的手动持仓也归入策略。</p></div>
+      <button class="primary" id="sync">同步账户持仓</button>
+    </div>
+    <div id="sync-result" role="status" class="message">同步后查看资产分布、持仓明细和盈亏贡献。</div>
+    <div class="stack" id="portfolio" hidden>
+      <section>
+        <div class="notice" id="reservation" hidden></div><p id="etf-notice" hidden>检测到策略外 ETF，请核对是否与策略敞口重叠。</p>
+        <div class="row"><h2>账户资产分布</h2><span id="account-id" class="note"></span></div>
+        <dl class="stats" id="portfolio-stats"></dl>
+        <div id="allocation"></div><div id="legend" class="statline"></div>
+        <p>当日变动率按持仓市值与当日盈亏估算，交易会影响结果。买单占款仅估计近 60 天提交的委托。</p>
+      </section>
+      <section>
+        <div class="row"><h2>策略外持仓明细</h2><div class="row">
+          <input id="search" type="search" placeholder="搜索代码或名称" aria-label="搜索代码或名称">
+          <select id="sort" aria-label="持仓排序"><option value="market_value">按市值</option><option value="open_pl">按浮盈额</option>
+            <option value="open_pl_pct">按浮盈率</option><option value="day_pl">按当日盈亏</option><option value="weight_external_pct">按占比</option></select>
+        </div></div>
+        <div class="statline" id="filters"></div><div id="holdings"></div>
+        <p>浮盈优先用嘉信未实现盈亏，缺失时按市值与平均成本估算，期权按标准每张 100 股。参考价取行情或持仓市值折算。集中度和策略外占比按绝对市值计算，缺失值显示为 —。</p>
+      </section>
+      <section id="attribution-card">
+        <div class="row"><h2>累积盈亏贡献与集中度</h2>
+          <div class="statline" id="attr-ranges" role="group" aria-label="盈亏统计区间">
+            <button data-range="1w">近 1 周</button><button data-range="1m" aria-pressed="true">近 1 月</button>
+            <button data-range="3m">近 3 月</button><button data-range="6m">近半年</button>
+            <button data-range="inception" title="最长 720 天">开仓以来</button><button id="attr-refresh">刷新</button>
+          </div>
+        </div>
+        <div id="attr-result" role="status" class="message"></div>
+        <div id="attr-data" hidden>
+          <dl class="stats" id="attr-stats"></dl>
+          <p id="heavy" data-tone="warn"></p>
+          <div id="attr-chart"></div>
+          <div class="row"><p><span class="gain">■</span><span class="loss">■</span> 每日盈亏　<span class="managed">━ 累积盈亏</span> · USD</p><small id="attr-dates"></small></div>
+          <p id="attr-notes"></p>
+          <div class="ranks"><div><strong class="gain">盈利贡献前三</strong><div id="gainers"></div></div>
+            <div><strong class="loss">亏损拖累前三</strong><div id="losers"></div></div></div>
+          <div class="row"><strong>分标的区间归因</strong><div class="row">
+            <label><input type="checkbox" id="attr-include-closed" checked> 包含已清仓标的</label>
+            <select id="attr-sort" aria-label="归因排序"><option value="period_pnl">按累积盈亏</option>
+              <option value="return_pct">按区间收益率</option><option value="contribution_pct">按组合贡献</option>
+              <option value="win_days">按盈利天数</option><option value="win_rate_pct">按日胜率</option></select>
+          </div></div>
+          <div id="attr-table"></div>
+          <p>按美东日期统计，盘中为估算。日胜率 = 盈利天数 ÷ 盈亏天数，持平日不计。盈亏含股息，成交净额已扣费。开仓以来最多回看 720 天。</p>
+          <p>单票收益率按期初市值与区间买入额之和计算（纯空头用卖出额）。组合收益率按日复合估算，贡献按区间平均资金计算，两者不直接相加对比。清仓筛选只影响表格。</p>
+        </div>
+      </section>
+    </div>
+    <section>
+      <div class="row"><h2>交易订单</h2><div class="row">
+        <select id="orders-days" aria-label="订单区间"><option value="7">近 7 天</option><option value="30" selected>近 30 天</option><option value="90">近 90 天</option><option value="360">近 360 天</option></select>
+        <select id="orders-scope" aria-label="订单范围"><option value="external">仅策略外</option><option value="all">全账户</option></select>
+        <button id="load-orders">读取订单</button></div></div>
+      <div id="orders-result" class="message" role="status"></div>
+      <div id="orders-data" hidden><div class="statline" id="order-counts"></div>
+        <div id="active-orders"></div><strong>历史订单</strong><div id="past-orders"></div>
+        <p>按下单时间查询，最多读取 500 条，历史表取前 200 条中的非活跃订单。组合单均价为各腿成交加权价。</p>
+      </div>
+    </section>
+    <section>
+      <div class="row"><h2>区间成交与现金流</h2><div class="row">
+        <select id="transactions-days" aria-label="流水区间"><option value="30">近 30 天</option><option value="90" selected>近 90 天</option><option value="180">近 180 天</option><option value="360">近 360 天</option></select>
+        <select id="transactions-scope" aria-label="流水范围"><option value="external">仅策略外</option><option value="all">全账户</option></select>
+        <button id="load-transactions">读取交易流水</button></div></div>
+      <div id="transactions-result" class="message" role="status"></div>
+      <div id="transactions-data" hidden>
+        <dl class="stats" id="flow-stats"></dl><p id="transfers"></p>
+        <p>使用嘉信净额，手续费不重复扣减。交易净现金流不是已实现盈亏。无标的的息款和出入金是全账户数据，不归属具体策略。</p>
+        <div class="statline"><button id="by-symbol" aria-pressed="true">按标的汇总</button><button id="by-time" aria-pressed="false">流水明细</button></div>
+        <div id="grouped"></div><div id="individual" hidden></div><p>按标的展示前 50 项，明细展示最近 150 条。</p>
+      </div>
+    </section>
+  </div>
+  <div class="view" id="view-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
+    <h1>运维与设置</h1>
+  <section id="logs">
+    <div class="heading"><h2>服务日志</h2></div>
+    <div class="actions">
+      <select id="unit" aria-label="选择服务">
+        <option value="dual-etf-trade.service">交易执行</option>
+        <option value="dual-etf-morning.service">早间简报</option>
+        <option value="dual-etf-ops.service">运维面板</option>
+      </select>
+      <button type="button" id="load-logs">读取日志</button>
+    </div>
+    <div class="message" id="logs-result" role="status"></div>
+    <pre id="logs-output" tabindex="0"></pre>
+    <details><summary>定时任务</summary><pre id="timers" tabindex="0"></pre></details>
   </section>
   <section id="reauth">
     <div class="heading"><h2>嘉信授权</h2><span class="badge" id="health">读取中</span></div>
@@ -154,6 +348,7 @@ dialog .actions {margin-top:24px}
     <div class="value" id="remaining">—</div>
     <progress id="lifetime" max="604800" value="0" aria-label="七天授权剩余时间"></progress>
     <p>到期时间（北京）<br><strong id="expires">—</strong></p>
+    <details id="reauth-drawer"><summary>重新授权 / 续签</summary>
     <div class="actions" id="auth-options">
       <button type="button" class="primary" id="manual" disabled>手动授权</button>
       <button type="button" id="auto" hidden>自动回调授权</button>
@@ -172,62 +367,24 @@ dialog .actions {margin-top:24px}
       </div>
       <p id="auth-expiry"></p>
     </div>
+    </details>
     <div class="message" id="auth-result" role="status"></div>
   </section>
-  <section class="wide" id="account">
-    <div class="row">
-      <div><h2>账户与策略持仓</h2><p id="account-note">按需读取嘉信账户快照，金额单位为美元。</p></div>
-      <button type="button" id="load-account">读取账户</button>
-    </div>
-    <div class="message" role="status" id="account-result"></div>
-    <div id="balances" hidden>
-      <dl class="stats">
-        <div><dt>账户净值</dt><dd id="net">—</dd></div>
-        <div><dt>现金余额</dt><dd id="cash">—</dd></div>
-        <div><dt>已结算资金</dt><dd id="settled">—</dd></div>
-      </dl>
-      <div class="scroll" tabindex="0" role="region" aria-label="当前持仓">
-        <table><thead><tr><th>标的</th><th class="num">净持仓</th><th class="num">平均成本</th><th class="num">市值</th></tr></thead>
-          <tbody id="positions"></tbody></table>
-      </div>
-    </div>
+  <section class="danger">
+    <h2>危险操作区 · 实盘交易开关</h2>
+    <details id="danger-switch-drawer"><summary>展开实盘开关控制</summary>
+      <p id="danger-note"></p>
+      <div class="actions"><button type="button" id="switch" disabled>切换模式</button></div>
+    </details>
+    <div class="message" role="status" id="switch-result"></div>
   </section>
-  <section class="wide" id="ledger">
-    <div class="heading"><h2>执行记录</h2><span class="note">按交易日列示</span></div>
-    <div class="scroll" tabindex="0" role="region" aria-label="交易执行记录">
-      <table><thead><tr><th>日期</th><th>执行状态</th><th>标的</th><th>方向</th><th class="num">已成交</th><th>订单状态</th></tr></thead>
-        <tbody id="entries"></tbody></table>
-    </div>
-  </section>
-  <section id="check">
-    <div class="heading"><h2>交易检查</h2><span class="tag">只读</span></div>
-    <p>本地演练生成计划，嘉信预检调用券商校验。两者均不会下单。</p>
-    <div class="actions">
-      <button type="button" id="dry-run">本地演练</button>
-      <button type="button" id="preview">嘉信预检</button>
-    </div>
-    <div class="message" id="check-result" role="status"></div>
-    <pre id="check-output" tabindex="0"></pre>
-  </section>
-  <section id="logs">
-    <div class="heading"><h2>服务日志</h2></div>
-    <div class="actions">
-      <select id="unit" aria-label="选择服务">
-        <option value="dual-etf-trade.service">交易执行</option>
-        <option value="dual-etf-morning.service">早间简报</option>
-        <option value="dual-etf-ops.service">运维面板</option>
-      </select>
-      <button type="button" id="load-logs">读取日志</button>
-    </div>
-    <div class="message" id="logs-result" role="status"></div>
-    <pre id="logs-output" tabindex="0"></pre>
-  </section>
-  <details class="wide"><summary>定时任务</summary><pre id="timers" tabindex="0"></pre></details>
+  </div>
 </main>
 <dialog id="confirmation" aria-labelledby="question" aria-describedby="effect schedule">
   <h2 id="question"></h2>
   <p id="effect"></p>
   <p id="schedule" data-tone="warn">变更从下一次定时任务调用起生效，不影响正在运行的任务，也不会撤销或修改已提交的订单。</p>
+  <label id="ack-label" hidden><input type="checkbox" id="ack"> 我已知晓将以当前策略预算提交真实订单</label>
   <div class="actions">
     <button type="button" id="cancel" autofocus>取消</button>
     <button type="button" id="confirm"></button>
@@ -285,10 +442,42 @@ dialog .actions {margin-top:24px}
       valuesRow.forEach((value, index) => {
         const cell = row.insertCell();
         if (numericColumns.includes(index)) cell.className = 'num';
-        cell.textContent = value ?? '—';
+        cell.append(value ?? '—');
       });
     }
   }
+
+  $('theme').onclick = () => {
+    const root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+    try { localStorage.setItem('ops-theme', root.dataset.theme); } catch {}
+  };
+  const tabs = ['strategy','external','ops'];
+  function route() {
+    const hash = location.hash.slice(1);
+    const view = ['ops','reauth','logs','timers'].includes(hash) ? 'ops' : hash === 'external' ? hash : 'strategy';
+    for (const key of tabs) {
+      $('view-'+key).hidden = key !== view;
+      $('tab-'+key).setAttribute('aria-selected', String(key === view));
+      $('tab-'+key).tabIndex = key === view ? 0 : -1;
+    }
+    if (dialog.open) dialog.close();
+    $('danger-switch-drawer').open = false;
+    $('reauth-drawer').open = hash === 'reauth' || !!pending;
+    if (hash === 'timers') $('timers').parentElement.open = true;
+    if (['reauth','logs','timers','check','account','ledger'].includes(hash)) $(hash).scrollIntoView();
+    else window.scrollTo(0,0);
+  }
+  tabs.forEach((name,i) => {
+    const tab = $('tab-'+name);
+    tab.onclick = () => location.hash = name;
+    tab.onkeydown = e => {
+      if (!['ArrowRight','ArrowLeft'].includes(e.key)) return;
+      const target = $('tab-'+tabs[(i+(e.key==='ArrowRight'?1:2))%3]);
+      target.click(); target.focus();
+    };
+  });
+  window.addEventListener('hashchange', route);
 
   let enabled = null;
   let tokenDeadline = null;
@@ -304,6 +493,14 @@ dialog .actions {margin-top:24px}
       const remaining = secondsLeft(tokenDeadline);
       text('remaining', duration(remaining));
       $('lifetime').value = remaining;
+      const warn = remaining <= 172800;
+      $('warning').hidden = !warn;
+      message('header-auth', !remaining ? '授权过期' : `授权剩 ${remaining >= 86400 ? Math.floor(remaining/86400)+'天' : Math.ceil(remaining/3600)+'小时'}`, !remaining ? 'bad' : warn ? 'warn' : 'good');
+      if (warn) {
+        text('warning-text', remaining ? '嘉信授权将在 48 小时内到期。' : '嘉信授权已过期。');
+        message('health', '即将过期', 'warn');
+        $('lifetime').dataset.tone = 'warn';
+      }
       if (!remaining) {
         message('health', '已过期', 'bad');
         $('lifetime').dataset.tone = 'bad';
@@ -325,6 +522,8 @@ dialog .actions {margin-top:24px}
     const tone = status === 'OK' ? 'good' : status === 'WARNING' ? 'warn' : 'bad';
     const labels = {OK:'有效', WARNING:'即将过期', EXPIRED:'已过期', MISSING:'未授权', UNAVAILABLE:'授权不可用', ERROR:'授权异常'};
     message('health', labels[status] || status || '未知', tone);
+    message('header-auth', labels[status] || '授权未知', tone);
+    $('warning').hidden = true;
     text('expires', token?.expires_at_bjt?.replace('T',' ').slice(0,19) || '—');
     text('remaining', '—');
     $('lifetime').dataset.tone = tone;
@@ -333,6 +532,7 @@ dialog .actions {margin-top:24px}
   }
   function renderMode(value) {
     enabled = value;
+    text('danger-note', value === true ? '当前为实盘模式，定时任务可提交真实订单。' : value === false ? '当前为预览模式，定时任务不会下单。' : '状态未知，请刷新总览。');
     $('switch').disabled = !!pending || typeof value !== 'boolean';
     $('switch').classList.toggle('risk', value === false);
     if (typeof value !== 'boolean') {
@@ -384,12 +584,18 @@ dialog .actions {margin-top:24px}
       `将允许策略以 ${$('capital').textContent} 的预算提交真实订单，可能产生实际亏损。`);
     text('confirm', `确认${action}`);
     $('confirm').className = enabled ? 'primary' : 'risk';
+    $('ack-label').hidden = enabled;
+    $('ack').checked = false;
+    $('confirm').disabled = !enabled;
     dialog.showModal();
   });
+  $('ack').onchange = () => { $('confirm').disabled = !enabled && !$('ack').checked; };
   $('cancel').addEventListener('click', () => dialog.close());
   $('confirm').addEventListener('click', async () => {
+    if (!dialog.open || typeof enabled !== 'boolean' || (!enabled && !$('ack').checked)) return;
     const target = !enabled;
     dialog.close();
+    $('danger-switch-drawer').open = false;
     disable(['switch','refresh','manual','auto'], true);
     message('switch-result', '正在保存模式…');
     try {
@@ -474,7 +680,7 @@ dialog .actions {margin-top:24px}
   if (new URLSearchParams(location.search).get('reauth') === 'ok') {
     message('auth-result', '自动授权已返回，请核对授权有效期。', 'good');
     history.replaceState(null, '', location.pathname + '#reauth');
-    $('reauth').scrollIntoView();
+    // The router opens the authorization section without starting OAuth.
   }
 
   $('load-account').addEventListener('click', async () => {
@@ -486,8 +692,9 @@ dialog .actions {margin-top:24px}
       text('net', usd(data.liquidation_value));
       text('cash', usd(data.cash_balance));
       text('settled', usd(data.settled_funds));
-      rows('positions', data.positions.map(p => [p.symbol, p.net_quantity, usd(p.average_price), usd(p.market_value)]),
-           [1,2,3], '当前无策略持仓');
+      text('strategy-value', usd(data.strategy_market_value));
+      rows('positions', data.positions.map(p => [p.symbol, p.net_quantity, prices(p), usd(p.market_value),
+           profit(p.open_pl,p.open_pl_pct), profit(p.day_pl,p.day_pl_pct)]), [1,2,3,4,5], '当前无策略持仓');
       text('account-note', `账户 ${data.account_number_masked} · ${clock.format(new Date())} 北京时间 · USD`);
       text('account-result', '');
       text('load-account', '刷新账户');
@@ -498,6 +705,288 @@ dialog .actions {margin-top:24px}
       $('load-account').disabled = false;
     }
   });
+  const pct = n => Number.isFinite(n) ? `${n.toFixed(2)}%` : '—';
+  const tint = n => n > 0 ? 'gain' : n < 0 ? 'loss' : '';
+  const signed = n => (n > 0 ? '+' : '') + usd(n);
+  function el(tag, value, cls='') {
+    const node = document.createElement(tag);
+    node.className = cls;
+    if (value != null) node.append(value);
+    return node;
+  }
+  function pair(first, second, cls='') {
+    const box = el('div', first, cls);
+    box.append(el('small',second,cls));
+    return box;
+  }
+  const profit = (n, rate) => pair(signed(n),pct(rate),tint(n));
+  const prices = p => pair(usd(p.mark_price),usd(p.average_price));
+  const tags = (id, items) => $(id).replaceChildren(...items.map(t => el('span',t,'tag')));
+  function stats(id, values) {
+    $(id).replaceChildren(...values.map(([title,value,detail,cls]) => {
+      const block = el('div');
+      block.append(el('dt',title),el('dd',value,cls),el('small',detail));
+      return block;
+    }));
+  }
+  function table(id, headings, values, numeric=[], empty='暂无记录') {
+    const wrap = el('div',null,'scroll');
+    wrap.tabIndex = 0;
+    const grid = el('table');
+    const header = grid.createTHead().insertRow();
+    headings.forEach((name,i) => header.append(el('th',name,numeric.includes(i)?'num':'')));
+    const body = grid.createTBody();
+    body.id = id+'-body';
+    wrap.append(grid);
+    $(id).replaceChildren(wrap);
+    rows(body.id,values,numeric,empty);
+  }
+  function svgNode(tag, attrs) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg',tag);
+      for (const [key,value] of Object.entries(attrs)) node.setAttribute(key,value);
+      return node;
+    }
+  function bar(segments, cls='meter') {
+    const svg = svgNode('svg',{viewBox:'0 0 100 8',preserveAspectRatio:'none',class:cls,'aria-hidden':'true'});
+    for (const [x,width,color] of [[0,100,'track'],...segments]) {
+      svg.append(svgNode('rect',{x,y:0,width,height:8,class:color}));
+    }
+    return svg;
+  }
+  let portfolio, filter = '';
+  function renderHoldings() {
+    const search = $('search').value.trim().toUpperCase();
+    const field = $('sort').value;
+    const match = p => !filter || (filter === 'win' ? p.open_pl > 0 : filter === 'loss' ? p.open_pl < 0 : p.category_key === filter);
+    const list = portfolio.positions.filter(p => match(p) && [p.symbol,p.description,p.underlying_symbol].some(v => v?.toUpperCase().includes(search)));
+    const sortValue = p => p[field] == null ? -Infinity : field === 'market_value' ? Math.abs(p[field]) : p[field];
+    list.sort((a,b) => sortValue(b)-sortValue(a));
+    const max = list.reduce((m,p) => Math.max(m,Math.abs(p.open_pl || 0)),1);
+    table('holdings',['标的','净持仓','参考价 / 均价','市值','策略外 / 账户','浮动盈亏','当日盈亏'],list.map(p => {
+      const name = pair(p.symbol,p.description || [p.underlying_symbol,p.put_call].filter(Boolean).join(' '));
+      name.className = 'name';
+      name.append(el('span',p.category_label,'tag'));
+      const pnl = profit(p.open_pl,p.open_pl_pct);
+      const width = 50*Math.abs(p.open_pl)/max;
+      if (p.open_pl != null) pnl.append(bar([[p.open_pl < 0 ? 50-width : 50,width,tint(p.open_pl)]]));
+      return [name,p.net_quantity,prices(p),usd(p.market_value),pair(pct(p.weight_external_pct),pct(p.weight_account_pct)),pnl,profit(p.day_pl,p.day_pl_pct)];
+    }),[1,2,3,4,5,6],'没有符合条件的持仓');
+  }
+  let activeRange = '1m', attribution, attrRequest = 0;
+  const signedPct = n => (n > 0 ? '+' : '') + pct(n);
+  function renderChart(series) {
+    const chart = $('attr-chart');
+    chart.replaceChildren();
+    if (!series.length) { text('attr-chart','暂无可用日线'); text('attr-dates',''); return; }
+    const svg = svgNode('svg',{viewBox:'0 0 640 160',role:'img','aria-label':'每日盈亏柱与累积盈亏折线（美元）'});
+    const values = series.flatMap(d => [d.daily_pnl,d.cum_pnl]);
+    const hi = Math.max(0,...values), lo = Math.min(0,...values);
+    const y = v => hi === lo ? 80 : 14 + (hi-v)*132/(hi-lo);
+    const step = 560/series.length, width = step*.72;
+    const x = i => 70+(i+.5)*step;
+    for (const n of new Set([0,hi,lo])) {
+      if (n && Math.abs(y(n)-y(0)) < 14) continue;
+      const label = svgNode('text',{x:63,y:y(n)+4,'text-anchor':'end',class:'chart-label'});
+      label.textContent = n.toLocaleString('en-US',{maximumFractionDigits:Math.abs(n)<10?2:0});
+      svg.append(label);
+    }
+    svg.append(svgNode('line',{x1:70,x2:630,y1:y(0),y2:y(0),class:'axis'}));
+    const points = [];
+    series.forEach((d,i) => {
+      const v = d.daily_pnl;
+      const rect = svgNode('rect',{x:x(i)-width/2,y:Math.min(y(0),y(v)),width,height:Math.abs(y(0)-y(v)),class:v>=0?'bar-gain':'bar-loss'});
+      const title = svgNode('title',{});
+      title.textContent = `${d.date} · 当日 ${signed(v)} · 累积 ${signed(d.cum_pnl)}`;
+      rect.append(title); svg.append(rect);
+      points.push(`${x(i)},${y(d.cum_pnl)}`);
+    });
+    const last = series[series.length-1];
+    svg.append(svgNode('polyline',{points:points.join(' '),class:'cum-line'}),
+      svgNode('circle',{cx:x(series.length-1),cy:y(last.cum_pnl),r:3,class:'cum-dot'}));
+    chart.append(svg);
+    text('attr-dates',`${series[0].date} → ${last.date} · 图中合计 ${signed(last.cum_pnl)}`);
+  }
+  function renderAttributionTable() {
+    const field = $('attr-sort').value;
+    const list = attribution.symbols.filter(r => $('attr-include-closed').checked || r.is_held);
+    list.sort((a,b) => (b[field] ?? -Infinity) - (a[field] ?? -Infinity));
+    table('attr-table',['标的','区间盈亏','区间收益率','组合贡献','盈利天','亏损天','日胜率','股息'],list.map(r => {
+      const name = pair(r.symbol,r.status_label+(r.predates_lookback?' · 早于流水起点':'')+(r.estimated_from_open_pl?' · 仅浮盈':''));
+      name.className='name';
+      return [name,el('strong',signed(r.period_pnl),tint(r.period_pnl)),el('span',signedPct(r.return_pct),tint(r.return_pct)),
+        el('span',signedPct(r.contribution_pct),tint(r.contribution_pct)),r.win_days,r.loss_days,pct(r.win_rate_pct),usd(r.dividend_usd)];
+    }),[1,2,3,4,5,6,7],'所选区间暂无匹配标的');
+  }
+  function renderAttribution(data) {
+    attribution = data;
+    const {summary:s,meta:m,concentration:c,pnl_leaders:leaders,symbols} = data;
+    const partial = symbols.some(r => r.period_pnl == null);
+    stats('attr-stats',[
+      [partial?'区间累积盈亏 · 部分':'区间累积盈亏',signed(s.period_pnl),`含股息 ${usd(s.dividend_usd)} · 费 ${usd(s.fees_usd)}`,tint(s.period_pnl)],
+      ['盈利 / 亏损天数',s.active_days?`${s.win_days} 盈 / ${s.loss_days} 亏`:'—',`日胜率 ${pct(s.win_rate_pct)} · 单日最佳 ${signed(s.max_win_day)} / 最差 ${signed(s.max_loss_day)}`],
+      ['区间组合收益率',signedPct(s.return_pct),`${m.start_date} → ${m.end_date} · 已清仓 ${m.closed_symbol_count} 项`,tint(s.return_pct)],
+      ['当前持仓集中度',`${c.top1_symbol || '—'} ${pct(c.top1_pct)}`,`前三 ${pct(c.top3_pct)} · 前五 ${pct(c.top5_pct)}`]
+    ]);
+    text('heavy',c.single_over_25_symbols.length?'当前单项占比超过 25%：'+c.single_over_25_symbols.join('、'):'');
+    const notes = [];
+    if (m.history_limited) notes.push('早期流水读取失败，最多回看 360 天。');
+    if (m.missing_date) notes.push('有流水缺少日期，结果可能不完整。');
+    if (m.has_predated_positions) notes.push('部分持仓早于流水起点，仅统计可查区间。');
+    if (m.has_transfers_or_splits) notes.push('检测到转入转出或拆股，请核对数量及价格调整。');
+    if (symbols.some(r => !r.has_daily_history)) notes.push('期权等无日线标的不计入图表、日胜率与逐日复合收益，可核算的盈亏仍计入合计。');
+    if (partial) notes.push('缺少期初价或流水不完整的标的显示为 —，不计入盈亏合计。');
+    text('attr-notes',notes.join(' '));
+    renderChart(data.daily_series);
+    const max = Math.max(.01,...symbols.map(r => Math.abs(r.period_pnl || 0)));
+    for (const key of ['gainers','losers']) {
+      const rows = leaders['top_'+key];
+      $(key).replaceChildren(...rows.map(r => {
+        const n = r.period_pnl, line = el('div',null,'row');
+        line.append(el('span',r.symbol+(r.is_held?'':' · 已清仓')),el('strong',`${signed(n)} (${signedPct(r.contribution_pct)})`,tint(n)),
+          bar([[0,100*Math.abs(n)/max,tint(n)]]));
+        return line;
+      }));
+      if (!rows.length) text(key,'—');
+    }
+    renderAttributionTable();
+  }
+  const ranges = $('attr-ranges').querySelectorAll('[data-range]');
+  async function loadAttribution(key,force=false) {
+    const seq = ++attrRequest;
+    activeRange = key;
+    ranges.forEach(b => b.setAttribute('aria-pressed',String(b.dataset.range === key)));
+    $('attr-refresh').disabled = true;
+    $('attr-data').hidden = true;
+    message('attr-result','正在核对历史流水和日线…');
+    try {
+      const data = await api(`/api/external-attribution?range=${key}${force?'&force=1':''}`);
+      if (seq !== attrRequest) return;
+      renderAttribution(data);
+      $('attr-data').hidden = false;
+      text('attr-result','');
+    } catch (e) {
+      if (seq === attrRequest) message('attr-result',e.message+' 可单独刷新归因。','bad');
+    } finally { if (seq === attrRequest) $('attr-refresh').disabled = false; }
+  }
+  ranges.forEach(b => b.onclick = () => loadAttribution(b.dataset.range));
+  $('attr-refresh').onclick = () => loadAttribution(activeRange,true);
+  $('attr-sort').onchange = $('attr-include-closed').onchange = renderAttributionTable;
+  function renderPortfolio(data) {
+    portfolio = data;
+    const s = data.summary, {by_category} = data.analysis;
+    text('account-id',`嘉信 ${s.account_number_masked} · 账户净值 ${usd(s.liquidation_value)}`);
+    $('etf-notice').hidden = !s.has_external_etf;
+    $('reservation').hidden = s.external_open_buy_usd === 0 && !s.has_unpriced_open_buy;
+    text('reservation',s.external_open_buy_usd == null ? '未能读取挂单，现金占用未知。' :
+      `策略外买单预计占用 ${usd(s.external_open_buy_usd)}，可能影响策略可用现金。`+(s.has_unpriced_open_buy?'另有未定价买单未计入。':''));
+    stats('portfolio-stats',[
+      ['策略外市值',usd(s.external_market_value),`${s.position_count} 项 · 占净值 ${pct(s.external_weight_of_account_pct)}`],
+      ['浮动盈亏',signed(s.external_open_pl),`${pct(s.external_open_pl_pct)} · 成本 ${usd(s.external_cost_basis)}`,tint(s.external_open_pl)],
+      ['当日盈亏',signed(s.external_day_pl),pct(s.external_day_pl_pct),tint(s.external_day_pl)],
+      ['账户现金',usd(s.cash_balance),`已结算 ${usd(s.settled_funds)}`]
+    ]);
+    const allocation = [['策略外',s.external_market_value,'ext'],['策略内',s.strategy_market_value,'managed'],['现金',s.cash_balance,'cash']];
+    const total = allocation.reduce((sum,[,v]) => sum+v,0);
+    $('legend').replaceChildren(...allocation.map(([k,v,color]) => el('span',`● ${k} ${usd(v)}`,color)));
+    let offset = 0;
+    $('allocation').replaceChildren();
+    if (total > 0 && allocation.every(([,v]) => Number.isFinite(v) && v>=0)) {
+      $('allocation').append(bar(allocation.map(([,v,color]) => {
+        const width = v*100/total;
+        offset += width;
+        return [offset-width,width,color];
+      }),''));
+    }
+    filter = '';
+    const choices = [['','全部'],['win','盈利'],['loss','亏损'],...by_category.map(g => [g.key,g.label])];
+    $('filters').replaceChildren(...choices.map(([key,label]) => {
+      const button = el('button',label);
+      button.setAttribute('aria-pressed',String(key === filter));
+      button.onclick = () => {
+        filter = key;
+        for (const b of $('filters').children) b.setAttribute('aria-pressed',String(b===button));
+        renderHoldings();
+      };
+      return button;
+    }));
+    renderHoldings();
+  }
+  $('sort').onchange = $('search').oninput = renderHoldings;
+  $('sync').onclick = async () => {
+    $('sync').disabled = true;
+    $('portfolio').hidden = true;
+    message('sync-result','正在读取嘉信持仓和挂单…');
+    try {
+      renderPortfolio(await api('/api/external-portfolio'));
+      $('portfolio').hidden = false;
+      loadAttribution(activeRange);
+      message('sync-result',`持仓同步于 ${clock.format(new Date())} 北京时间 · 订单和流水按下方所选区间单独读取`);
+    } catch (e) { message('sync-result',e.message,'bad'); }
+    finally { $('sync').disabled = false; }
+  };
+
+  function timeLabel(raw) {
+    if (!raw) return '—';
+    const date = new Date(raw);
+    return isNaN(date) || raw.length === 10 ? raw : clock.format(date);
+  }
+  const actions = {BUY:'买入',SELL:'卖出',BUY_TO_OPEN:'买入开仓',SELL_TO_OPEN:'卖出开仓',BUY_TO_CLOSE:'买入平仓',
+    SELL_TO_CLOSE:'卖出平仓',BUY_TO_COVER:'买入回补',SELL_SHORT:'卖空',DIVIDEND:'股息',INTEREST:'息款',DEPOSIT:'入金',WITHDRAWAL:'出金'};
+  function renderOrders(data) {
+    tags('order-counts',[`活跃 ${data.active_count}`,`已成交 ${data.filled_count}`,`已撤单 ${data.canceled_count}`]);
+    if (data.possibly_truncated) $('order-counts').append('达到读取上限，请缩短区间。');
+    const active = $('active-orders');
+    active.hidden = !data.active_count;
+    if (data.active_count) {
+      table('active-orders',['活跃挂单','方向','限价 / 止损','剩余量','策略外买单占款','状态'],
+        data.active_orders.map(o => [o.symbol,actions[o.instruction] || o.instruction,pair(usd(o.limit_price),usd(o.stop_price)),
+          o.remaining_quantity,usd(o.estimated_open_buy_usd),el('span',o.status,'tag')]),[2,3,4]);
+      active.dataset.tone = 'warn';
+    }
+    table('past-orders',['下单时间（北京）','标的','方向','类型','委托价 / 成交均价','成交 / 委托量','状态'],
+      data.orders.filter(o => !o.is_active).map(o => [timeLabel(o.entered_time),o.symbol,actions[o.instruction] || o.instruction,
+        o.order_type,pair(usd(o.limit_price ?? o.stop_price),usd(o.avg_fill_price)),`${o.filled_quantity} / ${o.quantity}`,el('span',o.status,'tag')]),[4,5]);
+  }
+  function renderFlows(data) {
+    const s = data.summary;
+    stats('flow-stats',[
+      ['累计买入',usd(s.buy_total_usd),`${s.buy_count} 笔`],['累计卖出',usd(s.sell_total_usd),`${s.sell_count} 笔`],
+      ['交易净现金流',signed(s.net_trade_cashflow_usd),`手续费 ${usd(s.total_fees_usd)}`],
+      ['股息与利息',usd(s.dividend_and_interest_usd),`股息 ${usd(s.dividend_usd)} · 息款 ${usd(s.interest_usd)}`]
+    ]);
+    text('transfers',`入金 ${usd(s.deposit_usd)} · 出金 ${usd(s.withdrawal_usd)}`+
+      (s.missing_amount_count ? ` · ${s.missing_amount_count} 条缺少净额，未计入金额` : ''));
+    table('grouped',['标的','买入 / 笔数','卖出 / 笔数','股息','手续费','净现金流'],data.by_symbol.map(t => [t.symbol,
+      pair(usd(t.buy_usd),t.buy_count),pair(usd(t.sell_usd),t.sell_count),usd(t.dividend_usd),usd(t.fees_usd),signed(t.net_cashflow_usd)]),[1,2,3,4,5]);
+    table('individual',['时间（北京）','标的','类型','数量','价格','手续费','净额'],data.transactions.map(t => [timeLabel(t.time || t.trade_date),
+      t.symbol,actions[t.action] || t.tx_type,t.quantity,usd(t.price),usd(t.fees),signed(t.net_amount)]),[3,4,5,6]);
+  }
+  for (const key of ['by-symbol','by-time']) {
+    $(key).onclick = () => {
+      const grouped = key === 'by-symbol';
+      $('grouped').hidden = !grouped;
+      $('individual').hidden = grouped;
+      $('by-symbol').setAttribute('aria-pressed',String(grouped));
+      $('by-time').setAttribute('aria-pressed',String(!grouped));
+    };
+  }
+  for (const [key,render] of [['orders',renderOrders],['transactions',renderFlows]]) {
+    const controls = ['load-'+key,key+'-scope',key+'-days'];
+    const [button,scope,days] = controls.map($);
+    const reset = () => { $(key+'-data').hidden = true; text(key+'-result',''); };
+    scope.onchange = days.onchange = reset;
+    button.onclick = async () => {
+      reset(); disable(controls,true);
+      message(key+'-result','正在读取…');
+      try {
+        render(await api(`/api/${key}?scope=${scope.value}&days=${days.value}`));
+        $(key+'-data').hidden = false;
+        message(key+'-result',`读取于 ${clock.format(new Date())} 北京时间`);
+      } catch (e) { message(key+'-result',e.message,'bad'); }
+      finally { disable(controls,false); }
+    };
+  }
+
   async function readOutput(kind, controls, path, body) {
     const status = `${kind}-result`;
     const output = `${kind}-output`;
@@ -528,6 +1017,7 @@ dialog .actions {margin-top:24px}
     readOutput('logs', ['load-logs','unit'], `/api/logs?unit=${encodeURIComponent($('unit').value)}`);
   });
   $('refresh').addEventListener('click', refresh);
+  route();
   setInterval(tick, 1000);
   refresh();
 })();

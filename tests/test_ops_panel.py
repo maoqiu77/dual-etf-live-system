@@ -10,7 +10,7 @@ from unittest.mock import Mock
 from joserfc import jwk, jwt
 import pytest
 
-from dual_etf_live import ops_panel as ops
+from dual_etf_live import ops_panel as ops, schwab_readonly as sr
 from dual_etf_live.notifier import build_token_expiry_cards, build_token_reauth_success_cards, build_live_switch_cards
 
 
@@ -73,7 +73,8 @@ OPS_PANEL_SCHWAB_CALLBACK_URL=https://ops.example.com/schwab/callback
 
 def test_access(panel):
     assert panel.c.get('/healthz').json == {'ok': True}
-    for path in ('/', '/api/overview', '/api/logs', '/schwab/callback', '/api/account'):
+    for path in ('/', '/api/overview', '/api/logs', '/schwab/callback', '/api/account',
+                 '/api/external-portfolio', '/api/external-attribution', '/api/orders', '/api/transactions'):
         assert panel.c.get(path).status_code == 401
     assert 'owner@example.com' in panel.home.text
     assert 'no-store' in panel.home.headers['Cache-Control']
@@ -209,6 +210,123 @@ def test_account(panel, monkeypatch):
     monkeypatch.setattr(ops, 'fetch_readonly_diagnostics', Mock(return_value=([], acct, [])))
     response = panel.c.get('/api/account', headers=panel.h)
     assert response.json['cash_balance'] == 1 and 'secret' not in response.text
+
+
+def test_ui_security_and_structure(panel):
+    page = panel.home.text
+    nonce = re.search(r"script-src 'nonce-([^']+)'", panel.home.headers['Content-Security-Policy'])[1]
+    assert re.findall(r'<(?:script|style)(.*?)>', page) == [f' nonce="{nonce}"'] * 3
+    assert not re.search(r'innerHTML|\sstyle\s*=|\.style\.', page)
+    assert all(t in page for t in ('我的策略', '策略外持仓', '运维与设置', 'ops-theme', 'id="theme"'))
+    assert 'id="ack"' in page and 'id="confirm"' in page
+    normal, operations = page.split('id="view-ops"')
+    for drawer, button in [('danger-switch-drawer', 'switch'), ('reauth-drawer', 'manual')]:
+        assert f'id="{button}"' not in normal
+        assert f'id="{button}"' in operations.split(f'<details id="{drawer}">')[1].split('</details>')[0]
+    ids = re.findall(r' id="([^"]+)"', page)
+    assert len(ids) == len(set(ids))
+    assert set(re.findall(r"(?:\$|text|message)\('([\w-]+)'[,)]", page)) <= set(ids)
+
+
+def test_external_portfolio(panel, monkeypatch):
+    def position(symbol, value, cost, kind='EQUITY', subtype=None):
+        return dict(instrument=dict(symbol=symbol, assetType=kind, assetSubType=subtype),
+                    longQuantity=1, marketValue=value, averagePrice=cost, currentDayProfitLoss=1)
+    acct = sr.parse_account_snapshot({'securitiesAccount': {'accountNumber': '12345678',
+        'currentBalances': {'liquidationValue': 2000, 'cashBalance': 900}, 'positions': [
+            position('SPY', 100, 99), position('AAPL', 600, 500), position('TSM', 200, 250, subtype='ADR'),
+            position('VTI', 150, 150, 'ETF'), position('OPT', 50, .25, 'OPTION')]}}, 'locked-account')
+    orders = sr.parse_orders([dict(orderLegCollection=[dict(instruction='BUY', instrument=dict(symbol=s, assetType='EQUITY'))],
+                                  status='WORKING', quantity=5, price=20) for s in ('SPY', 'XYZ')])
+    monkeypatch.setattr(ops, 'create_readonly_client', Mock())
+    monkeypatch.setattr(ops, 'fetch_account_snapshot', Mock(return_value=acct))
+    monkeypatch.setattr(ops, 'enrich_positions_with_quotes', Mock(return_value=acct.other_positions))
+    monkeypatch.setattr(ops, 'fetch_account_orders', Mock(return_value=orders))
+    monkeypatch.setattr(ops, 'fetch_readonly_diagnostics', Mock(return_value=([], acct, [])))
+    account = panel.c.get('/api/account', headers=panel.h).json
+    assert account['strategy_market_value'] == 100 and account['external_count'] == 4
+    assert account['positions'][0]['open_pl'] == 1 and len(account['positions']) == 1
+    response = panel.c.get('/api/external-portfolio', headers=panel.h)
+    assert 'locked-account' not in response.text and '12345678' not in response.text
+    s, a = response.json['summary'], response.json['analysis']
+    assert s['external_market_value'] == 1000 and s['external_open_pl'] == 75 and s['external_day_pl'] == 4
+    assert s['external_open_buy_usd'] == 100 and s['has_external_etf'] and s['winning_count'] == 2
+    assert [c['key'] for c in a['by_category']] == ['EQUITY', 'ADR', 'ETF', 'OPTION']
+    assert a['concentration'] == dict(top1_symbol='AAPL', top1_pct=60, top3_pct=95, top5_pct=100,
+                                      single_over_25_symbols=['AAPL'])
+    assert a['pnl_leaders']['top_gainers'][0]['symbol'] == 'AAPL'
+    assert a['pnl_leaders']['top_losers'][0]['symbol'] == 'TSM'
+    ops.fetch_account_orders.side_effect = RuntimeError('private')
+    assert panel.c.get('/api/external-portfolio', headers=panel.h).json['summary']['external_open_buy_usd'] is None
+
+
+def test_orders_and_transactions(panel, monkeypatch):
+    monkeypatch.setattr(ops, 'create_readonly_client', Mock())
+    for endpoint in ('orders', 'transactions'):
+        for query in ('scope=other', 'days=-1', 'days=a', 'days=361', 'days=0'):
+            assert panel.c.get('/api/'+endpoint+'?'+query, headers=panel.h).status_code == 400
+    aapl = dict(symbol='AAPL', assetType='EQUITY')
+    spy = dict(symbol='SPY', assetType='ETF')
+    orders = sr.parse_orders([dict(orderId=123456789, status='FILLED', orderLegCollection=[dict(instrument=i)])
+                              for i in (spy, aapl)])
+    txs = sr.parse_transactions([
+        dict(type='TRADE', transferItems=[dict(instrument=aapl, amount=1), dict(feeType='FEE', cost=-1)], netAmount=-51),
+        dict(type='TRADE', transferItems=[dict(instrument=aapl, amount=-1)], netAmount=60),
+        dict(type='DIVIDEND_OR_INTEREST', transferItems=[dict(instrument=aapl)], netAmount=2),
+        dict(type='DIVIDEND_OR_INTEREST', transferItems=[dict(instrument=spy)], netAmount=4),
+        dict(type='DIVIDEND_OR_INTEREST', netAmount=3), dict(type='WIRE_IN', netAmount=200, description='private'),
+    ])
+    for name, data in [('orders', orders), ('transactions', txs)]:
+        fetch = Mock(return_value=data)
+        monkeypatch.setattr(ops, 'fetch_account_'+name, fetch)
+        external = panel.c.get('/api/'+name, headers=panel.h)
+        full = panel.c.get('/api/'+name+'?scope=all&days=7', headers=panel.h)
+        assert fetch.call_args.args[1] == 'locked-account' and fetch.call_args.kwargs['days'] == 7
+        assert all(s not in full.text for s in ('123456789', 'locked-account', 'private'))
+        if name == 'orders':
+            assert external.json['filled_count'] == 1 and full.json['filled_count'] == 2
+        else:
+            totals = external.json['summary']
+            assert totals['buy_total_usd'] == 51 and totals['sell_total_usd'] == 60 and totals['net_trade_cashflow_usd'] == 9
+            assert totals['dividend_usd'] == 2 and totals['interest_usd'] == 3 and totals['total_fees_usd'] == 1
+            assert full.json['summary']['dividend_usd'] == 6 and external.json['by_symbol'][0]['net_cashflow_usd'] == 11
+        fetch.side_effect = IOError('private')
+        failed = panel.c.get('/api/'+name, headers=panel.h)
+        assert failed.status_code == 500 and 'private' not in failed.text
+
+
+def test_unlocked_account(panel, monkeypatch):
+    monkeypatch.setattr(ops, 'load_schwab_config', lambda path: sr.SchwabConfig('test', 'test'))
+    client = ops.create_app(panel.cfg).test_client()
+    for name in ('account', 'external-portfolio', 'external-attribution', 'orders', 'transactions'):
+        assert client.get('/api/'+name, headers=panel.h).status_code == 409
+
+
+def test_external_attribution(panel, monkeypatch):
+    p = dict(instrument=dict(symbol='AAPL', assetType='EQUITY'), longQuantity=2, marketValue=200)
+    acct = sr.parse_account_snapshot(dict(securitiesAccount=dict(positions=[p])), 'locked-account')
+    txs = sr.parse_transactions([dict(activityId='secret-id', type='TRADE', netAmount=-180,
+        tradeDate=datetime.now(ops.TZ_BJT).date().isoformat(), transferItems=[dict(instrument=p['instrument'],amount=2)])])
+    fetch = Mock(return_value=(txs,False))
+    prices = Mock(return_value={'AAPL': {}})
+    monkeypatch.setattr(ops, 'create_readonly_client', Mock())
+    monkeypatch.setattr(ops, 'fetch_account_snapshot', Mock(return_value=acct))
+    monkeypatch.setattr(ops, 'enrich_positions_with_quotes', Mock(return_value=acct.other_positions))
+    monkeypatch.setattr(ops, 'fetch_account_transactions_range', fetch)
+    monkeypatch.setattr(ops, 'fetch_daily_price_histories', prices)
+    def get(query):
+        return panel.c.get('/api/external-attribution?'+query, headers=panel.h)
+    assert get('range=bad').status_code == 400
+    for key in ('1w','1m','3m','6m','inception'):
+        resp = get('range='+key)
+        assert resp.status_code == 200 and resp.json['meta']['range'] == key
+        assert 'secret-id' not in resp.text and 'locked-account' not in resp.text
+        assert resp.json['symbols'][0]['symbol'] == 'AAPL' and 'daily_series' in resp.json
+    assert fetch.call_count == prices.call_count == 1
+    assert get('force=1').status_code == 200 and fetch.call_count == prices.call_count == 2
+    fetch.side_effect = RuntimeError('private')
+    resp = get('force=1')
+    assert resp.status_code == 500 and 'private' not in resp.text
 
 
 def test_cards():

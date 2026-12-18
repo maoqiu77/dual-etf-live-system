@@ -65,6 +65,20 @@ def next_nyse_session_after(d: date) -> date:
     return nth_nyse_trading_day_after(d, 1)
 
 
+def prev_nyse_session_before(d: date) -> date:
+    idx = _schedule(d.year).index
+    past = idx[idx < pd.Timestamp(d)]
+    if len(past) == 0:
+        past = NYSE.valid_days(d - 30 * DAY, d - DAY)
+    return past[-1].date()
+
+
+def get_session_close_utc(session_date: date) -> datetime:
+    if not is_nyse_trading_day(session_date):
+        raise ValueError('该日 NYSE 休市')
+    return _schedule(session_date.year).at[pd.Timestamp(session_date), 'market_close'].to_pydatetime()
+
+
 def get_execution_window(execution_date: date) -> ExecutionWindow:
     if not is_nyse_trading_day(execution_date):
         raise ValueError('该日 NYSE 休市')

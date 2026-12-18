@@ -29,6 +29,7 @@ class ExecutionConfig:
     limit_offset_low_pct: float = .0005
     limit_offset_high_pct: float = .001
     symbol_map: dict[str, str] = field(default_factory=dict)
+    timing: str = 'next_open'  # 'next_open' | 'close_same_day'
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,8 @@ def load_config(config_path: str | Path = 'config.yaml', env_path: str | Path | 
         raise ValueError('防抖阈值无效')
     if not 0 <= e.limit_offset_low_pct <= e.limit_offset_high_pct <= .05:
         raise ValueError('限价偏移区间无效')
+    if e.timing not in ('next_open', 'close_same_day'):
+        raise ValueError('execution.timing 仅支持 next_open 或 close_same_day')
     if d.min_history_trading_days < 300 or d.lookback_calendar_days < 450:
         raise ValueError('至少回看 450 自然日、预热 300 交易日')
     if d.max_retries < 3 or d.retry_backoff_seconds < 0:

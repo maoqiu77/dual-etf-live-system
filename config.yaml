@@ -4,6 +4,7 @@ portfolio:
   ibs_sleeve_weight: 0.50
   drawdown_sleeve_weight: 0.50
 execution:
+  timing: close_same_day  # close_same_day（美东尾盘 15:55–15:59 / 半日盘 12:55–12:59）或 next_open（次日开盘）
   min_trade_usd: 300.0
   min_weight_change_pct: 0.015
   limit_offset_low_pct: 0.0005

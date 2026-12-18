@@ -31,6 +31,11 @@ REFRESH_TOKEN_LIFETIME_SECONDS = 7 * 24 * 3600
 DEFAULT_CALLBACK_URL = 'https://127.0.0.1:8182'
 DEFAULT_TOKEN_PATH = Path('.schwab/token.json')
 _MANAGED_ASSET_TYPES = frozenset({'EQUITY', 'ETF', 'COLLECTIVE_INVESTMENT', 'MUTUAL_FUND'})
+SCHWAB_MACRO_CANDIDATES: dict[str, tuple[str, ...]] = {
+    '^VIX': ('$VIX', '$VIX.X'),
+    '^VIX3M': ('$VIX3M', '$VIX3M.X'),
+    '^IRX': ('$IRX', '$IRX.X'),
+}
 
 _URL_ACCOUNT_HASH_RE = re.compile(r'(/accounts/)([A-Za-z0-9_-]{6,})')
 _BEARER_RE = re.compile(r'(Bearer\s+)[^\s"\']+', re.IGNORECASE)
@@ -171,6 +176,10 @@ class QuoteSnapshot:
     spread_usd: float | None
     spread_bps: float | None
     security_status: str | None = None
+    open_price: float | None = None
+    high_price: float | None = None
+    low_price: float | None = None
+    trade_time_ms: int | None = None
 
 
 def mask_account_number(raw: str | None) -> str:
@@ -690,6 +699,9 @@ def parse_quotes(payload: Any, symbols: list[str]) -> list[QuoteSnapshot]:
         last = _to_float(q.get('lastPrice'))
         mark = _to_float(q.get('mark'))
         close = _to_float(q.get('closePrice'))
+        open_px = _to_float(q.get('openPrice'))
+        high_px = _to_float(q.get('highPrice'))
+        low_px = _to_float(q.get('lowPrice'))
         sec_status_raw = q.get('securityStatus') or ref.get('securityStatus')
         sec_status = str(sec_status_raw).strip() if sec_status_raw else None
         spread_usd = None
@@ -713,6 +725,10 @@ def parse_quotes(payload: Any, symbols: list[str]) -> list[QuoteSnapshot]:
                 spread_usd=spread_usd,
                 spread_bps=spread_bps,
                 security_status=sec_status,
+                open_price=open_px,
+                high_price=high_px,
+                low_price=low_px,
+                trade_time_ms=_to_int(q.get('tradeTime')),
             )
         )
     return results
@@ -752,3 +768,60 @@ def fetch_readonly_diagnostics(
     )
     quotes = parse_quotes(quotes_payload, quote_symbols)
     return refs, account, quotes
+
+
+def fetch_macro_quotes_resilient(
+    client: Any,
+    keys: tuple[str, ...] = ('^VIX', '^VIX3M'),
+    *,
+    secrets: Iterable[str | None] = (),
+) -> dict[str, QuoteSnapshot]:
+    """Fetch Schwab macro index quotes without allowing unsupported .X aliases to HTTP-400 a batch.
+
+    First queries primary symbols (e.g. $VIX, $VIX3M); for any missing index, probes
+    candidates individually inside try/except so legacy/unsupported aliases never break
+    other indices or the ETF quote batch.
+    """
+    _, schwab_client_cls = _import_schwab()
+    fields = [schwab_client_cls.Quote.Fields.QUOTE, schwab_client_cls.Quote.Fields.REFERENCE]
+
+    def _has_price(q: QuoteSnapshot) -> bool:
+        return any(
+            v is not None and math.isfinite(v) and v > 0
+            for v in (q.last_price, q.mark_price, q.close_price)
+        )
+
+    out: dict[str, QuoteSnapshot] = {}
+    primaries = [SCHWAB_MACRO_CANDIDATES[k][0] for k in keys if k in SCHWAB_MACRO_CANDIDATES]
+    if primaries:
+        try:
+            payload = _check_http_ok(
+                client.get_quotes(primaries, fields=fields),
+                '获取宏观指数行情',
+                secrets=secrets,
+            )
+            for q in parse_quotes(payload, primaries):
+                if _has_price(q):
+                    out[q.symbol] = q
+        except Exception:
+            pass
+
+    for k in keys:
+        cands = SCHWAB_MACRO_CANDIDATES.get(k, ())
+        if any(c in out for c in cands):
+            continue
+        for c in cands:
+            try:
+                payload = _check_http_ok(
+                    client.get_quotes([c], fields=fields),
+                    f'探测宏观指数 {c}',
+                    secrets=secrets,
+                )
+                for q in parse_quotes(payload, [c]):
+                    if _has_price(q):
+                        out[q.symbol] = q
+                if c in out:
+                    break
+            except Exception:
+                continue
+    return out

@@ -66,18 +66,37 @@ uv run --no-sync schwab-check --manual-auth --show-account-hash
 cd /opt/dual-etf-live-system
 # 1. 验证通知推送
 uv run --no-sync live-signal --test-notify
-# 2. 验证完整干跑与 Schwab previewOrder（真实调嘉信校验但不下单）
+# 2. 验证尾盘全套 16 ETF + $VIX/$VIX3M/$IRX 实时报价（close_same_day 模式必测）
+uv run --no-sync schwab-check --check-close-quotes
+# 3. 验证完整干跑与 Schwab previewOrder（真实调嘉信校验但不下单）
 uv run --no-sync live-trade --mode dry-run
 uv run --no-sync live-trade --mode preview
 ```
 
-> **防重复提醒**：如果你之前在 GitHub 仓库里开启过 `.github/workflows/daily_signal.yml`，启用 GCP `systemd` 定时任务后建议在 GitHub Actions 中禁用该工作流，避免每天收到两份晨报/盘前卡。
+> **防重复提醒**：如果你之前在 GitHub 仓库里开启过 `.github/workflows/daily_signal.yml`，启用 GCP `systemd` 定时任务后建议在 GitHub Actions 中禁用该工作流，避免每天收到两份晨报。
 
-在 `SCHWAB_LIVE_TRADING_ENABLED=false` 期间，每天美东 `09:31:10` 定时任务会自动跑 `preview` 预检并推结果卡片给你；确认连续 1–2 个交易日一切正常后，把 `.env` 中的：
+当前 `config.yaml` 默认启用 **`execution.timing: close_same_day`（美东尾盘执行）**：
+- `dual-etf-trade.timer` 每个工作日于美东 **`15:55:15`**（冬令时次日 04:55:15 BJT / 夏令时次日 03:55:15 BJT）以及半日市 **`12:55:15`**（如平安夜 12-24，非半日市静默退出）触发，拉取当日实时 OHLC 与 `$VIX` 计算信号并在收盘前 15 秒前完成保护性限价单；
+- `dual-etf-morning.timer` 每天 `10:47 BJT` 发送前一日收盘复盘晨报与嘉信 7 天 Token 续签检查；
+- 盘前提醒 `dual-etf-preopen.timer` 在尾盘模式下自动停用。
+
+在 `SCHWAB_LIVE_TRADING_ENABLED=false` 期间，定时任务仅跑 `preview` 预检；确认一切正常后，把 `.env` 中的：
 ```bash
 SCHWAB_LIVE_TRADING_ENABLED=true
 ```
-保存即可正式切换为**开盘自动实盘下单**（无需重启 systemd）。
+保存即可正式切换为**尾盘自动实盘下单**（无需重启 systemd）。
+
+---
+
+## 5.5 拉取最新代码并同步更新定时任务
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+cd /opt/dual-etf-live-system
+git pull --ff-only
+bash deploy/gcp/install.sh
+uv run --no-sync schwab-check --check-close-quotes
+```
 
 > **隔离纪律**：切勿在同一个嘉信账户里手动买卖策略映射标的（`SPYM / QQQM / GLDM / TLT / SHY`），否则自动执行器会把它们一并纳入策略仓位管理；账户里已有的其他股票（如 `ANT / ASTS / SNDQ`）不会被触碰。
 

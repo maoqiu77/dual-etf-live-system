@@ -41,20 +41,29 @@ from .calendar_utils import (
     TZ_ET,
     TZ_UTC,
     get_execution_window,
+    get_session_close_utc,
     is_nyse_trading_day,
     last_closed_nyse_session,
     next_nyse_session_after,
+    prev_nyse_session_before,
 )
 from .config import AppConfig
-from .market_data import MarketDataBundle, fetch_live_market_data
+from .market_data import (
+    MarketDataBundle,
+    REQUIRED_ETFS,
+    append_live_close_bar,
+    fetch_live_market_data,
+)
 from .portfolio import OrderInstruction, PortfolioPlan, build_portfolio_plan
 from .schwab_readonly import (
     AccountSnapshot,
     QuoteSnapshot,
+    SCHWAB_MACRO_CANDIDATES,
     SchwabConfig,
     SchwabReadOnlyError,
     _check_http_ok,
     _import_schwab,
+    fetch_macro_quotes_resilient,
     parse_account_refs,
     parse_account_snapshot,
     parse_quotes,
@@ -96,6 +105,8 @@ class ExecutionGuardError(RuntimeError):
 class TradeGuardConfig:
     open_delay_minutes: int = 1
     window_minutes: int = 15
+    close_lead_minutes: int = 5
+    close_cutoff_seconds: int = 15
     max_spread_bps: float = 50.0
     max_gap_pct: float = 0.15
     max_quote_age_seconds: int = 120
@@ -210,18 +221,20 @@ def validate_live_quote(
             raise ExecutionGuardError(f'{quote.symbol} 买一挂单量为 0，盘口异常，已熔断')
         if quote.ask_size is not None and quote.ask_size <= 0:
             raise ExecutionGuardError(f'{quote.symbol} 卖一挂单量为 0，盘口异常，已熔断')
-        if quote.quote_time_ms is not None and quote.quote_time_ms > 0:
-            quote_dt = datetime.fromtimestamp(quote.quote_time_ms / 1000.0, tz=timezone.utc)
-            if market_open_utc is not None and quote_dt < market_open_utc - timedelta(seconds=5):
+        ts_ms = max(quote.quote_time_ms or 0, quote.trade_time_ms or 0)
+        if ts_ms <= 0:
+            raise ExecutionGuardError(f'{quote.symbol} 缺少实时盘口时间戳，无法确认行情新鲜度，已熔断')
+        quote_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+        if market_open_utc is not None and quote_dt < market_open_utc - timedelta(seconds=5):
+            raise ExecutionGuardError(
+                f'{quote.symbol} 盘口时间戳早于今日开盘（可能仍为盘前/停牌旧价），已熔断'
+            )
+        if now_utc is not None:
+            age_s = (now_utc.astimezone(timezone.utc) - quote_dt).total_seconds()
+            if age_s > guards.max_quote_age_seconds:
                 raise ExecutionGuardError(
-                    f'{quote.symbol} 盘口时间戳早于今日开盘（可能仍为盘前/停牌旧价），已熔断'
+                    f'{quote.symbol} 盘口报价已陈旧（延迟 {age_s:.0f}s > {guards.max_quote_age_seconds}s），已熔断'
                 )
-            if now_utc is not None:
-                age_s = (now_utc.astimezone(timezone.utc) - quote_dt).total_seconds()
-                if age_s > guards.max_quote_age_seconds:
-                    raise ExecutionGuardError(
-                        f'{quote.symbol} 盘口报价已陈旧（延迟 {age_s:.0f}s > {guards.max_quote_age_seconds}s），已熔断'
-                    )
     if math.isfinite(prev_close) and prev_close > 0:
         mid = (quote.bid_price + quote.ask_price) / 2.0
         gap = abs(mid - prev_close) / prev_close
@@ -235,9 +248,52 @@ def validate_live_quote(
 def evaluate_execution_window(
     now_utc: datetime,
     guards: TradeGuardConfig,
+    timing: str = 'next_open',
 ) -> tuple[bool, str, date, ExecutionWindow]:
-    """Check whether now_utc is inside today's NYSE regular open execution window."""
+    """Check whether now_utc is inside the authorized NYSE open or close execution window."""
     now = now_utc.astimezone(TZ_UTC)
+    if timing == 'close_same_day':
+        today_et = now.astimezone(TZ_ET).date()
+        if not is_nyse_trading_day(today_et):
+            sig = last_closed_nyse_session(now)
+            win = get_execution_window(next_nyse_session_after(sig))
+            return False, f'今日（{today_et} 美东）NYSE 休市，不执行交易', sig, win
+        window = get_execution_window(today_et)
+        close_utc = get_session_close_utc(today_et)
+        close_et = close_utc.astimezone(TZ_ET)
+        is_half_day = close_et.hour < 16
+        earliest = close_utc - timedelta(minutes=guards.close_lead_minutes)
+        latest = close_utc - timedelta(seconds=guards.close_cutoff_seconds)
+        if now < earliest:
+            if not is_half_day and (earliest - now) >= timedelta(minutes=120):
+                return (
+                    False,
+                    f'[非半日盘静默] 今日为常规交易日（收盘 {close_et:%H:%M} ET），跳过提前定时触发，等待 {earliest.astimezone(TZ_BJT):%H:%M:%S} BJT 尾盘窗口',
+                    today_et,
+                    window,
+                )
+            return (
+                False,
+                f'尚未到达尾盘执行窗口（需在 {earliest.astimezone(TZ_BJT):%H:%M:%S}–{latest.astimezone(TZ_BJT):%H:%M:%S} BJT 之间）',
+                today_et,
+                window,
+            )
+        if now > latest:
+            if is_half_day and now >= close_utc + timedelta(minutes=60):
+                return (
+                    False,
+                    f'[半日盘已收盘静默] 今日为提前收盘半日市（已于 {close_et:%H:%M} ET 收盘），忽略后续定时触发',
+                    today_et,
+                    window,
+                )
+            return (
+                False,
+                f'已超过尾盘执行窗口（截止 {latest.astimezone(TZ_BJT):%H:%M:%S} BJT），严禁盘后下单',
+                today_et,
+                window,
+            )
+        return True, '处于 NYSE 尾盘执行窗口', today_et, window
+
     signal_date = last_closed_nyse_session(now)
     exec_date = next_nyse_session_after(signal_date)
     window = get_execution_window(exec_date)
@@ -264,6 +320,163 @@ def evaluate_execution_window(
             window,
         )
     return True, '处于 NYSE 常规开盘执行窗口', signal_date, window
+
+
+def _gap_ref_close(
+    quote: QuoteSnapshot,
+    order: OrderInstruction,
+    timing: str,
+    hist_prev_closes: dict[str, float] | None = None,
+    *,
+    strict_live: bool = False,
+) -> float:
+    """Reference previous official close for extreme-gap circuit breaking.
+
+    In close_same_day mode, order.raw_close is today's live 15:55 price rather than
+    yesterday's official close, so prefer Schwab's previous closePrice (or T-1 history).
+    """
+    if timing == 'close_same_day':
+        if quote.close_price is not None and math.isfinite(quote.close_price) and quote.close_price > 0:
+            return quote.close_price
+        hist_px = (hist_prev_closes or {}).get(order.ticker)
+        if hist_px is not None and math.isfinite(hist_px) and hist_px > 0:
+            return hist_px
+        if strict_live:
+            raise ExecutionGuardError(f'缺少 {order.ticker} 昨收参考价，无法执行跳空熔断校验，已阻断')
+    return order.raw_close
+
+
+def _remaining_poll_budget(
+    base_wait: float,
+    close_deadline_utc: datetime | None,
+    now_utc_fn: Callable[[], datetime],
+) -> float:
+    """Cap polling wait so orders finish before the close cutoff deadline."""
+    if close_deadline_utc is None:
+        return base_wait
+    avail = (close_deadline_utc - now_utc_fn()).total_seconds()
+    return max(0.0, min(base_wait, avail))
+
+
+def _quote_live_price(q: QuoteSnapshot) -> float | None:
+    if q.last_price is not None and math.isfinite(q.last_price) and q.last_price > 0:
+        return q.last_price
+    if q.bid_price is not None and q.ask_price is not None and q.bid_price > 0 and q.ask_price >= q.bid_price:
+        return (q.bid_price + q.ask_price) / 2.0
+    if q.mark_price is not None and math.isfinite(q.mark_price) and q.mark_price > 0:
+        return q.mark_price
+    return None
+
+
+def _extract_live_close_inputs(
+    signal_quotes: dict[str, QuoteSnapshot],
+    required_etfs: tuple[str, ...],
+    extra_exec_tickers: tuple[str, ...],
+    *,
+    now_utc: datetime,
+    market_open_utc: datetime,
+    guards: TradeGuardConfig,
+    strict_live: bool,
+    prev_closes: dict[str, float] | None = None,
+) -> tuple[dict[str, tuple[float, float, float, float]], dict[str, float | None], dict[str, float]]:
+    """Build validated intraday OHLC bars + live VIX/VIX3M quotes for close_same_day execution."""
+    etf_ohlc: dict[str, tuple[float, float, float, float]] = {}
+    for sym in required_etfs:
+        q = signal_quotes.get(sym)
+        if q is None:
+            raise ExecutionGuardError(f'尾盘信号缺少 {sym} 实时报价，已阻断')
+        if strict_live and q.security_status and q.security_status.lower() != 'normal':
+            raise ExecutionGuardError(f'尾盘信号 {sym} 状态异常（{q.security_status}），已阻断')
+        live_px = _quote_live_price(q)
+        if (
+            live_px is None
+            or q.open_price is None or q.open_price <= 0
+            or q.high_price is None or q.high_price <= 0
+            or q.low_price is None or q.low_price <= 0
+        ):
+            raise ExecutionGuardError(f'尾盘信号 {sym} 缺少完整日内 OHLC 报价，已阻断')
+        if q.high_price < q.low_price:
+            raise ExecutionGuardError(f'尾盘信号 {sym} 最高价低于最低价，行情异常，已阻断')
+        if strict_live:
+            ts_ms = max(q.quote_time_ms or 0, q.trade_time_ms or 0)
+            if ts_ms <= 0:
+                raise ExecutionGuardError(f'尾盘信号 {sym} 缺少实时盘口时间戳，已阻断')
+            q_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+            if q_dt < market_open_utc - timedelta(seconds=5):
+                raise ExecutionGuardError(f'尾盘信号 {sym} 报价早于今日开盘，疑似陈旧数据，已阻断')
+            if (now_utc - q_dt).total_seconds() > guards.max_quote_age_seconds:
+                raise ExecutionGuardError(f'尾盘信号 {sym} 报价延迟超限，已阻断')
+            prev_c = (
+                q.close_price
+                if (q.close_price is not None and math.isfinite(q.close_price) and q.close_price > 0)
+                else (prev_closes or {}).get(sym)
+            )
+            if prev_c is not None and math.isfinite(prev_c) and prev_c > 0:
+                gap = abs(live_px - prev_c) / prev_c
+                if gap > guards.max_gap_pct:
+                    raise ExecutionGuardError(
+                        f'尾盘信号 {sym} 实时价 (${live_px:.2f}) 相对昨收 (${prev_c:.2f}) 偏离 {gap:.1%}，超过熔断上限'
+                    )
+            if sym in ('SPY', 'QQQ') and q.bid_price is not None and q.ask_price is not None and q.bid_price > 0 and q.ask_price >= q.bid_price:
+                mid = (q.bid_price + q.ask_price) / 2.0
+                if mid > 0 and abs(live_px - mid) / mid > 0.01:
+                    raise ExecutionGuardError(
+                        f'尾盘信号 {sym} 最新价 (${live_px:.2f}) 与 NBBO 中间价 (${mid:.2f}) 偏离超过 1%，已阻断'
+                    )
+        etf_ohlc[sym] = (q.open_price, q.high_price, q.low_price, live_px)
+
+    # ^IRX is intentionally carried forward from T-1 Yahoo history because rf_daily uses shift(1)
+    # and CBOE $IRX uses a 10x yield scale on Schwab.
+    macro_vals: dict[str, float | None] = {'^IRX': None}
+    for yf_sym in ('^VIX', '^VIX3M'):
+        cands = SCHWAB_MACRO_CANDIDATES[yf_sym]
+        val: float | None = None
+        for c in cands:
+            q = signal_quotes.get(c)
+            if q is None:
+                continue
+            cand_px = _quote_live_price(q)
+            if cand_px is None and not strict_live:
+                cand_px = q.close_price if (q.close_price is not None and q.close_price > 0) else None
+            if cand_px is not None and cand_px > 0:
+                if strict_live and yf_sym == '^VIX':
+                    ts_ms = max(q.quote_time_ms or 0, q.trade_time_ms or 0)
+                    if ts_ms <= 0:
+                        continue
+                    q_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+                    if q_dt < market_open_utc - timedelta(seconds=5):
+                        continue
+                    if (now_utc - q_dt).total_seconds() > max(guards.max_quote_age_seconds, 300):
+                        continue
+                val = cand_px
+                break
+        macro_vals[yf_sym] = val
+
+    if macro_vals.get('^VIX') is None:
+        raise ExecutionGuardError('尾盘信号缺少有效的实时 $VIX 报价，已阻断')
+
+    extra_closes: dict[str, float] = {}
+    for sym in extra_exec_tickers:
+        q = signal_quotes.get(sym)
+        if q is None:
+            raise ExecutionGuardError(f'尾盘缺少映射标的 {sym} 实时报价，已阻断')
+        if strict_live and q.security_status and q.security_status.lower() != 'normal':
+            raise ExecutionGuardError(f'尾盘映射标的 {sym} 状态异常（{q.security_status}），已阻断')
+        live_px = _quote_live_price(q)
+        if live_px is None:
+            raise ExecutionGuardError(f'尾盘映射标的 {sym} 实时价无效，已阻断')
+        if strict_live:
+            ts_ms = max(q.quote_time_ms or 0, q.trade_time_ms or 0)
+            if ts_ms <= 0:
+                raise ExecutionGuardError(f'尾盘映射标的 {sym} 缺少实时盘口时间戳，已阻断')
+            q_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc)
+            if q_dt < market_open_utc - timedelta(seconds=5):
+                raise ExecutionGuardError(f'尾盘映射标的 {sym} 报价早于今日开盘，疑似陈旧数据，已阻断')
+            if (now_utc - q_dt).total_seconds() > guards.max_quote_age_seconds:
+                raise ExecutionGuardError(f'尾盘映射标的 {sym} 报价延迟超限，已阻断')
+        extra_closes[sym] = live_px
+
+    return etf_ohlc, macro_vals, extra_closes
 
 
 def _signed_own_cash(acct: AccountSnapshot) -> float:
@@ -653,6 +866,8 @@ def _cancel_and_confirm_terminal(
     sleep_fn: Callable[[float], None],
     now_monotonic: Callable[[], float],
     *,
+    close_utc: datetime | None = None,
+    now_utc_fn: Callable[[], datetime] | None = None,
     secrets: Iterable[str | None] = (),
 ) -> tuple[str, int, float | None]:
     try:
@@ -660,11 +875,14 @@ def _cancel_and_confirm_terminal(
     except Exception:
         # Order may already have filled or encountered transient network issue; poll to confirm truth.
         pass
+    cancel_wait = guards.cancel_wait_seconds
+    if close_utc is not None and now_utc_fn is not None:
+        cancel_wait = min(cancel_wait, max(2.0, (close_utc - now_utc_fn()).total_seconds() - 2.0))
     return _poll_order_until(
         client,
         account_hash,
         order_id,
-        guards.cancel_wait_seconds,
+        cancel_wait,
         guards.poll_interval_seconds,
         sleep_fn,
         now_monotonic,
@@ -687,6 +905,9 @@ def _execute_single_live_order(
     *,
     market_open_utc: datetime,
     now_utc_fn: Callable[[], datetime],
+    close_utc: datetime | None = None,
+    close_deadline_utc: datetime | None = None,
+    hist_prev_closes: dict[str, float] | None = None,
     on_before_submit: Callable[[], None] | None = None,
     on_order_submitted: Callable[[str, str, str, int, float], None] | None = None,
     secrets: Iterable[str | None] = (),
@@ -696,6 +917,24 @@ def _execute_single_live_order(
     limit_px, initial_ref_px = compute_protective_limit(
         side, initial_quote, app_cfg.execution.limit_offset_low_pct
     )
+
+    if close_deadline_utc is not None and now_utc_fn() >= close_deadline_utc:
+        return OrderExecutionRecord(
+            ticker=order.ticker,
+            strategy_ticker=order.strategy_ticker,
+            action=side,
+            requested_shares=abs(order.delta_shares),
+            adjusted_shares=0,
+            filled_shares=0,
+            limit_price=limit_px,
+            avg_fill_price=None,
+            reference_quote=initial_ref_px,
+            slippage_bps=None,
+            status='SKIPPED',
+            order_ids=(),
+            note='下单前复核已达收盘截止时间，已跳过',
+            is_terminal=True,
+        )
 
     order_spec = build_limit_day_order(order.ticker, side, qty, limit_px, allowed_symbols=managed_set)
     if on_before_submit:
@@ -709,11 +948,12 @@ def _execute_single_live_order(
         on_order_submitted(order_id, order.ticker, side, qty, limit_px)
 
     try:
+        first_wait = _remaining_poll_budget(guards.first_wait_seconds, close_deadline_utc, now_utc_fn)
         status, filled, avg_px = _poll_order_until(
             client,
             account_hash,
             order_id,
-            guards.first_wait_seconds,
+            first_wait,
             guards.poll_interval_seconds,
             sleep_fn,
             now_monotonic,
@@ -735,7 +975,15 @@ def _execute_single_live_order(
     # If still working after first wait and reprice is allowed: cancel -> confirm terminal -> re-order remaining
     if not is_terminal and guards.allow_one_reprice and total_filled < qty:
         c_status, c_filled, c_avg = _cancel_and_confirm_terminal(
-            client, account_hash, order_id, guards, sleep_fn, now_monotonic, secrets=secrets
+            client,
+            account_hash,
+            order_id,
+            guards,
+            sleep_fn,
+            now_monotonic,
+            close_utc=close_utc,
+            now_utc_fn=now_utc_fn,
+            secrets=secrets,
         )
         total_filled = c_filled
         c_est_avg = c_avg if (c_avg is not None and c_avg > 0) else limit_px
@@ -763,6 +1011,26 @@ def _execute_single_live_order(
 
         remaining = qty - total_filled
         if remaining > 0 and status == 'CANCELED':
+            if (
+                close_deadline_utc is not None
+                and (close_deadline_utc - now_utc_fn()).total_seconds() < 5.0
+            ):
+                return OrderExecutionRecord(
+                    ticker=order.ticker,
+                    strategy_ticker=order.strategy_ticker,
+                    action=side,
+                    requested_shares=abs(order.delta_shares),
+                    adjusted_shares=qty,
+                    filled_shares=total_filled,
+                    limit_price=limit_px,
+                    avg_fill_price=(weighted_notional / total_filled) if total_filled > 0 else None,
+                    reference_quote=initial_ref_px,
+                    slippage_bps=None,
+                    status='PARTIAL' if total_filled > 0 else 'CANCELED',
+                    order_ids=tuple(order_ids),
+                    note='撤单成功，但已临近收盘截止时间，停止改价补单',
+                    is_terminal=True,
+                )
             _, schwab_client_cls = _import_schwab()
             q_payload = _check_http_ok(
                 client.get_quotes(
@@ -794,7 +1062,7 @@ def _execute_single_live_order(
             try:
                 validate_live_quote(
                     fresh_q,
-                    order.raw_close,
+                    _gap_ref_close(fresh_q, order, app_cfg.execution.timing, hist_prev_closes, strict_live=True),
                     guards,
                     now_utc=now_utc_fn(),
                     market_open_utc=market_open_utc,
@@ -843,6 +1111,27 @@ def _execute_single_live_order(
                         is_terminal=True,
                     )
 
+            if (
+                close_deadline_utc is not None
+                and (close_deadline_utc - now_utc_fn()).total_seconds() < 5.0
+            ):
+                return OrderExecutionRecord(
+                    ticker=order.ticker,
+                    strategy_ticker=order.strategy_ticker,
+                    action=side,
+                    requested_shares=abs(order.delta_shares),
+                    adjusted_shares=qty,
+                    filled_shares=total_filled,
+                    limit_price=limit_px,
+                    avg_fill_price=(weighted_notional / total_filled) if total_filled > 0 else None,
+                    reference_quote=initial_ref_px,
+                    slippage_bps=None,
+                    status='PARTIAL' if total_filled > 0 else 'CANCELED',
+                    order_ids=tuple(order_ids),
+                    note='改价重查盘口后已临近收盘截止时间，停止补单',
+                    is_terminal=True,
+                )
+
             limit_px = new_limit
             spec2 = build_limit_day_order(order.ticker, side, remaining, new_limit, allowed_symbols=managed_set)
             if on_before_submit:
@@ -856,11 +1145,12 @@ def _execute_single_live_order(
                 on_order_submitted(oid2, order.ticker, side, remaining, new_limit)
 
             try:
+                reprice_wait = _remaining_poll_budget(guards.reprice_wait_seconds, close_deadline_utc, now_utc_fn)
                 s2, f2, avg2 = _poll_order_until(
                     client,
                     account_hash,
                     oid2,
-                    guards.reprice_wait_seconds,
+                    reprice_wait,
                     guards.poll_interval_seconds,
                     sleep_fn,
                     now_monotonic,
@@ -875,7 +1165,15 @@ def _execute_single_live_order(
 
             if s2 not in TERMINAL_ORDER_STATUSES:
                 s2, f2, avg2 = _cancel_and_confirm_terminal(
-                    client, account_hash, oid2, guards, sleep_fn, now_monotonic, secrets=secrets
+                    client,
+                    account_hash,
+                    oid2,
+                    guards,
+                    sleep_fn,
+                    now_monotonic,
+                    close_utc=close_utc,
+                    now_utc_fn=now_utc_fn,
+                    secrets=secrets,
                 )
             total_filled += f2
             if f2 > 0:
@@ -885,7 +1183,15 @@ def _execute_single_live_order(
             status = 'FILLED' if total_filled == qty else ('PARTIAL' if total_filled > 0 else s2)
     elif not is_terminal:
         c_status, c_filled, c_avg = _cancel_and_confirm_terminal(
-            client, account_hash, order_id, guards, sleep_fn, now_monotonic, secrets=secrets
+            client,
+            account_hash,
+            order_id,
+            guards,
+            sleep_fn,
+            now_monotonic,
+            close_utc=close_utc,
+            now_utc_fn=now_utc_fn,
+            secrets=secrets,
         )
         total_filled = c_filled
         c_est_avg = c_avg if (c_avg is not None and c_avg > 0) else limit_px
@@ -958,8 +1264,23 @@ def run_schwab_execution(
                 '实盘总开关未开启：请在 .env 中设置 SCHWAB_LIVE_TRADING_ENABLED=true 后再执行实盘模式'
             )
 
-    in_window, window_reason, signal_date, window = evaluate_execution_window(now, guards)
-    if (mode == 'live' or (scheduled and 'NYSE 休市' in window_reason)) and not in_window:
+    timing = app_cfg.execution.timing
+    effective_guards = (
+        replace(
+            guards,
+            first_wait_seconds=min(guards.first_wait_seconds, 25.0),
+            reprice_wait_seconds=min(guards.reprice_wait_seconds, 25.0),
+            cancel_wait_seconds=min(guards.cancel_wait_seconds, 15.0),
+        )
+        if timing == 'close_same_day'
+        else guards
+    )
+
+    in_window, window_reason, signal_date, window = evaluate_execution_window(now, effective_guards, timing=timing)
+    if (
+        mode == 'live'
+        or (scheduled and ('NYSE 休市' in window_reason or timing == 'close_same_day'))
+    ) and not in_window:
         return TradeRunResult(
             mode=mode,
             status='BLOCKED',
@@ -975,10 +1296,19 @@ def run_schwab_execution(
             block_reason=window_reason,
         )
     if not in_window:
-        warnings.append(f'非开盘实盘窗口（{window_reason}）；当前为 {mode} 演练模式，继续校验。')
+        win_kind = '尾盘' if timing == 'close_same_day' else '开盘'
+        warnings.append(f'非{win_kind}实盘窗口（{window_reason}）；当前为 {mode} 演练模式，继续校验。')
+
+    close_utc: datetime | None = None
+    close_deadline_utc: datetime | None = None
+    if timing == 'close_same_day' and is_nyse_trading_day(window.execution_date):
+        close_utc = get_session_close_utc(window.execution_date)
+        close_deadline_utc = close_utc - timedelta(
+            seconds=effective_guards.close_cutoff_seconds
+        )
 
     # 2. Acquire exclusive trade.lock EARLY in live mode (before any broker/market calls!)
-    store = ExecutionStateStore(guards.state_dir)
+    store = ExecutionStateStore(effective_guards.state_dir)
     lock_cm = store.acquire_lock() if mode == 'live' else nullcontext()
 
     with lock_cm:
@@ -1041,22 +1371,81 @@ def run_schwab_execution(
             return {q.symbol: q for q in parse_quotes(q_payload, syms)}
 
         # 4. Run frozen dual-strategy signal engine FIRST (slow yfinance download runs before live quote checks)
-        initial_quotes = _fetch_quotes(list(managed_exec), '获取映射标的昨收参考价')
+        use_live_close_synthesis = False
+        if timing == 'close_same_day' and bundle is None:
+            today_et = now.astimezone(TZ_ET).date()
+            if is_nyse_trading_day(today_et):
+                today_open_utc = get_execution_window(today_et).market_open_utc
+                today_close_utc = get_session_close_utc(today_et)
+                in_today_session = today_open_utc <= now <= today_close_utc + timedelta(minutes=15)
+                if mode == 'live' or in_today_session:
+                    use_live_close_synthesis = True
+
+        initial_quotes: dict[str, QuoteSnapshot] = {}
+        signal_quotes: dict[str, QuoteSnapshot] = {}
+        live_exec_closes: dict[str, float] = {}
+        hist_prev_closes: dict[str, float] = {}
+        if not use_live_close_synthesis:
+            initial_quotes = _fetch_quotes(list(managed_exec), '获取映射标的昨收参考价')
         if bundle is None:
-            missing_extra = tuple(
-                s for s in app_cfg.extra_execution_tickers()
-                if s not in initial_quotes or initial_quotes[s].close_price is None or initial_quotes[s].close_price <= 0
-            )
-            bundle = fetch_live_market_data(
-                signal_date,
-                app_cfg.data,
-                include_sgov=app_cfg.cash_management.enable_sgov,
-                extra_execution_tickers=missing_extra,
-            )
+            if use_live_close_synthesis:
+                prev_session = prev_nyse_session_before(signal_date)
+                hist_bundle = fetch_live_market_data(
+                    prev_session,
+                    app_cfg.data,
+                    include_sgov=app_cfg.cash_management.enable_sgov,
+                    extra_execution_tickers=(),
+                )
+                hist_prev_closes = {
+                    sym: float(hist_bundle.raw_close[sym].iloc[-1])
+                    for sym in hist_bundle.raw_close.columns
+                }
+                req_etfs = REQUIRED_ETFS + (('SGOV',) if app_cfg.cash_management.enable_sgov else ())
+                etf_signal_syms = list(dict.fromkeys(list(req_etfs) + list(managed_exec)))
+                signal_quotes = _fetch_quotes(etf_signal_syms, '获取尾盘 16 ETF 与映射标的实时行情')
+                macro_quotes = fetch_macro_quotes_resilient(
+                    client,
+                    keys=('^VIX', '^VIX3M'),
+                    secrets=all_secrets,
+                )
+                signal_quotes.update(macro_quotes)
+                etf_ohlc, macro_vals, live_exec_closes = _extract_live_close_inputs(
+                    signal_quotes,
+                    req_etfs,
+                    app_cfg.extra_execution_tickers(),
+                    now_utc=_current_utc(),
+                    market_open_utc=window.market_open_utc,
+                    guards=effective_guards,
+                    strict_live=(mode == 'live'),
+                    prev_closes=hist_prev_closes,
+                )
+                bundle = append_live_close_bar(
+                    hist_bundle,
+                    signal_date,
+                    etf_ohlc,
+                    macro_vals,
+                    extra_exec_closes=live_exec_closes,
+                )
+            else:
+                hist_signal_date = last_closed_nyse_session(now) if timing == 'close_same_day' else signal_date
+                if timing == 'close_same_day' and hist_signal_date != signal_date:
+                    warnings.append(
+                        f'当前非美股盘中/尾盘时段，演练预检使用最近已收盘日 {hist_signal_date} 的收盘数据。'
+                    )
+                missing_extra = tuple(
+                    s for s in app_cfg.extra_execution_tickers()
+                    if s not in initial_quotes or initial_quotes[s].close_price is None or initial_quotes[s].close_price <= 0
+                )
+                bundle = fetch_live_market_data(
+                    hist_signal_date,
+                    app_cfg.data,
+                    include_sgov=app_cfg.cash_management.enable_sgov,
+                    extra_execution_tickers=missing_extra,
+                )
 
         # Re-verify execution window AFTER potentially slow market data fetch
         if mode == 'live':
-            still_in_win, win_msg, _, _ = evaluate_execution_window(_current_utc(), guards)
+            still_in_win, win_msg, _, _ = evaluate_execution_window(_current_utc(), effective_guards, timing=timing)
             if not still_in_win:
                 return TradeRunResult(
                     mode='live',
@@ -1088,8 +1477,11 @@ def run_schwab_execution(
 
         exec_overrides: dict[str, tuple[float, float]] = {}
         for exec_sym in app_cfg.extra_execution_tickers():
-            q = quotes_map.get(exec_sym) or initial_quotes.get(exec_sym)
-            if q and q.close_price is not None and q.close_price > 0:
+            q = quotes_map.get(exec_sym) or signal_quotes.get(exec_sym) or initial_quotes.get(exec_sym)
+            if use_live_close_synthesis and exec_sym in live_exec_closes:
+                prev_px = (q.close_price if (q and q.close_price and q.close_price > 0) else live_exec_closes[exec_sym])
+                exec_overrides[exec_sym] = (prev_px, live_exec_closes[exec_sym])
+            elif q and q.close_price is not None and q.close_price > 0:
                 exec_overrides[exec_sym] = (q.close_price, q.close_price)
 
         broker_actual_shares = {sym: account.strategy_shares.get(sym, 0) for sym in managed_exec}
@@ -1126,18 +1518,19 @@ def run_schwab_execution(
             q = quotes_map.get(o.ticker)
             if q is None:
                 raise ExecutionGuardError(f'缺少 {o.ticker} 实时行情，已阻断')
+            gap_ref = _gap_ref_close(q, o, timing, hist_prev_closes, strict_live=(mode == 'live'))
             if mode == 'live':
                 validate_live_quote(
                     q,
-                    o.raw_close,
-                    guards,
+                    gap_ref,
+                    effective_guards,
                     now_utc=_current_utc(),
                     market_open_utc=window.market_open_utc,
                     strict_live=True,
                 )
             else:
                 try:
-                    validate_live_quote(q, o.raw_close, guards, strict_live=False)
+                    validate_live_quote(q, gap_ref, effective_guards, strict_live=False)
                 except ExecutionGuardError as exc:
                     warnings.append(f'[盘口提示] {exc}（实盘模式将自动阻断）')
 
@@ -1312,18 +1705,35 @@ def run_schwab_execution(
             # Phase A: SELL orders first (refresh quote right before EACH SELL!)
             for o in sell_orders:
                 qty = abs(o.delta_shares)
-                fresh_sell_map = _fetch_quotes([o.ticker], f'卖单前刷新 {o.ticker} 实时盘口')
-                fresh_sell_q = fresh_sell_map.get(o.ticker)
-                if fresh_sell_q is None:
-                    raise ExecutionGuardError(f'卖单前缺少 {o.ticker} 实时盘口')
-                validate_live_quote(
-                    fresh_sell_q,
-                    o.raw_close,
-                    guards,
-                    now_utc=_current_utc(),
-                    market_open_utc=window.market_open_utc,
-                    strict_live=True,
-                )
+                if close_deadline_utc is not None and _current_utc() >= close_deadline_utc:
+                    warnings.append(f'已临近收盘截止时间，停止提交卖单 {o.ticker}。')
+                    records.append(OrderExecutionRecord(
+                        o.ticker, o.strategy_ticker, 'SELL', qty, 0, 0,
+                        None, None, None, None, 'SKIPPED', (), '临近收盘截止，已跳过'
+                    ))
+                    sell_all_filled = False
+                    continue
+                try:
+                    fresh_sell_map = _fetch_quotes([o.ticker], f'卖单前刷新 {o.ticker} 实时盘口')
+                    fresh_sell_q = fresh_sell_map.get(o.ticker)
+                    if fresh_sell_q is None:
+                        raise ExecutionGuardError(f'卖单前缺少 {o.ticker} 实时盘口')
+                    validate_live_quote(
+                        fresh_sell_q,
+                        _gap_ref_close(fresh_sell_q, o, timing, hist_prev_closes, strict_live=True),
+                        effective_guards,
+                        now_utc=_current_utc(),
+                        market_open_utc=window.market_open_utc,
+                        strict_live=True,
+                    )
+                except (ExecutionGuardError, SchwabReadOnlyError) as exc:
+                    warnings.append(f'卖单 {o.ticker} 被风控或行情异常拦截：{exc}')
+                    records.append(OrderExecutionRecord(
+                        o.ticker, o.strategy_ticker, 'SELL', qty, 0, 0,
+                        None, None, None, None, 'ERROR', (), str(exc)
+                    ))
+                    sell_all_filled = False
+                    continue
                 rec = _execute_single_live_order(
                     client,
                     account_hash,
@@ -1331,13 +1741,16 @@ def run_schwab_execution(
                     qty,
                     fresh_sell_q,
                     app_cfg,
-                    guards,
+                    effective_guards,
                     managed_set,
                     remaining_cash_cap=None,
                     sleep_fn=sleep_fn,
                     now_monotonic=now_monotonic,
                     market_open_utc=window.market_open_utc,
                     now_utc_fn=_current_utc,
+                    close_utc=close_utc,
+                    close_deadline_utc=close_deadline_utc,
+                    hist_prev_closes=hist_prev_closes,
                     on_before_submit=_mark_before_submit,
                     on_order_submitted=_record_submitted_oid,
                     secrets=all_secrets,
@@ -1390,6 +1803,14 @@ def run_schwab_execution(
                                 None, None, None, None, 'SKIPPED', (), buy_halted_reason
                             ))
                             continue
+                        if close_deadline_utc is not None and _current_utc() >= close_deadline_utc:
+                            buy_halted_reason = '已临近收盘截止时间，停止提交后续买单'
+                            warnings.append(buy_halted_reason)
+                            records.append(OrderExecutionRecord(
+                                o.ticker, o.strategy_ticker, 'BUY', req_qty, 0, 0,
+                                None, None, None, None, 'SKIPPED', (), buy_halted_reason
+                            ))
+                            continue
 
                         try:
                             fresh_map = _fetch_quotes([o.ticker], f'买单前获取 {o.ticker} 实时盘口')
@@ -1398,8 +1819,8 @@ def run_schwab_execution(
                                 raise ExecutionGuardError(f'买单前缺少 {o.ticker} 实时行情')
                             validate_live_quote(
                                 fresh_q,
-                                o.raw_close,
-                                guards,
+                                _gap_ref_close(fresh_q, o, timing, hist_prev_closes, strict_live=True),
+                                effective_guards,
                                 now_utc=_current_utc(),
                                 market_open_utc=window.market_open_utc,
                                 strict_live=True,
@@ -1415,7 +1836,7 @@ def run_schwab_execution(
                             ))
                             continue
 
-                        max_affordable = int(math.floor(max(0.0, rem_cash - guards.cash_fee_buffer_usd) / lim_px))
+                        max_affordable = int(math.floor(max(0.0, rem_cash - effective_guards.cash_fee_buffer_usd) / lim_px))
                         adj_qty = min(req_qty, max_affordable)
                         if adj_qty < req_qty:
                             warnings.append(
@@ -1436,13 +1857,16 @@ def run_schwab_execution(
                             adj_qty,
                             fresh_q,
                             app_cfg,
-                            guards,
+                            effective_guards,
                             managed_set,
                             remaining_cash_cap=rem_cash,
                             sleep_fn=sleep_fn,
                             now_monotonic=now_monotonic,
                             market_open_utc=window.market_open_utc,
                             now_utc_fn=_current_utc,
+                            close_utc=close_utc,
+                            close_deadline_utc=close_deadline_utc,
+                            hist_prev_closes=hist_prev_closes,
                             on_before_submit=_mark_before_submit,
                             on_order_submitted=_record_submitted_oid,
                             secrets=all_secrets,

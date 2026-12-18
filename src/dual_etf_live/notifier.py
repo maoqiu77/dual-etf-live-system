@@ -138,8 +138,12 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
         return '✅ **本次无买卖指令**'
     rows = []
     if plan.has_trade_action:
-        rows.append(f'⏰ **{when} {window.recommended_window_bjt_str} 下单**')
-        rows.append(f"<font color='grey'>北京时间 · {window.open_bjt_str} 开盘（{season}）</font>")
+        if cfg.execution.timing == 'close_same_day':
+            rows.append('⏰ **自动执行已切换为美东尾盘**（15:55–15:59 ET，半日盘 12:55–12:59 ET）')
+            rows.append("<font color='grey'>以下为按昨收核算的理论差异，实际调仓以当日尾盘实时信号为准</font>")
+        else:
+            rows.append(f'⏰ **{when} {window.recommended_window_bjt_str} 下单**')
+            rows.append(f"<font color='grey'>北京时间 · {window.open_bjt_str} 开盘（{season}）</font>")
     if not minimal:
         rows.append(f"<font color='grey'>晨报 · {baseline}</font>")
     if plan.has_both_sell_and_buy:
@@ -164,7 +168,9 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
         rows.append(prefix + '、'.join(holds))
     elif not plan.has_trade_action:
         rows.append('✅ **本次无买卖指令**，保持美元现金观望')
-    if plan.has_trade_action:
+    if plan.has_trade_action and not (
+        cfg.execution.timing == 'close_same_day' and plan.baseline_source == 'schwab_live' and mode == 'morning_digest'
+    ):
         e = cfg.execution
         offset = f'{e.limit_offset_low_pct:.2%}–{e.limit_offset_high_pct:.2%}'
         rules = []
@@ -279,17 +285,26 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     tonight = window.execution_date == now_bjt.date()
     title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
-        title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
+        if cfg.execution.timing == 'close_same_day':
+            title = '📋 昨收目标与实仓有差异 · 双策略复盘'
+        else:
+            title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
     blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode)]
     if mode == 'morning_digest':
         blocks.extend([_allocation(plan, ibs, dd, cfg), _strategy_summary(ibs, dd, cfg)])
     if plan.baseline_source == 'schwab_live':
-        footer = '实仓已从嘉信 API 实时同步；开盘窗口将按自动化规则核验盘口与零杠杆现金后执行。'
+        if cfg.execution.timing == 'close_same_day':
+            footer = '实仓已从嘉信 API 实时同步；自动执行已切换为美东尾盘（15:55–15:59 ET，半日盘 12:55–12:59 ET）。'
+        else:
+            footer = '实仓已从嘉信 API 实时同步；开盘窗口将按自动化规则核验盘口与零杠杆现金后执行。'
     elif plan.baseline_source == 'actual_shares':
         footer = '仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后请确认云端已更新 config.yaml 实际持仓。'
     else:
         footer = '仅作手动下单参考，下单前请核对嘉信实际股数与实时盘口；如有偏离请更新云端 config.yaml 实际持仓。'
-    return _cards(f'{title}（{plan.signal_date}）', 'red' if plan.has_trade_action else 'green', blocks, footer)
+    card_color = 'green'
+    if plan.has_trade_action:
+        card_color = 'yellow' if (cfg.execution.timing == 'close_same_day' and mode == 'morning_digest') else 'red'
+    return _cards(f'{title}（{plan.signal_date}）', card_color, blocks, footer)
 
 
 def build_error_cards(expected: date, details: dict[str,str]) -> Cards:

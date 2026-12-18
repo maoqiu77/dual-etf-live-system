@@ -8,7 +8,7 @@ import pandas as pd
 import yfinance as yf
 
 from .config import DataConfig
-from .calendar_utils import NYSE
+from .calendar_utils import NYSE, prev_nyse_session_before
 
 LIVE_TRADABLE_ETFS = ('SPY','QQQ','SHY','TLT','GLD')
 BROAD_EQUITY_ETFS = ('SPY','QQQ','IWM','DIA')
@@ -167,3 +167,115 @@ def fetch_live_market_data(expected_date: date, config: DataConfig, include_sgov
                 raise MarketDataFetchError('行情格式异常') from exc
             frames.clear()
     raise MarketDataFetchError('超过重试次数')
+
+
+def append_live_close_bar(
+    bundle: MarketDataBundle,
+    session_date: date,
+    etf_ohlc: dict[str, tuple[float, float, float, float]],
+    macro_values: dict[str, float | None],
+    extra_exec_closes: dict[str, float] | None = None,
+) -> MarketDataBundle:
+    """Append today's provisional live close OHLC bar onto a T-1 MarketDataBundle.
+
+    Used strictly by `execution.timing == 'close_same_day'` during the final minutes
+    before NYSE regular close (15:55-15:59 ET or 12:55-12:59 ET on half-days).
+    """
+    ts = pd.Timestamp(session_date)
+    if ts in bundle.dates:
+        raise MarketDataFetchError(f'历史行情已包含 {session_date}，不可重复追加尾盘实时柱')
+    expected_prev = prev_nyse_session_before(session_date)
+    actual_prev = bundle.dates[-1].date()
+    if actual_prev != expected_prev:
+        raise StaleMarketDataError(
+            expected_prev,
+            {'SPY': f'尾盘基准历史日为 {actual_prev}，期望紧邻上一交易日 {expected_prev}'},
+        )
+
+    cols = list(bundle.raw_close.columns)
+    row_o, row_h, row_l, row_c = {}, {}, {}, {}
+    issues: dict[str, str] = {}
+    for sym in cols:
+        bar = etf_ohlc.get(sym)
+        if bar is None:
+            issues[sym] = '缺少尾盘实时 OHLC'
+            continue
+        o, h, l, c = bar
+        if not all(np.isfinite(x) and x > 0 for x in (o, h, l, c)):
+            issues[sym] = '尾盘实时 OHLC 存在非正或无效数值'
+            continue
+        if h < l:
+            issues[sym] = '尾盘实时最高价低于最低价，行情异常'
+            continue
+        h_adj = max(h, o, c)
+        l_adj = min(l, o, c)
+        if sym in ('SPY', 'QQQ') and h_adj <= l_adj:
+            issues[sym] = '尾盘实时高低价相等，无法计算有效 IBS'
+            continue
+        row_o[sym], row_h[sym], row_l[sym], row_c[sym] = float(o), float(h_adj), float(l_adj), float(c)
+
+    vix_val = macro_values.get('^VIX')
+    if vix_val is None or not np.isfinite(vix_val) or vix_val <= 0:
+        issues['^VIX'] = '缺少有效的实时 $VIX 报价'
+    if issues:
+        raise StaleMarketDataError(session_date, issues)
+
+    vix3m_raw = macro_values.get('^VIX3M')
+    vix3m_val = float(vix3m_raw) if (vix3m_raw is not None and np.isfinite(vix3m_raw) and vix3m_raw > 0) else float(bundle.vix3m.iloc[-1])
+    prev_irx = float(bundle.irx_pct.iloc[-1])
+    irx_raw = macro_values.get('^IRX')
+    if irx_raw is not None and np.isfinite(irx_raw):
+        irx_val = float(irx_raw)
+        # CBOE $IRX is quoted at 10x percentage yield (e.g. 42.5 for 4.25%); normalize to Yahoo ^IRX 1x scale.
+        if irx_val > 20.0 and prev_irx < 15.0:
+            irx_val /= 10.0
+    else:
+        irx_val = prev_irx
+
+    new_dates = bundle.dates.append(pd.DatetimeIndex([ts]))
+
+    def _concat_df(df: pd.DataFrame, row: dict[str, float]) -> pd.DataFrame:
+        return pd.concat([df, pd.DataFrame([row], index=[ts], columns=cols)])
+
+    raw_open = _concat_df(bundle.raw_open, row_o)
+    raw_high = _concat_df(bundle.raw_high, row_h)
+    raw_low = _concat_df(bundle.raw_low, row_l)
+    raw_close = _concat_df(bundle.raw_close, row_c)
+    # On the most recent trading day T, Yahoo's total-return adjustment factor is 1.0 (adj == raw).
+    adj_open = _concat_df(bundle.adj_open, row_o)
+    adj_high = _concat_df(bundle.adj_high, row_h)
+    adj_low = _concat_df(bundle.adj_low, row_l)
+    adj_close = _concat_df(bundle.adj_close, row_c)
+
+    vix = pd.concat([bundle.vix, pd.Series([float(vix_val)], index=[ts])])
+    vix3m = pd.concat([bundle.vix3m, pd.Series([vix3m_val], index=[ts])])
+    irx_pct = pd.concat([bundle.irx_pct, pd.Series([irx_val], index=[ts])])
+    rf_daily = ((irx_pct.shift(1).clip(lower=0.0).fillna(0.0) / 100.0) / 252.0).rename('rf_daily')
+
+    exec_closes = dict(bundle.execution_raw_close)
+    for sym, px in (extra_exec_closes or {}).items():
+        if not np.isfinite(px) or px <= 0:
+            raise MarketDataFetchError(f'映射执行标的 {sym} 尾盘实时价无效')
+        prev_s = exec_closes.get(sym)
+        if prev_s is not None and not prev_s.empty:
+            exec_closes[sym] = pd.concat([prev_s, pd.Series([float(px)], index=[ts])])
+        else:
+            exec_closes[sym] = pd.Series([float(px)], index=[ts])
+
+    return MarketDataBundle(
+        dates=new_dates,
+        adj_open=adj_open,
+        adj_high=adj_high,
+        adj_low=adj_low,
+        adj_close=adj_close,
+        raw_open=raw_open,
+        raw_high=raw_high,
+        raw_low=raw_low,
+        raw_close=raw_close,
+        vix=vix,
+        vix3m=vix3m,
+        irx_pct=irx_pct,
+        rf_daily=rf_daily,
+        sgov_raw_close=raw_close.get('SGOV'),
+        execution_raw_close=exec_closes,
+    )

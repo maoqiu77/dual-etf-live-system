@@ -46,9 +46,18 @@ else
   chmod 600 "$APP_DIR/.env"
 fi
 
-# 4. 校验 systemd 是否支持美东/北京时区调度
-systemd-analyze calendar "Mon..Fri 09:31:10 America/New_York" >/dev/null
+# 4. 读取当前执行时点配置（close_same_day 尾盘 / next_open 开盘）并校验 systemd 时区调度
+EXEC_TIMING="$("$UV_BIN" run --no-sync python -c "from dual_etf_live.config import load_config; print(load_config('config.yaml').execution.timing)")"
+echo "==> 执行模式 (config.yaml execution.timing): $EXEC_TIMING"
+
 systemd-analyze calendar "*-*-* 10:47:00 Asia/Shanghai" >/dev/null
+if [[ "$EXEC_TIMING" == "close_same_day" ]]; then
+  systemd-analyze calendar "Mon..Fri 12:55:15 America/New_York" >/dev/null
+  systemd-analyze calendar "Mon..Fri 15:55:15 America/New_York" >/dev/null
+else
+  systemd-analyze calendar "Mon..Fri 08:37:00 America/New_York" >/dev/null
+  systemd-analyze calendar "Mon..Fri 09:31:10 America/New_York" >/dev/null
+fi
 
 # 5. 安装 systemd units（非 root、UMask=0077、NoNewPrivileges、超时上限）
 install_unit() {
@@ -111,7 +120,36 @@ AccuracySec=15s
 [Install]
 WantedBy=timers.target"
 
-install_unit "dual-etf-trade.service" "[Unit]
+if [[ "$EXEC_TIMING" == "close_same_day" ]]; then
+  install_unit "dual-etf-trade.service" "[Unit]
+Description=Dual ETF Live System - Schwab Close Execution (15:55 ET / half-day 12:55 ET)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=600
+ExecStart=${APP_DIR}/deploy/gcp/run_scheduled_trade.sh"
+
+  install_unit "dual-etf-trade.timer" "[Unit]
+Description=Run Dual ETF Schwab Close Execution at 15:55:15 ET (and 12:55:15 ET for NYSE half-days, auto DST)
+
+[Timer]
+OnCalendar=Mon..Fri 12:55:15 America/New_York
+OnCalendar=Mon..Fri 15:55:15 America/New_York
+Persistent=false
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target"
+else
+  install_unit "dual-etf-trade.service" "[Unit]
 Description=Dual ETF Live System - Schwab Open Execution (preview by default, live when enabled)
 After=network-online.target
 Wants=network-online.target
@@ -127,7 +165,7 @@ PrivateTmp=true
 TimeoutStartSec=600
 ExecStart=${APP_DIR}/deploy/gcp/run_scheduled_trade.sh"
 
-install_unit "dual-etf-trade.timer" "[Unit]
+  install_unit "dual-etf-trade.timer" "[Unit]
 Description=Run Dual ETF Schwab Execution at 09:31:10 America/New_York (Mon-Fri, auto DST)
 
 [Timer]
@@ -137,16 +175,22 @@ AccuracySec=5s
 
 [Install]
 WantedBy=timers.target"
+fi
 
 sudo systemctl daemon-reload
-sudo systemctl enable --now dual-etf-morning.timer dual-etf-preopen.timer dual-etf-trade.timer
+if [[ "$EXEC_TIMING" == "close_same_day" ]]; then
+  sudo systemctl disable --now dual-etf-preopen.timer 2>/dev/null || true
+  sudo systemctl enable --now dual-etf-morning.timer dual-etf-trade.timer
+else
+  sudo systemctl enable --now dual-etf-morning.timer dual-etf-preopen.timer dual-etf-trade.timer
+fi
 
 echo ""
 echo "✅ 安装完成！当前已激活的定时任务："
 systemctl list-timers 'dual-etf-*' --no-pager
 echo ""
 echo "下一步："
-echo "  1. 编辑 $APP_DIR/.env 填入飞书/钉钉与 Schwab App Key / Secret（先保持 SCHWAB_LIVE_TRADING_ENABLED=false）"
-echo "  2. 执行首次云端授权: cd $APP_DIR && uv run --no-sync schwab-check --manual-auth --show-account-hash"
-echo "  3. 把输出的目标账户 hashValue 写入 .env 的 SCHWAB_ACCOUNT_HASH 锁定单账户"
-echo "  4. 本地演练验证:     cd $APP_DIR && uv run --no-sync live-trade --mode preview"
+echo "  1. 确认 $APP_DIR/.env 已填入飞书/钉钉与 Schwab App Key / Secret（验收阶段保持 SCHWAB_LIVE_TRADING_ENABLED=false）"
+echo "  2. 首次授权（已授权可跳过）: cd $APP_DIR && uv run --no-sync schwab-check --manual-auth --show-account-hash"
+echo "  3. 验证尾盘全量行情/盘口:    cd $APP_DIR && uv run --no-sync schwab-check --check-close-quotes"
+echo "  4. 本地演练验证:             cd $APP_DIR && uv run --no-sync live-trade --mode preview"

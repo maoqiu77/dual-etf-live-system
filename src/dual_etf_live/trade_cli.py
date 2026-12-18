@@ -72,6 +72,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--no-notify', action='store_true', help='强制禁止外发通知，仅终端打印')
     parser.add_argument('--open-delay-minutes', type=int, default=1, help='常规开盘后等待分钟数（默认 1）')
     parser.add_argument('--window-minutes', type=int, default=15, help='开盘后允许下单截止分钟数（默认 15）')
+    parser.add_argument('--close-lead-minutes', type=int, default=5, help='尾盘模式收盘前提前启动分钟数（默认 5）')
+    parser.add_argument('--close-cutoff-seconds', type=int, default=15, help='尾盘模式收盘前最后停单秒数（默认 15）')
     parser.add_argument('--max-spread-bps', type=float, default=50.0, help='盘口点差熔断阈值 bps（默认 50）')
     parser.add_argument('--max-gap-pct', type=float, default=0.15, help='相对昨收极端跳空熔断比例（默认 0.15）')
     parser.add_argument('--state-dir', default='.schwab/state', help='幂等锁与执行账本目录')
@@ -101,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     guards = TradeGuardConfig(
         open_delay_minutes=args.open_delay_minutes,
         window_minutes=args.window_minutes,
+        close_lead_minutes=args.close_lead_minutes,
+        close_cutoff_seconds=args.close_cutoff_seconds,
         max_spread_bps=args.max_spread_bps,
         max_gap_pct=args.max_gap_pct,
         state_dir=Path(args.state_dir),
@@ -164,9 +168,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     cards = build_execution_cards(result, now_bjt)
-    if result.status == 'BLOCKED' and result.block_reason and 'NYSE 休市' in result.block_reason:
-        print(f'[静默退出] {result.block_reason}')
-        return 0
+    if result.status == 'BLOCKED' and result.block_reason:
+        if 'NYSE 休市' in result.block_reason or (
+            args.scheduled
+            and result.block_reason.startswith(('[非半日盘静默]', '[半日盘已收盘静默]'))
+        ):
+            print(f'[静默退出] {result.block_reason}')
+            return 0
 
     if should_notify and (app_cfg.notifications.feishu_webhook_url or app_cfg.notifications.dingtalk_webhook_url):
         if result.status == 'NO_ACTION' and args.mode == 'preview' and not args.notify:

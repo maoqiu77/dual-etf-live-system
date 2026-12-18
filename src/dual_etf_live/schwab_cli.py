@@ -162,6 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--notify-expiring', action='store_true', help='与 --token-only 联用：Token 即将到期或已过期时发飞书/钉钉提醒')
     parser.add_argument('--warn-hours', type=float, default=48.0, help='Token 剩余寿命低于此小时数时告警（默认 48）')
     parser.add_argument('--show-account-hash', action='store_true', help='在终端输出完整 accountHash 以便写入 .env')
+    parser.add_argument('--check-close-quotes', action='store_true', help='额外验证尾盘模式所需的全套 16 ETF 与 $VIX/$VIX3M/$IRX 报价')
     parser.add_argument('--symbols', help='自定义报价测试标的，逗号分隔（默认读取策略 ETF 列表）')
     args = parser.parse_args(argv)
 
@@ -261,6 +262,43 @@ def main(argv: list[str] | None = None) -> int:
                 managed_display_tickers=tuple(default_symbols),
             )
         )
+        if args.check_close_quotes:
+            from .market_data import REQUIRED_ETFS
+            from .schwab_readonly import (
+                SCHWAB_MACRO_CANDIDATES,
+                _check_http_ok,
+                _import_schwab,
+                fetch_macro_quotes_resilient,
+                parse_quotes,
+            )
+
+            _, schwab_client_cls = _import_schwab()
+            etf_syms = list(dict.fromkeys(list(REQUIRED_ETFS) + list(default_symbols)))
+            raw_q = _check_http_ok(
+                client.get_quotes(
+                    etf_syms,
+                    fields=[schwab_client_cls.Quote.Fields.QUOTE, schwab_client_cls.Quote.Fields.REFERENCE],
+                ),
+                '尾盘 16 ETF 行情检查',
+            )
+            qmap = {q.symbol: q for q in parse_quotes(raw_q, etf_syms)}
+            macro_map = fetch_macro_quotes_resilient(
+                client,
+                keys=('^VIX', '^VIX3M', '^IRX'),
+                secrets=(cfg.app_key, cfg.app_secret, cfg.account_hash),
+            )
+            print('\n=== 6. 尾盘模式全量信号行情验收（16 ETF + 宏观指数） ===')
+            missing_etfs = [s for s in REQUIRED_ETFS if s not in qmap or (qmap[s].last_price or qmap[s].close_price or 0) <= 0]
+            print(f'16 只信号 ETF : {len(REQUIRED_ETFS) - len(missing_etfs)}/{len(REQUIRED_ETFS)} 正常' + (f'（缺失: {missing_etfs}）' if missing_etfs else ' ✅'))
+            for yf_sym, cands in SCHWAB_MACRO_CANDIDATES.items():
+                hit = next((macro_map[c] for c in cands if c in macro_map), None)
+                if hit:
+                    px = hit.last_price or hit.mark_price or hit.close_price
+                    extra = '（仅作参考：rf_daily 固定使用滞后 T-1 Yahoo ^IRX）' if yf_sym == '^IRX' else ''
+                    print(f'  {yf_sym:<7} -> {hit.symbol:<8} 最新={px:.2f} (open={hit.open_price}, high={hit.high_price}, low={hit.low_price}) ✅{extra}')
+                else:
+                    note = '（可安全沿用 T-1）' if yf_sym != '^VIX' else ' ⚠️ 尾盘必需'
+                    print(f'  {yf_sym:<7} -> 未返回（候选 {cands}）{note}')
         print('\n✅ 只读体检通过（未发起任何下单请求）。')
         return 0
     except SchwabReadOnlyError as exc:

@@ -1,5 +1,6 @@
 """Side effects are confined to the live fetch and the final delivery gate."""
 import argparse
+from dataclasses import replace
 from datetime import date, datetime
 
 from .calendar_utils import TZ_UTC, TZ_BJT, evaluate_schedule
@@ -25,13 +26,51 @@ def _deliver(cards: Cards, channels: NotificationConfig, dry: bool, banner: str)
     return 0 if results and all(r.success for r in results) else 1
 
 
+def _try_load_schwab_shares(cfg, env_path: str | None) -> dict[str, int] | None:
+    """Optionally read live strategy-managed share counts from Schwab (read-only)."""
+    from .schwab_readonly import (
+        SchwabReadOnlyError,
+        _check_http_ok,
+        _import_schwab,
+        create_readonly_client,
+        load_schwab_config,
+        parse_account_refs,
+        parse_account_snapshot,
+        select_account_ref,
+    )
+    try:
+        s_cfg = load_schwab_config(env_path)
+        if not s_cfg.token_path.exists():
+            return None
+        client = create_readonly_client(s_cfg, auth_mode='existing')
+        _, schwab_client_cls = _import_schwab()
+        refs = parse_account_refs(_check_http_ok(client.get_account_numbers(), '获取账户列表'))
+        if len(refs) > 1 and not s_cfg.account_hash:
+            print('[警告] 检测到多个嘉信账户且未设置 SCHWAB_ACCOUNT_HASH，跳过实仓同步。')
+            return None
+        ref = select_account_ref(refs, s_cfg.account_hash)
+        payload = _check_http_ok(
+            client.get_account(ref.hash_value, fields=[schwab_client_cls.Account.Fields.POSITIONS]),
+            '读取嘉信实仓',
+            secrets=(ref.hash_value,),
+        )
+        managed = cfg.managed_execution_tickers()
+        acct = parse_account_snapshot(payload, ref.hash_value, managed_tickers=managed)
+        return {sym: acct.strategy_shares.get(sym, 0) for sym in managed}
+    except (SchwabReadOnlyError, Exception) as exc:
+        print(f'[警告] 同步嘉信实仓失败，回退使用 config.yaml 持仓（{type(exc).__name__}）。')
+        return None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='双策略收盘监控 · 仅推送，不交易')
     parser.add_argument('--config', default='config.yaml')
+    parser.add_argument('--env', default=None, help='可选环境变量文件路径')
     parser.add_argument('--mode', choices=('morning_digest','pre_open_alert'), default='morning_digest')
     parser.add_argument('--dry-run', action='store_true', help='只在终端预览，不外发')
     parser.add_argument('--test-notify', action='store_true', help='跳过行情，发送连通性测试')
     parser.add_argument('--force', action='store_true', help='手工解除休市或无操作静音，不绕过行情校验')
+    parser.add_argument('--use-schwab-positions', action='store_true', help='从嘉信只读接口同步真实持仓作为基线')
     parser.add_argument('--as-of', type=date.fromisoformat, help='历史收盘日 YYYY-MM-DD，仅干跑')
     args = parser.parse_args(argv)
     if args.as_of and not args.dry_run:
@@ -40,7 +79,7 @@ def main(argv=None) -> int:
     now = datetime.now(TZ_UTC)
     bj = now.astimezone(TZ_BJT)
     try:
-        cfg = load_config(args.config)
+        cfg = load_config(args.config, env_path=args.env) if args.env else load_config(args.config)
         if args.test_notify:
             return _deliver(build_test_cards(cfg, bj), cfg.notifications, args.dry_run, '测试卡片预览')
         decision = evaluate_schedule(args.mode, now, args.as_of)
@@ -53,11 +92,24 @@ def main(argv=None) -> int:
         if not args.dry_run and (not args.force or now >= window.market_open_utc):
             return 0
     expected = decision.expected_signal_date
+    synced_from_schwab = False
+    if args.use_schwab_positions and not args.as_of:
+        broker_shares = _try_load_schwab_shares(cfg, args.env)
+        if broker_shares is not None:
+            cfg = replace(cfg, actual_shares=broker_shares)
+            synced_from_schwab = True
     try:
-        bundle = fetch_live_market_data(expected, cfg.data, include_sgov=cfg.cash_management.enable_sgov)
+        bundle = fetch_live_market_data(
+            expected,
+            cfg.data,
+            include_sgov=cfg.cash_management.enable_sgov,
+            extra_execution_tickers=cfg.extra_execution_tickers(),
+        )
         ibs = run_ibs_strategy(bundle)
         dd = run_drawdown_strategy(bundle)
         plan = build_portfolio_plan(bundle, ibs, dd, cfg)
+        if synced_from_schwab:
+            plan = replace(plan, baseline_source='schwab_live')
     except MarketDataFetchError as exc:
         details = getattr(exc, 'stale_details', {'行情':'下载、格式或计算异常'})
         print(f'行情核验失败：期望 {expected}，交易信号已阻断。')

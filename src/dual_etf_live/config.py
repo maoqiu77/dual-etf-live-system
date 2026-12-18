@@ -1,8 +1,9 @@
 """Only non-secret settings belong in the YAML file."""
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 import math
 import os
 from pathlib import Path
+import re
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -10,6 +11,7 @@ import yaml
 
 TRADABLE_ETFS = ('SPY', 'QQQ', 'GLD', 'TLT', 'SHY')
 VALID_ACTUAL_SHARE_TICKERS = TRADABLE_ETFS + ('SGOV',)
+_TICKER_RE = re.compile(r'^[A-Z][A-Z0-9.-]{0,9}$')
 
 
 @dataclass(frozen=True)
@@ -26,6 +28,7 @@ class ExecutionConfig:
     min_weight_change_pct: float = .015
     limit_offset_low_pct: float = .0005
     limit_offset_high_pct: float = .001
+    symbol_map: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -66,22 +69,55 @@ class AppConfig:
     actual_shares: dict[str, int] | None = None
     notifications: NotificationConfig = NotificationConfig()
 
+    def execution_ticker(self, strategy_ticker: str) -> str:
+        return self.execution.symbol_map.get(strategy_ticker, strategy_ticker)
+
+    def managed_execution_tickers(self) -> tuple[str, ...]:
+        base = TRADABLE_ETFS + (('SGOV',) if self.cash_management.enable_sgov else ())
+        return tuple(dict.fromkeys(self.execution_ticker(s) for s in base))
+
+    def extra_execution_tickers(self) -> tuple[str, ...]:
+        base_core = set(TRADABLE_ETFS) | ({'SGOV'} if self.cash_management.enable_sgov else set())
+        return tuple(sorted({sym for sym in self.managed_execution_tickers() if sym not in base_core}))
+
+
+def _validate_symbol_map(raw_map: object) -> dict[str, str]:
+    if not isinstance(raw_map, dict):
+        raise ValueError('execution.symbol_map 必须是映射字典')
+    cleaned: dict[str, str] = {}
+    for k, v in raw_map.items():
+        if not isinstance(k, str) or k not in VALID_ACTUAL_SHARE_TICKERS:
+            raise ValueError(f'execution.symbol_map 包含不受支持的源标的: {k!r}')
+        if not isinstance(v, str) or not _TICKER_RE.match(v):
+            raise ValueError(f'execution.symbol_map 目标标的代码无效: {v!r}')
+        if v != k:
+            cleaned[k] = v
+    effective = {s: cleaned.get(s, s) for s in VALID_ACTUAL_SHARE_TICKERS}
+    if len(set(effective.values())) != len(effective):
+        raise ValueError('execution.symbol_map 存在目标标的冲突（不同策略标的不可映射到同一执行标的）')
+    return cleaned
+
 
 def _section(raw: dict, name: str, cls):
     values = raw.get(name, {})
     if not isinstance(values, dict) or set(values) - {f.name for f in fields(cls)}:
         raise ValueError(f'{name} 配置结构或字段名错误')
+    parsed = {}
     for f in fields(cls):
         if f.name not in values:
             continue
         val = values[f.name]
+        if cls is ExecutionConfig and f.name == 'symbol_map':
+            parsed[f.name] = _validate_symbol_map(val)
+            continue
         if f.type is float:
             valid = type(val) in (int, float) and math.isfinite(val)
         else:
             valid = type(val) is f.type
         if not valid:
             raise ValueError(f'{name}.{f.name} 类型错误或数值非有限')
-    return cls(**values)
+        parsed[f.name] = val
+    return cls(**parsed)
 
 
 def load_config(config_path: str | Path = 'config.yaml', env_path: str | Path | None = None) -> AppConfig:
@@ -114,10 +150,17 @@ def load_config(config_path: str | Path = 'config.yaml', env_path: str | Path | 
     if d.max_retries < 3 or d.retry_backoff_seconds < 0:
         raise ValueError('max_retries 至少 3，退避时间非负')
     shares = raw.get('actual_shares')
-    if shares is not None and (not isinstance(shares, dict) or any(
-        s not in VALID_ACTUAL_SHARE_TICKERS or type(v) is not int or v < 0 for s,v in shares.items()
-    )):
-        raise ValueError('actual_shares 仅允许受支持的大写 ETF 和非负整数股数')
+    valid_share_tickers = set(VALID_ACTUAL_SHARE_TICKERS) | set(e.symbol_map.values())
+    if shares is not None:
+        if not isinstance(shares, dict) or any(
+            s not in valid_share_tickers or type(v) is not int or v < 0 for s, v in shares.items()
+        ):
+            raise ValueError('actual_shares 仅允许受支持的大写 ETF 和非负整数股数')
+        for src, dst in e.symbol_map.items():
+            if shares.get(src, 0) > 0:
+                raise ValueError(
+                    f'已配置执行映射 {src} -> {dst}，actual_shares 请使用执行标的 {dst}，不可填写源标的 {src} 的非零持仓'
+                )
     n = NotificationConfig(**{f.name: os.getenv(f.name.upper(), '').strip() or None
                               for f in fields(NotificationConfig)})
     for url in (n.feishu_webhook_url, n.dingtalk_webhook_url):

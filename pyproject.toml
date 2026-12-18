@@ -3,9 +3,15 @@ name = "dual-etf-live-system"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "numpy>=2.0", "pandas>=2.2", "pandas-market-calendars>=4.4",
-    "pyyaml>=6.0", "python-dotenv>=1.0", "requests>=2.31",
-    "tzdata>=2024.1", "yfinance>=0.2.50",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "pandas-market-calendars>=4.4",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "requests>=2.31",
+    "tzdata>=2024.1",
+    "yfinance>=0.2.50",
+    "schwab-py>=1.6.0,<2.0",
 ]
 
 [dependency-groups]
@@ -13,6 +19,8 @@ dev = ["pytest>=8.0", "pyarrow>=15.0"]
 
 [project.scripts]
 live-signal = "dual_etf_live.cli:main"
+schwab-check = "dual_etf_live.schwab_cli:main"
+live-trade = "dual_etf_live.trade_cli:main"
 
 [build-system]
 requires = ["hatchling>=1.25"]

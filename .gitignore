@@ -5,6 +5,9 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.schwab/
+schwab_token.json
+*.token.json
 .DS_Store
 *.egg-info/
 dist/

@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 在 GCP Ubuntu 24.04 (us-stock-dca-vm) 上以当前非 root 用户安装并配置 systemd 定时任务
+if [[ "${EUID}" -eq 0 ]]; then
+  echo "请不要直接用 root 运行本脚本，使用普通登录用户运行（脚本仅在写入 /etc/systemd/system 时调用 sudo）。" >&2
+  exit 1
+fi
+
+APP_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+RUN_USER="$(id -un)"
+RUN_GROUP="$(id -gn)"
+
+echo "==> 项目目录: $APP_DIR (运行用户: $RUN_USER:$RUN_GROUP)"
+
+# 1. 确保 tzdata 和 uv 已安装
+sudo apt-get update -qq
+sudo apt-get install -y -qq tzdata curl ca-certificates >/dev/null
+
+if ! command -v uv >/dev/null 2>&1 && [[ ! -x "$HOME/.local/bin/uv" ]]; then
+  echo "==> 安装 uv ..."
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+UV_BIN="$(command -v uv)"
+echo "==> uv: $($UV_BIN --version)"
+
+# 2. 同步 Python 3.12 与依赖（冻结锁文件）
+cd "$APP_DIR"
+"$UV_BIN" python install 3.12
+"$UV_BIN" sync --frozen
+
+# 3. 初始化受保护的目录与脚本权限
+mkdir -p "$APP_DIR/.schwab/state"
+chmod 700 "$APP_DIR/.schwab" "$APP_DIR/.schwab/state"
+chmod 755 \
+  "$APP_DIR/deploy/gcp/run_morning_job.sh" \
+  "$APP_DIR/deploy/gcp/run_preopen_job.sh" \
+  "$APP_DIR/deploy/gcp/run_scheduled_trade.sh"
+
+if [[ ! -f "$APP_DIR/.env" ]]; then
+  cp "$APP_DIR/.env.example" "$APP_DIR/.env"
+  chmod 600 "$APP_DIR/.env"
+  echo "==> 已从 .env.example 创建 $APP_DIR/.env (权限 600)，请务必填入你的真实密钥。"
+else
+  chmod 600 "$APP_DIR/.env"
+fi
+
+# 4. 校验 systemd 是否支持美东/北京时区调度
+systemd-analyze calendar "Mon..Fri 09:31:10 America/New_York" >/dev/null
+systemd-analyze calendar "*-*-* 10:47:00 Asia/Shanghai" >/dev/null
+
+# 5. 安装 systemd units（非 root、UMask=0077、NoNewPrivileges、超时上限）
+install_unit() {
+  local name="$1"
+  local content="$2"
+  printf '%s\n' "$content" | sudo tee "/etc/systemd/system/${name}" >/dev/null
+}
+
+install_unit "dual-etf-morning.service" "[Unit]
+Description=Dual ETF Live System - Morning Digest & Daily Schwab Token Check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=300
+ExecStart=${APP_DIR}/deploy/gcp/run_morning_job.sh"
+
+install_unit "dual-etf-morning.timer" "[Unit]
+Description=Run Dual ETF Morning Digest & Token Check Daily at 10:47 Asia/Shanghai
+
+[Timer]
+OnCalendar=*-*-* 10:47:00 Asia/Shanghai
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target"
+
+install_unit "dual-etf-preopen.service" "[Unit]
+Description=Dual ETF Live System - Pre-Open Alert & Schwab Token Check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=300
+ExecStart=${APP_DIR}/deploy/gcp/run_preopen_job.sh"
+
+install_unit "dual-etf-preopen.timer" "[Unit]
+Description=Run Dual ETF Pre-Open Alert at 08:37 America/New_York (Mon-Fri, auto DST)
+
+[Timer]
+OnCalendar=Mon..Fri 08:37:00 America/New_York
+Persistent=false
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target"
+
+install_unit "dual-etf-trade.service" "[Unit]
+Description=Dual ETF Live System - Schwab Open Execution (preview by default, live when enabled)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=600
+ExecStart=${APP_DIR}/deploy/gcp/run_scheduled_trade.sh"
+
+install_unit "dual-etf-trade.timer" "[Unit]
+Description=Run Dual ETF Schwab Execution at 09:31:10 America/New_York (Mon-Fri, auto DST)
+
+[Timer]
+OnCalendar=Mon..Fri 09:31:10 America/New_York
+Persistent=false
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target"
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now dual-etf-morning.timer dual-etf-preopen.timer dual-etf-trade.timer
+
+echo ""
+echo "✅ 安装完成！当前已激活的定时任务："
+systemctl list-timers 'dual-etf-*' --no-pager
+echo ""
+echo "下一步："
+echo "  1. 编辑 $APP_DIR/.env 填入飞书/钉钉与 Schwab App Key / Secret（先保持 SCHWAB_LIVE_TRADING_ENABLED=false）"
+echo "  2. 执行首次云端授权: cd $APP_DIR && uv run --no-sync schwab-check --manual-auth --show-account-hash"
+echo "  3. 把输出的目标账户 hashValue 写入 .env 的 SCHWAB_ACCOUNT_HASH 锁定单账户"
+echo "  4. 本地演练验证:     cd $APP_DIR && uv run --no-sync live-trade --mode preview"

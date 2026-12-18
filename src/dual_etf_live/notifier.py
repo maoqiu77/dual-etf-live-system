@@ -84,11 +84,12 @@ def _split_shares(total: int, w1: float, w2: float) -> tuple[int, int]:
 
 def _order_attribution(o: OrderInstruction, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
                        cfg: AppConfig) -> str:
-    if o.ticker == 'SGOV':
+    sig_ticker = o.strategy_ticker or o.ticker
+    if sig_ticker == 'SGOV':
         source = '闲置现金管理'
     else:
-        w1_curr, w2_curr = _sleeve_weights(o.ticker, ibs, dd, cfg, -1)
-        w1_prev, w2_prev = _sleeve_weights(o.ticker, ibs, dd, cfg, -2)
+        w1_curr, w2_curr = _sleeve_weights(sig_ticker, ibs, dd, cfg, -1)
+        w1_prev, w2_prev = _sleeve_weights(sig_ticker, ibs, dd, cfg, -2)
         qty = abs(o.delta_shares)
         if o.action == 'BUY':
             if o.baseline_shares == 0:
@@ -126,8 +127,12 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
             cfg: AppConfig, window: ExecutionWindow, tonight: bool, mode: str) -> str:
     when = '今晚' if tonight else f'{window.execution_date:%m-%d}（{window.weekday_cn}）'
     season = '夏令时' if window.is_dst else '冬令时'
-    baseline = ('对比实际持仓' if plan.baseline_source == 'actual_shares'
-                else f'对比 {plan.prev_signal_date} 理论目标（非实仓）')
+    if plan.baseline_source == 'schwab_live':
+        baseline = '对比嘉信实时实仓'
+    elif plan.baseline_source == 'actual_shares':
+        baseline = '对比实际持仓'
+    else:
+        baseline = f'对比 {plan.prev_signal_date} 理论目标（非实仓）'
     minimal = mode == 'pre_open_alert'
     if minimal and not plan.has_trade_action:
         return '✅ **本次无买卖指令**'
@@ -150,7 +155,8 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
             continue
         side = '🔴 卖出' if o.action == 'SELL' else '🟢 买入'
         attr = _order_attribution(o, ibs, dd, cfg)
-        rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**{attr}')
+        mapped = f' [映射自 {o.strategy_ticker}]' if o.strategy_ticker and o.strategy_ticker != o.ticker else ''
+        rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**{mapped}{attr}')
         rows.append(f"  <font color='grey'>昨收 ${o.raw_close:.2f} · 限价示例 "
                     f'${o.limit_price_low:.2f}–${o.limit_price_high:.2f}</font>')
     if holds:
@@ -186,14 +192,16 @@ def _allocation(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrateg
     rows = [f'**💰 目标资金分布**（资金 ${plan.capital_usd:,.0f} · 缓冲 {plan.cash_buffer:.1%}）']
     r = dd.diagnostics
     held_items = [o for o in plan.targets.values() if o.target_shares > 0 or o.target_weight > 0]
-    held_items.sort(key=lambda o: (o.ticker == 'SGOV', o.ticker))
+    held_items.sort(key=lambda o: ((o.strategy_ticker or o.ticker) == 'SGOV', o.ticker))
     for o in held_items:
         amt = o.target_shares * o.raw_close
-        head = f'- **{o.ticker} {o.target_shares} 股**（权重 {o.target_weight:.1%}，约 ${amt:,.0f}）：'
-        if o.ticker == 'SGOV':
+        sig_ticker = o.strategy_ticker or o.ticker
+        mapped = f'（映射自 {o.strategy_ticker}）' if o.strategy_ticker and o.strategy_ticker != o.ticker else ''
+        head = f'- **{o.ticker} {o.target_shares} 股**{mapped}（权重 {o.target_weight:.1%}，约 ${amt:,.0f}）：'
+        if sig_ticker == 'SGOV':
             detail = '闲置现金管理。'
         else:
-            w1, w2 = _sleeve_weights(o.ticker, ibs, dd, cfg, -1)
+            w1, w2 = _sleeve_weights(sig_ticker, ibs, dd, cfg, -1)
             if w1 > 1e-12 and w2 > 1e-12:
                 if r.code == 'NORMAL_BULL':
                     detail = f'由两部分合并而成——策略一（短线反转）{w1:.1%} + 策略二（正常底仓）{w2:.1%}。'
@@ -203,7 +211,7 @@ def _allocation(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrateg
             elif w1 > 1e-12:
                 detail = '来自策略一（短线反转）。'
             elif w2 > 1e-12:
-                if o.ticker == 'SPY':
+                if sig_ticker == 'SPY':
                     if r.code == 'NORMAL_BULL':
                         detail = '来自策略二（全周期防御 · 正常底仓）。'
                     else:
@@ -275,7 +283,9 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode)]
     if mode == 'morning_digest':
         blocks.extend([_allocation(plan, ibs, dd, cfg), _strategy_summary(ibs, dd, cfg)])
-    if plan.baseline_source == 'actual_shares':
+    if plan.baseline_source == 'schwab_live':
+        footer = '实仓已从嘉信 API 实时同步；开盘窗口将按自动化规则核验盘口与零杠杆现金后执行。'
+    elif plan.baseline_source == 'actual_shares':
         footer = '仅作手动下单参考，下单前请核对嘉信持仓与实时盘口；成交后请确认云端已更新 config.yaml 实际持仓。'
     else:
         footer = '仅作手动下单参考，下单前请核对嘉信实际股数与实时盘口；如有偏离请更新云端 config.yaml 实际持仓。'
@@ -289,6 +299,13 @@ def build_error_cards(expected: date, details: dict[str,str]) -> Cards:
         '**严禁基于旧数据盲目下单，请人工检查 Yahoo Finance 行情与嘉信盘口。**'])
 
 
+def build_execution_error_cards(exec_date: date, headline: str, details: dict[str, str]) -> Cards:
+    return _cards(f'🚨【自动执行异常】{headline}（{exec_date}）', 'red', [
+        '\n'.join(f'- **{k}**：{v}' for k, v in details.items()),
+        '请登录嘉信客户端核对当日订单与持仓，并在服务器执行 `journalctl -u dual-etf-trade.service -n 100` 查看完整日志。',
+    ], '双策略嘉信自动执行器 · 安全告警（敏感字段已脱敏）。')
+
+
 def build_test_cards(cfg: AppConfig, now_bjt: datetime) -> Cards:
     p, n = cfg.portfolio, cfg.notifications
     channels = ' '.join(name for name,url in [('飞书',n.feishu_webhook_url),('钉钉',n.dingtalk_webhook_url)] if url)
@@ -297,6 +314,90 @@ def build_test_cards(cfg: AppConfig, now_bjt: datetime) -> Cards:
         f'配置资金 ${p.capital_usd:,.2f} · S1_IBS {p.ibs_sleeve_weight:.0%} · Flagship_LO {p.drawdown_sleeve_weight:.0%} · '
         f'SGOV {"开" if cfg.cash_management.enable_sgov else "关"}',
         '仅在手机群内收到此卡才说明该渠道 Webhook 及已开启的加签通过。无交易指令。'])
+
+
+def build_token_expiry_cards(
+    status: str,
+    expires_at_bjt: datetime,
+    remaining_seconds: int,
+    warn_hours: float = 48.0,
+) -> Cards:
+    expired = status == 'EXPIRED' or remaining_seconds <= 0
+    color = 'red' if expired else 'yellow'
+    title = (
+        '🚨【立即续签】嘉信 API Token 已过期 · 自动交易暂停'
+        if expired
+        else '⏰【续签提醒】嘉信 API Token 即将到期 · 请 48h 内续签'
+    )
+    if expired:
+        rem_text = '已过期'
+    else:
+        hrs = remaining_seconds / 3600.0
+        rem_text = f'剩余约 {hrs:.1f} 小时（阈值 {warn_hours:g} 小时）'
+    blocks = [
+        f'**到期时间**：{expires_at_bjt:%Y-%m-%d %H:%M:%S} BJT（{rem_text}）',
+        '打开 GCP 控制台 → `us-stock-dca-vm` → 点击 **SSH**，粘贴执行：\n'
+        '`cd /opt/dual-etf-live-system && uv run schwab-check --manual-auth --reauth`\n'
+        '按提示打开链接登录嘉信主账户并贴回跳转后的 `https://127.0.0.1:8182/?code=...` 即可（约 30 秒）。',
+    ]
+    return _cards(title, color, blocks, '嘉信 Refresh Token 固定 7 天过期，必须人工浏览器重新授权。')
+
+
+def build_execution_cards(result, now_bjt: datetime) -> Cards:
+    mode_tag = {'dry-run': '[DRY-RUN 演练]', 'preview': '[PREVIEW 预检]', 'live': '[LIVE 实盘]'}[result.mode]
+    status_meta = {
+        'COMPLETED': ('✅ 自动执行完成', 'green'),
+        'NO_ACTION': ('✅ 今日无需调仓', 'green'),
+        'DRY_RUN': ('🧪 自动执行演练完成', 'blue'),
+        'PREVIEW_OK': ('🔍 嘉信预检通过（未下单）', 'blue'),
+        'PREVIEW_REJECTED': ('🚨 嘉信预检被拒 · 请排查原因', 'red'),
+        'PARTIAL': ('⚠️ 自动执行部分完成 · 请人工复核', 'yellow'),
+        'BLOCKED': ('🛑 自动执行已安全阻断', 'yellow'),
+        'FAILED': ('🚨 自动执行失败 · 请人工核查', 'red'),
+    }
+    headline, color = status_meta.get(result.status, (f'执行状态 {result.status}', 'yellow'))
+    title = f'{headline} {mode_tag}（{result.execution_date}）'
+
+    summary_lines = [
+        f'**信号日**：{result.signal_date} · **执行日**：{result.execution_date} · **时间**：{now_bjt:%H:%M:%S} BJT',
+        f'**账户**：`{result.account_number_masked}`（{result.account_type} · 零杠杆现金硬锁）',
+    ]
+    if result.cash_before_usd is not None:
+        after_s = f' → ${result.cash_after_usd:,.2f}' if result.cash_after_usd is not None else ''
+        summary_lines.append(f'**账面自有现金**：${result.cash_before_usd:,.2f}{after_s}')
+    if result.block_reason:
+        summary_lines.append(f"<font color='red'>**阻断原因**：{result.block_reason}</font>")
+
+    blocks = ['\n'.join(summary_lines)]
+
+    if result.records:
+        order_lines = ['**📋 委托明细**']
+        for r in result.records:
+            side = '🔴 卖出' if r.action == 'SELL' else '🟢 买入'
+            mapped = f' (映射自 {r.strategy_ticker})' if r.strategy_ticker and r.strategy_ticker != r.ticker else ''
+            px_part = f'限价 ${r.limit_price:.2f}' if r.limit_price is not None else '未定限价'
+            if r.avg_fill_price is not None:
+                slip = f' · 滑点 {r.slippage_bps:+.1f}bp' if r.slippage_bps is not None else ''
+                px_part += f' · 成交均价 ${r.avg_fill_price:.2f}{slip}'
+            order_lines.append(
+                f'- **{side} {r.ticker}{mapped}**：计划 {r.requested_shares} / 调整 {r.adjusted_shares} / '
+                f'成交 {r.filled_shares} 股 · `{r.status}`'
+            )
+            detail = px_part + (f' · {r.note}' if r.note else '')
+            order_lines.append(f"  <font color='grey'>{detail}</font>")
+        blocks.append('\n'.join(order_lines))
+
+    if result.post_positions is not None:
+        held = [f'{k}: {v}' for k, v in sorted(result.post_positions.items()) if v > 0]
+        pos_str = '、'.join(held) if held else '策略标的空仓'
+        blocks.append(f'**📦 当前策略实仓**：{pos_str}')
+
+    if result.warnings:
+        warn_lines = ['**⚠️ 提示与告警**'] + [f'- {w}' for w in result.warnings]
+        blocks.append('\n'.join(warn_lines))
+
+    footer = '双策略嘉信自动执行器 · 仅操作白名单策略 ETF，绝不使用 Margin 融资。'
+    return _cards(title, color, blocks, footer)
 
 
 def render_dry_run_preview(title: str, feishu_payload: dict, dingtalk_payload: dict, extra_banner='') -> str:

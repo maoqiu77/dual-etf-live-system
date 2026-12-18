@@ -1,5 +1,5 @@
 portfolio:
-  capital_usd: 6000.0  # 总计划 $20,000 的 30% 试跑资金（4–8 周跑顺后再逐步上调）
+  capital_usd: 1000.0  # 小资金试跑预算（注意：QQQM 约 $273/股，25% 仓位买 1 股需 >= $1,150；后续可随时调高）
   cash_buffer: 0.015
   ibs_sleeve_weight: 0.50
   drawdown_sleeve_weight: 0.50
@@ -8,11 +8,16 @@ execution:
   min_weight_change_pct: 0.015
   limit_offset_low_pct: 0.0005
   limit_offset_high_pct: 0.0010
+  # 可选执行标的映射：信号仍 100% 用原版 SPY/QQQ/GLD 计算，下单自动映射为低费率/低单价同指数 ETF
+  symbol_map:
+    SPY: SPYM
+    QQQ: QQQM
+    GLD: GLDM
 cash_management:
   enable_sgov: false
-# null 或 {}：昨日理论目标。非空则未列标的按 0 股，如 {SPY: 10, QQQ: 8}。
-# 首次空仓请用 {SPY: 0, QQQ: 0}，成交后及时同步。
-actual_shares: {SPY: 0, QQQ: 0}
+# null 或 {}：昨日理论目标。非空则未列标的按 0 股，如 {SPYM: 5, QQQM: 1}。
+# 首次空仓请用 {SPYM: 0, QQQM: 0}；接入 Schwab 自动执行时将实时读取券商实仓。
+actual_shares: {SPYM: 0, QQQM: 0}
 data:
   lookback_calendar_days: 1500
   min_history_trading_days: 300

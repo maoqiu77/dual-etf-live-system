@@ -1,5 +1,5 @@
 portfolio:
-  capital_usd: 1000.0  # 小资金试跑预算（注意：QQQM 约 $273/股，25% 仓位买 1 股需 >= $1,150；后续可随时调高）
+  capital_usd: 1200.0  # 小资金试跑预算（可同时覆盖 SPYM 与 25% 仓位 1 股 QQQM；跑顺后再逐步上调）
   cash_buffer: 0.015
   ibs_sleeve_weight: 0.50
   drawdown_sleeve_weight: 0.50

@@ -435,6 +435,8 @@ name = "dual-etf-live-system"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "flask" },
+    { name = "joserfc" },
     { name = "numpy" },
     { name = "pandas" },
     { name = "pandas-market-calendars" },
@@ -454,6 +456,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "flask", specifier = ">=3.0" },
+    { name = "joserfc", specifier = ">=1.8,<2" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.2" },
     { name = "pandas-market-calendars", specifier = ">=4.4" },

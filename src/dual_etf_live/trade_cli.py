@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from datetime import datetime
 from pathlib import Path
 import sys
@@ -90,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'[配置错误] {exc}', file=sys.stderr)
         return 2
 
+    panel_url = os.getenv('OPS_PANEL_PUBLIC_URL', '').strip() or None
     secrets = (
         schwab_cfg.app_key,
         schwab_cfg.app_secret,
@@ -116,7 +118,7 @@ def main(argv: list[str] | None = None) -> int:
             print('[Token 过期] 嘉信 Refresh Token 已过期，无法执行自动交易，请尽快续签。', file=sys.stderr)
             if should_notify:
                 cards = build_token_expiry_cards(
-                    token_health.status, token_health.expires_at_bjt, token_health.remaining_seconds
+                    token_health.status, token_health.expires_at_bjt, token_health.remaining_seconds, panel_url=panel_url
                 )
                 _send_and_log(cards, app_cfg.notifications)
             return 1
@@ -143,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'[安全拦截] {safe_msg}', file=sys.stderr)
         if should_notify:
             if _is_oauth_token_error(exc):
-                _send_and_log(build_token_expiry_cards('EXPIRED', now_bjt, 0), app_cfg.notifications)
+                _send_and_log(build_token_expiry_cards('EXPIRED', now_bjt, 0, panel_url=panel_url), app_cfg.notifications)
             else:
                 _send_and_log(
                     build_execution_error_cards(now_bjt.date(), '安全风控拦截', {'原因': safe_msg}),
@@ -155,7 +157,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f'[执行异常] {type(exc).__name__}: {safe_msg}', file=sys.stderr)
         if should_notify:
             if _is_oauth_token_error(exc):
-                _send_and_log(build_token_expiry_cards('EXPIRED', now_bjt, 0), app_cfg.notifications)
+                _send_and_log(build_token_expiry_cards('EXPIRED', now_bjt, 0, panel_url=panel_url), app_cfg.notifications)
             else:
                 _send_and_log(
                     build_execution_error_cards(

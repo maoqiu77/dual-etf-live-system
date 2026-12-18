@@ -184,7 +184,8 @@ def main(argv: list[str] | None = None) -> int:
                     from datetime import datetime
                     from .calendar_utils import TZ_BJT
                     app_cfg = load_config(args.config, env_path=args.env)
-                    cards = build_token_expiry_cards('EXPIRED', datetime.now(TZ_BJT), 0, args.warn_hours)
+                    cards = build_token_expiry_cards('EXPIRED', datetime.now(TZ_BJT), 0, args.warn_hours,
+                                                     panel_url=os.getenv('OPS_PANEL_PUBLIC_URL', '').strip() or None)
                     dispatch_notifications(cards, app_cfg.notifications)
                 except Exception:
                     pass
@@ -194,7 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 app_cfg = load_config(args.config, env_path=args.env)
                 cards = build_token_expiry_cards(
-                    health.status, health.expires_at_bjt, health.remaining_seconds, args.warn_hours
+                    health.status, health.expires_at_bjt, health.remaining_seconds, args.warn_hours,
+                    panel_url=os.getenv('OPS_PANEL_PUBLIC_URL', '').strip() or None,
                 )
                 for res in dispatch_notifications(cards, app_cfg.notifications):
                     print(f'[提醒推送] {res.channel}: {res.message}')

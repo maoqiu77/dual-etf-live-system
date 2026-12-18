@@ -36,7 +36,8 @@ chmod 700 "$APP_DIR/.schwab" "$APP_DIR/.schwab/state"
 chmod 755 \
   "$APP_DIR/deploy/gcp/run_morning_job.sh" \
   "$APP_DIR/deploy/gcp/run_preopen_job.sh" \
-  "$APP_DIR/deploy/gcp/run_scheduled_trade.sh"
+  "$APP_DIR/deploy/gcp/run_scheduled_trade.sh" \
+  "$APP_DIR/deploy/gcp/run_ops_panel.sh"
 
 if [[ ! -f "$APP_DIR/.env" ]]; then
   cp "$APP_DIR/.env.example" "$APP_DIR/.env"
@@ -177,6 +178,26 @@ AccuracySec=5s
 WantedBy=timers.target"
 fi
 
+install_unit "dual-etf-ops.service" "[Unit]
+Description=Dual ETF private operations panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+Restart=on-failure
+RestartSec=5
+ExecStart=${APP_DIR}/deploy/gcp/run_ops_panel.sh
+
+[Install]
+WantedBy=multi-user.target"
+
 sudo systemctl daemon-reload
 if [[ "$EXEC_TIMING" == "close_same_day" ]]; then
   sudo systemctl disable --now dual-etf-preopen.timer 2>/dev/null || true
@@ -186,6 +207,21 @@ else
 fi
 
 echo ""
+# 独立启用面板；未配置 Access 时不启动，也不影响原有定时任务。
+if grep -Eq '^[[:space:]]*CF_ACCESS_(TEAM_DOMAIN|AUD)=.+' .env; then
+  if "$UV_BIN" run --no-sync python -c 'from dual_etf_live.ops_panel import load_ops_panel_config; load_ops_panel_config()'; then
+    sudo systemctl enable dual-etf-ops.service
+    sudo systemctl restart dual-etf-ops.service
+  else
+    sudo systemctl disable --now dual-etf-ops.service
+    echo '面板配置无效，已停用。' >&2
+    exit 1
+  fi
+else
+  sudo systemctl disable --now dual-etf-ops.service
+  echo '尚未配置 Cloudflare Access，跳过面板启动。'
+fi
+
 echo "✅ 安装完成！当前已激活的定时任务："
 systemctl list-timers 'dual-etf-*' --no-pager
 echo ""

@@ -336,6 +336,7 @@ def build_token_expiry_cards(
     expires_at_bjt: datetime,
     remaining_seconds: int,
     warn_hours: float = 48.0,
+    *, panel_url: str | None = None,
 ) -> Cards:
     expired = status == 'EXPIRED' or remaining_seconds <= 0
     color = 'red' if expired else 'yellow'
@@ -355,7 +356,23 @@ def build_token_expiry_cards(
         '`cd /opt/dual-etf-live-system && uv run schwab-check --manual-auth --reauth`\n'
         '按提示打开链接登录嘉信主账户并贴回跳转后的 `https://127.0.0.1:8182/?code=...` 即可（约 30 秒）。',
     ]
+    if panel_url and panel_url.startswith('https://'):
+        blocks.insert(1, f'手机续签：[打开私有交易控制台]({panel_url.rstrip("/")}/#reauth)')
     return _cards(title, color, blocks, '嘉信 Refresh Token 固定 7 天过期，必须人工浏览器重新授权。')
+
+
+def build_token_reauth_success_cards(expires_at_bjt: datetime, remaining_seconds: int, mode: str) -> Cards:
+    days, hours = divmod(remaining_seconds // 3600, 24)
+    source = '自动回跳续签' if mode == 'auto' else '网页粘贴续签'
+    return _cards('嘉信 API Token 续签成功', 'green', [
+        f'{source} · 预计到期：{expires_at_bjt:%Y-%m-%d %H:%M:%S} BJT（剩余 {days} 天 {hours} 小时）'])
+
+
+def build_live_switch_cards(enabled: bool, actor: str, now_bjt: datetime) -> Cards:
+    action = '开启' if enabled else '暂停'
+    return _cards(f'实盘定时下单已{action}', 'green' if enabled else 'yellow', [
+        f'私有控制台 · {actor} · {now_bjt:%Y-%m-%d %H:%M:%S} BJT',
+        '从下一次定时启动生效，不影响运行中的任务及已有委托。'])
 
 
 def build_execution_cards(result, now_bjt: datetime) -> Cards:

@@ -12,6 +12,8 @@ dependencies = [
     "tzdata>=2024.1",
     "yfinance>=0.2.50",
     "schwab-py>=1.6.0,<2.0",
+  "flask>=3.0",
+  "joserfc>=1.8,<2",
 ]
 
 [dependency-groups]
@@ -21,6 +23,7 @@ dev = ["pytest>=8.0", "pyarrow>=15.0"]
 live-signal = "dual_etf_live.cli:main"
 schwab-check = "dual_etf_live.schwab_cli:main"
 live-trade = "dual_etf_live.trade_cli:main"
+ops-panel = "dual_etf_live.ops_panel:main"
 
 [build-system]
 requires = ["hatchling>=1.25"]

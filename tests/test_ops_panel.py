@@ -73,7 +73,7 @@ OPS_PANEL_SCHWAB_CALLBACK_URL=https://ops.example.com/schwab/callback
 
 def test_access(panel):
     assert panel.c.get('/healthz').json == {'ok': True}
-    for path in ('/', '/api/overview', '/api/logs', '/schwab/callback', '/api/account',
+    for path in ('/', '/api/shadow-compare', '/api/overview', '/api/logs', '/schwab/callback', '/api/account',
                  '/api/external-portfolio', '/api/external-attribution', '/api/orders', '/api/transactions'):
         assert panel.c.get(path).status_code == 401
     assert 'owner@example.com' in panel.home.text
@@ -371,3 +371,36 @@ def test_panel_effort(panel, monkeypatch):
     result=panel.post('llm-settings',model='gpt-6.2-sol',reasoning_effort='high')
     assert result.status_code==200 and 'LLM_REASONING_EFFORT=high' in panel.env.read_text()
     assert panel.c.get('/api/overview',headers=panel.h).json['llm']['reasoning_effort']=='high'
+
+
+def test_shadow_compare(panel, monkeypatch):
+    from . import bundle
+    b = bundle()
+    fetch, broker = Mock(return_value=b), Mock(side_effect=AssertionError('broker'))
+    monkeypatch.setattr(ops, 'fetch_live_market_data', fetch)
+    monkeypatch.setattr(ops, 'create_readonly_client', broker)
+    monkeypatch.setattr(ops, 'last_closed_nyse_session', lambda now: b.dates[-1].date())
+    strategy = panel.home.text.split('id="view-strategy"')[1].split('id="view-external"')[0]
+    assert strategy.index('id="ledger"') < strategy.index('id="shadow-compare"') < strategy.index('id="check"')
+    assert '仅观察 · 不下单' in strategy and '读取影子对比' in strategy
+
+    def get(query=''):
+        return panel.c.get('/api/shadow-compare' + query, headers=panel.h)
+
+    assert get('?range=bad').status_code == 400
+    fetch.assert_not_called()
+    for key, n in [('3m', 63), ('1m', 21), ('6m', 126), ('1y', 252)]:
+        response = get('' if key == '3m' else '?range=' + key)
+        assert response.status_code == 200 and 'no-store' in response.headers['Cache-Control']
+        d = response.json
+        assert d['range'] == key and len(d['series']) == d['trading_days'] == n
+        assert d['capital_usd'] == 500 and d['p1_added_qqq_pp'] == 25
+        assert set(d['summary']) == {'b0', 'p1', 'tilt'} and d['theoretical_close_no_cost']
+    assert fetch.call_count == 1 and fetch.call_args.args[0] == b.dates[-1].date()
+    assert get('?force=1').status_code == 200 and fetch.call_count == 2
+    fetch.side_effect = RuntimeError('private-price-error')
+    error = get('?force=1')
+    assert error.status_code == 500 and 'private-price-error' not in error.text
+    broker.assert_not_called()
+    panel.notify.assert_not_called()
+    panel.command.assert_not_called()

@@ -140,6 +140,10 @@ rect:not(.track) {fill:currentColor}
   #strategy-config {display:grid; grid-template-columns:1fr 1.65fr; align-items:center; gap:28px}
   .facts {margin:0; border:0; padding:0 0 0 24px; border-left:1px solid var(--line)}
 }
+#shadow-chart svg {display:block; width:100%; margin:12px 0}
+#shadow-chart .p1 {stroke:var(--mint)}
+#shadow-chart .tilt {stroke:var(--amber); stroke-dasharray:6 4}
+#shadow-compare .tilt {color:var(--amber)}
 #attr-ranges {margin:0}
 #attr-ranges [aria-pressed=true] {background:var(--mint); color:var(--ink)}
 #attr-include-closed {width:16px; min-height:16px; vertical-align:middle; accent-color:var(--mint)}
@@ -236,6 +240,29 @@ rect:not(.track) {fill:currentColor}
     <div class="scroll" tabindex="0" role="region" aria-label="交易执行记录">
       <table><thead><tr><th>日期</th><th>执行状态</th><th>标的</th><th>方向</th><th class="num">已成交</th><th>订单状态</th></tr></thead>
         <tbody id="entries"></tbody></table>
+    </div>
+  </section>
+  <section class="wide" id="shadow-compare">
+    <div class="heading"><h2>方案 B 影子对比</h2><span class="tag">仅观察 · 不下单</span></div>
+    <p>B0 按当前配置运行。P1 在正常期用一半闲置资金增强 QQQ，受独立风控与波动率限制。Tilt 在正常期改用 25% IBS / 75% Flagship。全局防御时两者均回到 B0。</p>
+    <div class="statline" id="shadow-ranges">
+      <button data-range="1m" aria-pressed="false">近 1 月</button>
+      <button data-range="3m" aria-pressed="true">近 3 月</button>
+      <button data-range="6m" aria-pressed="false">近半年</button>
+      <button data-range="1y" aria-pressed="false">近 1 年</button>
+      <button id="load-shadow">读取影子对比</button>
+    </div>
+    <div class="message" id="shadow-result" role="status">按需读取公开行情，以最近已确认的美股收盘为准。</div>
+    <div id="shadow-data" hidden>
+      <dl class="stats" id="shadow-stats"></dl>
+      <p id="shadow-budget"></p>
+      <div class="message" id="shadow-buyability"></div>
+      <div id="shadow-table"></div>
+      <p class="note">整股为按映射标的收盘价向下取整的目标，不是账户持仓或买卖指令；未应用交易门槛。剩余现金含缓冲。</p>
+      <div class="statline"><strong>理论累计收益</strong><span class="managed">━ B0 当前</span><span class="ext">━ P1 方案 B</span><span class="tilt">┄ Tilt 对照</span></div>
+      <div id="shadow-chart"></div>
+      <div id="shadow-perf"></div>
+      <p class="note">按前一日目标权重和信号 ETF 复权收盘价模拟，不含现金缓冲、整股取整、交易成本、滑点与税费。不是尾盘实际成交或账户收益，不改变 B0 实盘执行。</p>
     </div>
   </section>
   <section id="check">
@@ -481,7 +508,7 @@ rect:not(.track) {fill:currentColor}
     $('danger-switch-drawer').open = false;
     $('reauth-drawer').open = hash === 'reauth' || !!pending;
     if (hash === 'timers') $('timers').parentElement.open = true;
-    if (['reauth','logs','llm-settings','timers','check','account','ledger'].includes(hash)) $(hash).scrollIntoView();
+    if (['reauth','logs','llm-settings','timers','check','account','ledger','shadow-compare'].includes(hash)) $(hash).scrollIntoView();
     else window.scrollTo(0,0);
   }
   tabs.forEach((name,i) => {
@@ -904,6 +931,82 @@ rect:not(.track) {fill:currentColor}
     renderAttributionTable();
   }
   const ranges = $('attr-ranges').querySelectorAll('[data-range]');
+  const shadowKeys = ['b0','p1','tilt'];
+  const pp = n => (n > 0 ? '+' : '') + n.toFixed(2) + ' 个百分点';
+  function renderShadowChart(d) {
+    const points = [{b0_pct:0,p1_pct:0,tilt_pct:0}, ...d.series];
+    const values = points.flatMap(p => shadowKeys.map(k => p[k+'_pct']));
+    const low = Math.min(0,...values), high = Math.max(.01,...values);
+    const width = Math.max(310,$('shadow-chart').clientWidth || $('shadow-compare').clientWidth - 48);
+    const x = i => 60 + i*(width-70)/(points.length-1);
+    const y = v => 14 + 150*(high-v)/(high-low);
+    const svg = svgNode('svg',{viewBox:`0 0 ${width} 198`,role:'img','aria-label':'B0、P1 和 Tilt 理论累计收益率，具体区间收益见下表'});
+    function label(left,top,value,anchor) {
+      const t = svgNode('text',{x:left,y:top,'text-anchor':anchor,class:'chart-label'});
+      t.textContent = value;
+      svg.append(t);
+    }
+    for (const v of new Set([high,0,low])) {
+      if (v && Math.abs(y(v)-y(0)) < 16) continue;
+      svg.append(svgNode('line',{x1:60,x2:width-10,y1:y(v),y2:y(v),class:v?'axis':'axis zero',opacity:v ? .35 : 1}));
+      label(55,y(v)+4,pct(v),'end');
+    }
+    for (const k of shadowKeys) {
+      const coords = points.map((p,i) => `${x(i)},${y(p[k+'_pct'])}`).join(' ');
+      svg.append(svgNode('polyline',{points:coords,class:'cum-line '+k}));
+    }
+    label(60,190,d.start_date,'start');
+    label(width-10,190,d.signal_date,'end');
+    $('shadow-chart').replaceChildren(svg);
+  }
+  function renderShadow(d) {
+    const excess = d.summary.p1.excess_vs_b0_pct;
+    const q = d.targets.find(r => r.symbol === 'QQQ');
+    stats('shadow-stats',[
+      [d.signal_date+' · 压力分 '+d.stress_score,d.regime_label,'SPY / QQQ 252 日回撤 '+pct(d.spy_dd252_pct)+' / '+pct(d.qqq_dd252_pct)],
+      ['QQQ 独立风控',d.qqq_stress?'防御':'正常',`20 日年化波动 ${pct(d.qqq_rv20_pct)} · 缩放 ${pct(d.qqq_scale_pct)}`],
+      ['P1 新增 QQQ',pp(d.p1_added_qqq_pp),`${d.status} · 基准闲置 ${pct(d.idle_pct)}`],
+      [d.range_label+' · P1 相对 B0',pp(excess),`增强 ${d.p1_active_days} / ${d.trading_days} 个交易日`,tint(excess)]
+    ]);
+    text('shadow-budget',`配置资金 ${usd(d.capital_usd)} · 缓冲 ${pct(d.cash_buffer_pct)} · ${d.enable_sgov?'SGOV 开启，曲线以短债利率估算闲置收益':'SGOV 关闭，闲置现金不计息'} · Tilt 股票仓位变化 ${pp(d.tilt_equity_delta_pp)}`);
+    const insufficient = d.p1_added_qqq_pp > 0 && !d.p1_qqq_buyable_at_capital;
+    message('shadow-buyability',insufficient ? `P1 理论增仓，但按配置资金取整后 ${q.ticker} 目标未增加 1 股。` :
+      d.p1_qqq_buyable_at_capital ? `按配置资金，P1 比 B0 多持 ${q.p1_delta_shares} 股 ${q.ticker}。` : '当前没有额外 QQQ 仓位。',insufficient?'warn':'');
+    const target = t => pair(pct(t.weight_pct),t.shares+' 股');
+    const rows = d.targets.map(r => [pair(r.ticker,r.symbol),usd(r.close),target(r.b0),target(r.p1),
+      pair(pp(r.p1_delta_pp),(r.p1_delta_shares>0?'+':'')+r.p1_delta_shares+' 股'),target(r.tilt),
+      shadowKeys.map(k => r[k].ref_shares).join(' / ')]);
+    rows.push(['剩余现金','—',usd(d.cash_usd.b0),usd(d.cash_usd.p1),signed(d.cash_usd.p1-d.cash_usd.b0),usd(d.cash_usd.tilt),shadowKeys.map(k => usd(d.ref_cash_usd[k])).join(' / ')]);
+    table('shadow-table',['执行 / 信号','收盘','B0','P1','P1 − B0','Tilt',usd(d.ref_capital_usd)+' 参考股数 · B0 / P1 / Tilt'],rows,[1,2,3,4,5,6]);
+    renderShadowChart(d);
+    table('shadow-perf',['方案','区间收益','最大回撤','相对 B0','平均股票仓位'],shadowKeys.map((k,i) => {
+      const m = d.summary[k];
+      return [['B0 当前','P1 方案 B','Tilt 对照'][i],signedPct(m.period_return_pct),pct(m.max_drawdown_pct),pp(m.excess_vs_b0_pct),pct(m.avg_equity_pct)];
+    }),[1,2,3,4]);
+  }
+  let shadowRequest = 0, shadowRange = '3m', shadowLoaded = false;
+  const shadowRanges = $('shadow-ranges').querySelectorAll('[data-range]');
+  async function loadShadow(key,force=false) {
+    const seq = ++shadowRequest;
+    shadowRange = key;
+    shadowRanges.forEach(b => b.setAttribute('aria-pressed',String(b.dataset.range === key)));
+    $('load-shadow').disabled = true;
+    $('shadow-data').hidden = true;
+    message('shadow-result','正在读取已确认收盘行情…');
+    try {
+      const data = await api(`/api/shadow-compare?range=${key}${force?'&force=1':''}`);
+      if (seq !== shadowRequest) return;
+      renderShadow(data);
+      $('shadow-data').hidden = false;
+      shadowLoaded = true;
+      text('load-shadow','刷新影子对比');
+      message('shadow-result',`${data.start_date} 至 ${data.signal_date} · ${data.trading_days} 个交易日`);
+    } catch (e) {
+      if (seq === shadowRequest) message('shadow-result',e.message+' 请稍后重试。','bad');
+    } finally { if (seq === shadowRequest) $('load-shadow').disabled = false; }
+  }
+  shadowRanges.forEach(b => b.onclick = () => loadShadow(b.dataset.range));
+  $('load-shadow').onclick = () => loadShadow(shadowRange,shadowLoaded);
   async function loadAttribution(key,force=false) {
     const seq = ++attrRequest;
     activeRange = key;

@@ -27,7 +27,9 @@ import requests
 from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server, WSGIRequestHandler
 
-from .calendar_utils import TZ_BJT
+from .calendar_utils import TZ_BJT, TZ_UTC, last_closed_nyse_session
+from .market_data import fetch_live_market_data
+from .shadow_compare import SHADOW_RANGES, build_shadow_comparison_payload
 from .portfolio_attribution import ATTRIBUTION_RANGES, classify_external_asset, compute_external_attribution
 from .config import load_config
 from .llm_brief import LLM_REASONING_EFFORTS, load_llm_config, resolve_llm_model_options, is_valid_model_id, test_llm_connection
@@ -530,6 +532,28 @@ def create_app(cfg: OpsPanelConfig | None = None):
                     llm=read_llm_settings(cfg.env), capital_usd=current.portfolio.capital_usd, timing=current.execution.timing,
                     symbol_map=current.execution.symbol_map, managed_tickers=current.managed_execution_tickers(),
                     auto_callback=bool(cfg.callback), ledger=load_ledger(cfg.state_dir), timers=timers['output'])
+
+    shadow_lock = threading.Lock()
+    shadow_cache = {}
+
+    @app.get('/api/shadow-compare')
+    def shadow_compare():
+        key = request.args.get('range', '3m')
+        if key not in SHADOW_RANGES:
+            return {'error': '不支持的对照区间'}, 400
+        current = load_config(cfg.config, env_path=cfg.env)
+        expected = last_closed_nyse_session(datetime.now(TZ_UTC))
+        identity = (expected, current.portfolio, current.data, current.cash_management.enable_sgov,
+                    tuple(sorted(current.execution.symbol_map.items())))
+        with shadow_lock:
+            if (request.args.get('force') == '1' or shadow_cache.get('identity') != identity
+                    or time.monotonic() >= shadow_cache['expires']):
+                bundle = fetch_live_market_data(expected, current.data,
+                                                include_sgov=current.cash_management.enable_sgov,
+                                                extra_execution_tickers=current.extra_execution_tickers())
+                shadow_cache.update(identity=identity, bundle=bundle, expires=time.monotonic() + 900)
+            bundle = shadow_cache['bundle']
+        return build_shadow_comparison_payload(bundle, current, range_key=key)
 
     @app.get('/api/account')
     def account():

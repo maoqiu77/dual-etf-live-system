@@ -444,7 +444,7 @@ def build_execution_cards(result, now_bjt: datetime) -> Cards:
     return _cards(title, color, blocks, footer)
 
 
-def render_dry_run_preview(title: str, feishu_payload: dict, dingtalk_payload: dict, extra_banner='') -> str:
+def render_dry_run_preview(title: str, feishu_payload: dict, dingtalk_payload: dict | None = None, extra_banner='') -> str:
     card = feishu_payload['card']
     lines = []
     for el in card['elements']:
@@ -455,8 +455,10 @@ def render_dry_run_preview(title: str, feishu_payload: dict, dingtalk_payload: d
         else:
             lines.append(_plain_markdown(el['content']))
     body = '\n'.join(lines)
-    return (f'{extra_banner}\n━━ 飞书 Interactive Card · {card["header"]["template"]} ━━\n{title}\n{body}'
-            f'\n\n━━ 钉钉 Markdown ━━\n{dingtalk_payload["markdown"]["text"]}')
+    preview = f'{extra_banner}\n━━ 飞书 Interactive Card · {card["header"]["template"]} ━━\n{title}\n{body}'
+    if dingtalk_payload is not None:
+        preview += f'\n\n━━ 钉钉 Markdown ━━\n{dingtalk_payload["markdown"]["text"]}'
+    return preview
 
 
 class DeliveryError(RuntimeError):

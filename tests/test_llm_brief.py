@@ -112,7 +112,8 @@ def test_digest_preview(tmp_path, monkeypatch, capsys):
     args=['--mode','morning_digest','--dry-run','--env',str(env)]
     assert cli.main(args)==0
     preview=capsys.readouterr().out
-    assert preview.count('策略状态速览')==preview.count('🧠 盘面与持仓简评')==2
+    assert preview.count('策略状态速览')==preview.count('🧠 盘面与持仓简评')==1
+    assert '钉钉 Markdown' not in preview
     assert cli.main(args+['--no-llm'])==0
     assert '模拟解读' not in capsys.readouterr().out
     macro.assert_called_once()

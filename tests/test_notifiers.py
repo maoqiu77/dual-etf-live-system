@@ -67,6 +67,8 @@ def test_signal_card_contents():
     assert '成交后' in footer and '核对嘉信持仓' in footer and 'config.yaml' in footer
     ding = cards.dingtalk['markdown']['text']
     preview = n.render_dry_run_preview(cards.title,cards.feishu,cards.dingtalk)
+    single = n.render_dry_run_preview(cards.title, cards.feishu, None)
+    assert '飞书 Interactive Card' in single and '钉钉 Markdown' not in single
     assert '<font' in orders and '<font' not in ding and '</font>' not in ding
     assert '<font' not in preview and preview.count(footer)==2
     for body in (str(cards.feishu),ding):

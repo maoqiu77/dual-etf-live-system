@@ -18,7 +18,8 @@ def _deliver(cards: Cards, channels: NotificationConfig, dry: bool, banner: str)
     if dry or not (channels.feishu_webhook_url or channels.dingtalk_webhook_url):
         if not dry:
             print('未配置渠道，请在 .env 或 GitHub Secrets 填写至少一个 Webhook 地址。')
-        print(render_dry_run_preview(cards.title, cards.feishu, cards.dingtalk,
+        print(render_dry_run_preview(cards.title, cards.feishu,
+                                     cards.dingtalk if channels.dingtalk_webhook_url else None,
                                      '[DRY-RUN · 未发送] '+banner if dry else '[未发送]'))
         return 0 if dry else 1
     results = dispatch_notifications(cards, channels)

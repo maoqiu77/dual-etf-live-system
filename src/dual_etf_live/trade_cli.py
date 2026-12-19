@@ -178,13 +178,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f'[静默退出] {result.block_reason}')
             return 0
 
+    ding_preview = cards.dingtalk if app_cfg.notifications.dingtalk_webhook_url else None
     if should_notify and (app_cfg.notifications.feishu_webhook_url or app_cfg.notifications.dingtalk_webhook_url):
         if result.status == 'NO_ACTION' and args.mode == 'preview' and not args.notify:
-            print(render_dry_run_preview(cards.title, cards.feishu, cards.dingtalk, '[PREVIEW · 无调仓静默]'))
+            print(render_dry_run_preview(cards.title, cards.feishu, ding_preview, '[PREVIEW · 无调仓静默]'))
             return 0
         _send_and_log(cards, app_cfg.notifications)
     else:
-        print(render_dry_run_preview(cards.title, cards.feishu, cards.dingtalk, f'[{args.mode.upper()} · 未外发]'))
+        print(render_dry_run_preview(cards.title, cards.feishu, ding_preview, f'[{args.mode.upper()} · 未外发]'))
 
     return 0 if result.status in ('COMPLETED', 'NO_ACTION', 'DRY_RUN', 'PREVIEW_OK') else 1
 

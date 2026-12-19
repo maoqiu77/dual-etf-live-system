@@ -1,5 +1,6 @@
 """Side effects are confined to the live fetch and the final delivery gate."""
 import argparse
+from pathlib import Path
 from dataclasses import replace
 from datetime import date, datetime
 
@@ -26,13 +27,13 @@ def _deliver(cards: Cards, channels: NotificationConfig, dry: bool, banner: str)
     return 0 if results and all(r.success for r in results) else 1
 
 
-def _try_load_schwab_shares(cfg, env_path: str | None) -> dict[str, int] | None:
+def _try_load_schwab_snapshot(cfg, env_path, *, enrich=False):
     """Optionally read live strategy-managed share counts from Schwab (read-only)."""
     from .schwab_readonly import (
         SchwabReadOnlyError,
         _check_http_ok,
         _import_schwab,
-        create_readonly_client,
+        create_readonly_client, enrich_positions_with_quotes,
         load_schwab_config,
         parse_account_refs,
         parse_account_snapshot,
@@ -56,7 +57,14 @@ def _try_load_schwab_shares(cfg, env_path: str | None) -> dict[str, int] | None:
         )
         managed = cfg.managed_execution_tickers()
         acct = parse_account_snapshot(payload, ref.hash_value, managed_tickers=managed)
-        return {sym: acct.strategy_shares.get(sym, 0) for sym in managed}
+        shares = acct.strategy_shares
+        if enrich and acct.other_positions:
+            try:
+                extra = enrich_positions_with_quotes(client, acct.other_positions, secrets=(ref.hash_value,))
+                acct = replace(acct, positions=[p for p in acct.positions if p.is_strategy_managed] + list(extra))
+            except Exception:
+                pass  # Raw broker snapshot remains usable.
+        return {sym: shares.get(sym, 0) for sym in managed}, acct
     except (SchwabReadOnlyError, Exception) as exc:
         print(f'[警告] 同步嘉信实仓失败，回退使用 config.yaml 持仓（{type(exc).__name__}）。')
         return None
@@ -67,7 +75,8 @@ def main(argv=None) -> int:
     parser.add_argument('--config', default='config.yaml')
     parser.add_argument('--env', default=None, help='可选环境变量文件路径')
     parser.add_argument('--mode', choices=('morning_digest','pre_open_alert'), default='morning_digest')
-    parser.add_argument('--dry-run', action='store_true', help='只在终端预览，不外发')
+    parser.add_argument('--dry-run', action='store_true', help='不发机器人；已配置时仍调用 AI')
+    parser.add_argument('--no-llm', action='store_true', help='不调用 AI 或额外宏观行情')
     parser.add_argument('--test-notify', action='store_true', help='跳过行情，发送连通性测试')
     parser.add_argument('--force', action='store_true', help='手工解除休市或无操作静音，不绕过行情校验')
     parser.add_argument('--use-schwab-positions', action='store_true', help='从嘉信只读接口同步真实持仓作为基线')
@@ -92,12 +101,19 @@ def main(argv=None) -> int:
         if not args.dry_run and (not args.force or now >= window.market_open_utc):
             return 0
     expected = decision.expected_signal_date
-    synced_from_schwab = False
+    llm = broker_snapshot = None
+    if args.mode == 'morning_digest' and not args.no_llm:
+        try:
+            from .llm_brief import load_llm_config
+            env = Path(args.config).with_name('.env')
+            llm = load_llm_config(args.env or (env if env.exists() else '.env'))
+        except Exception:
+            print('[晨报] AI 配置不可用，保留规则卡片。')
     if args.use_schwab_positions and not args.as_of:
-        broker_shares = _try_load_schwab_shares(cfg, args.env)
-        if broker_shares is not None:
+        snapshot = _try_load_schwab_snapshot(cfg, args.env, enrich=bool(llm and llm.enabled))
+        if snapshot is not None:
+            broker_shares, broker_snapshot = snapshot
             cfg = replace(cfg, actual_shares=broker_shares)
-            synced_from_schwab = True
     try:
         bundle = fetch_live_market_data(
             expected,
@@ -108,7 +124,7 @@ def main(argv=None) -> int:
         ibs = run_ibs_strategy(bundle)
         dd = run_drawdown_strategy(bundle)
         plan = build_portfolio_plan(bundle, ibs, dd, cfg)
-        if synced_from_schwab:
+        if broker_snapshot is not None:
             plan = replace(plan, baseline_source='schwab_live')
     except MarketDataFetchError as exc:
         details = getattr(exc, 'stale_details', {'行情':'下载、格式或计算异常'})
@@ -122,7 +138,20 @@ def main(argv=None) -> int:
     if not args.dry_run and datetime.now(TZ_UTC) >= window.market_open_utc:
         print('已过开盘时间，阻断过期提醒。')
         return 1
-    cards = build_signal_cards(plan, ibs, dd, cfg, window, bj, args.mode)
+    brief = None
+    if llm and llm.enabled:
+        try:
+            from .llm_brief import fetch_optional_macro_snapshot, build_market_brief_context, generate_morning_brief
+            context = build_market_brief_context(bundle, ibs, dd, plan, cfg,
+                macro_extra=fetch_optional_macro_snapshot(expected), account_snapshot=broker_snapshot)
+            brief = generate_morning_brief(context, llm)
+        except Exception:
+            print('[晨报] AI 分析不可用，保留规则卡片。')
+        if not args.dry_run and datetime.now(TZ_UTC) >= window.market_open_utc:
+            print('已过开盘时间，阻断过期提醒。')
+            return 1
+    cards = build_signal_cards(plan, ibs, dd, cfg, window, bj, args.mode,
+                               ai_brief=brief and brief.text, ai_model=brief and brief.model)
     status = '历史回放' if args.as_of else ('发送' if decision.should_run and send else '静默')
     banner = f'{args.mode} · 正常调度：{status} · {decision.reason} · has_trade_action={plan.has_trade_action}'
     return _deliver(cards, cfg.notifications, args.dry_run, banner)

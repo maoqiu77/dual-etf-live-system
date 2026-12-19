@@ -184,3 +184,18 @@ def test_test_notify_both_channels_and_masking(monkeypatch,capsys):
     assert cli.main(['--test-notify'])==1 and post.call_count==2
     text = repr(cfg)+capsys.readouterr().out
     assert 'private-token' not in text and SECRET not in text and '钉钉 接口确认成功' in text
+
+
+def test_rebound_digest_only():
+    data = bundle(True)
+    cfg = AppConfig(PortfolioConfig(1200.))
+    ibs, dd = run_ibs_strategy(data), run_drawdown_strategy(data)
+    plan = build_portfolio_plan(data,ibs,dd,cfg)
+    dd.regime.loc[dd.regime.index[-3:], 'spy_close'] = [80,81,82]
+    summary = n._strategy_summary(ibs,dd,cfg)
+    assert '中期防御' in summary and '短线反弹' in summary and max(map(len,summary.splitlines()))<=50
+    for mode in ('morning_digest','pre_open_alert'):
+        cards = n.build_signal_cards(plan,ibs,dd,cfg,get_execution_window(NOW.date()),NOW,mode,
+                                    ai_brief='关注广度',ai_model='gpt-6.2-sol')
+        for body in (str(cards.feishu),str(cards.dingtalk)):
+            assert ('关注广度' in body and 'gpt-6.2-sol' in body)==(mode=='morning_digest')

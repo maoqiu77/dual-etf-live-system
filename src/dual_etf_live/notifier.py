@@ -261,7 +261,14 @@ def _strategy_summary(ibs: IbsStrategyResult, dd: DrawdownStrategyResult, cfg: A
         return '\n'.join(lines)
 
     if r.code == 'DRAWDOWN_ACUTE':
-        defense = f'🔴 大盘走弱（{risk}），已开启防御'
+        from .llm_brief import short_term_rebound
+        px = dd.regime.get('spy_close', ())
+        if short_term_rebound(px):
+            defense = f'🔴 中期防御（{risk} · 短线反弹）'
+        elif len(px) >= 2 and px.iloc[-1] >= px.iloc[-2]:
+            defense = f'🔴 中期防御（{risk} · 低位震荡）'
+        else:
+            defense = f'🔴 大盘走弱（{risk}），已开启防御'
     else:
         defense = f'🟠 大盘修复中（{risk}），继续防御'
     if r.calm_streak or r.code == 'DRAWDOWN_REPAIR':
@@ -281,7 +288,8 @@ def _strategy_summary(ibs: IbsStrategyResult, dd: DrawdownStrategyResult, cfg: A
 
 
 def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
-                       cfg: AppConfig, window: ExecutionWindow, now_bjt: datetime, mode: str) -> Cards:
+                       cfg: AppConfig, window: ExecutionWindow, now_bjt: datetime, mode: str,
+                       *, ai_brief: str | None = None, ai_model: str | None = None) -> Cards:
     tonight = window.execution_date == now_bjt.date()
     title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
@@ -292,6 +300,10 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode)]
     if mode == 'morning_digest':
         blocks.extend([_allocation(plan, ibs, dd, cfg), _strategy_summary(ibs, dd, cfg)])
+        if ai_brief and ai_brief.strip():
+            model = f'模型：{ai_model} · ' if ai_model else ''
+            note = f"<font color='grey'>{model}仅供复盘参考，实盘以策略规则为准</font>"
+            blocks.append(f'**🧠 盘面与持仓简评**\n{ai_brief.strip()}\n{note}')
     if plan.baseline_source == 'schwab_live':
         if cfg.execution.timing == 'close_same_day':
             footer = '实仓已从嘉信 API 实时同步；自动执行已切换为美东尾盘（15:55–15:59 ET，半日盘 12:55–12:59 ET）。'

@@ -370,6 +370,22 @@ rect:not(.track) {fill:currentColor}
     </details>
     <div class="message" id="auth-result" role="status"></div>
   </section>
+  <section id="llm-settings">
+    <div class="heading"><h2>早间简报 AI 模型</h2><span class="badge" id="llm-status">读取中</span></div>
+    <p id="llm-meta"></p>
+    <p>仅用于晨报解读，不参与交易。测试只发送固定短句，不保存选择；保存后下次晨报生效。</p>
+    <label for="llm-model">选择模型</label>
+    <div class="actions">
+      <select id="llm-model" aria-label="选择早间简报 AI 模型" disabled></select>
+    </div>
+    <label for="llm-effort">思考深度（仅 GPT 推理模型生效）</label>
+    <div class="actions">
+      <select id="llm-effort" aria-label="选择思考深度" disabled></select>
+      <button type="button" class="primary" id="llm-save" disabled>保存设置</button>
+      <button type="button" id="llm-test" disabled>测试连通</button>
+    </div>
+    <div class="message" id="llm-result" role="status"></div>
+  </section>
   <section class="danger">
     <h2>危险操作区 · 实盘交易开关</h2>
     <details id="danger-switch-drawer"><summary>展开实盘开关控制</summary>
@@ -455,7 +471,7 @@ rect:not(.track) {fill:currentColor}
   const tabs = ['strategy','external','ops'];
   function route() {
     const hash = location.hash.slice(1);
-    const view = ['ops','reauth','logs','timers'].includes(hash) ? 'ops' : hash === 'external' ? hash : 'strategy';
+    const view = ['ops','reauth','logs','llm-settings','timers'].includes(hash) ? 'ops' : hash === 'external' ? hash : 'strategy';
     for (const key of tabs) {
       $('view-'+key).hidden = key !== view;
       $('tab-'+key).setAttribute('aria-selected', String(key === view));
@@ -465,7 +481,7 @@ rect:not(.track) {fill:currentColor}
     $('danger-switch-drawer').open = false;
     $('reauth-drawer').open = hash === 'reauth' || !!pending;
     if (hash === 'timers') $('timers').parentElement.open = true;
-    if (['reauth','logs','timers','check','account','ledger'].includes(hash)) $(hash).scrollIntoView();
+    if (['reauth','logs','llm-settings','timers','check','account','ledger'].includes(hash)) $(hash).scrollIntoView();
     else window.scrollTo(0,0);
   }
   tabs.forEach((name,i) => {
@@ -545,6 +561,42 @@ rect:not(.track) {fill:currentColor}
     text('mode-note', value ? '定时任务可提交真实订单' : '定时任务仅预览，不下单');
     text('switch', value ? '关闭实盘' : '开启实盘');
   }
+  let llmConfig;
+  const modelSelect = $('llm-model');
+  const effortSelect = $('llm-effort');
+  const effortLabels = {low:'低（low · 较快）', medium:'中（medium · 均衡）', high:'高（high · 深度分析）', none:'关闭指定（none · 模型默认）'};
+  function modelControls() {
+    effortSelect.disabled = false;
+    modelSelect.disabled = false;
+    $('llm-save').disabled = modelSelect.value === llmConfig.model && effortSelect.value === llmConfig.reasoning_effort;
+    $('llm-test').disabled = !llmConfig.configured;
+  }
+  function renderLlm(info) {
+    llmConfig = info;
+    message('llm-status', info.configured ? '已配置' : '未启用', info.configured ? 'good' : 'warn');
+    text('llm-meta', `当前：${info.model} · ${info.reasoning_effort} · ${info.base_url_host} · ${info.api_mode}` +
+      (info.configured ? '' : ' · 请在服务器配置密钥'));
+    modelSelect.replaceChildren(...info.options.map(name => new Option(name,name)));
+    modelSelect.value = info.model;
+    effortSelect.replaceChildren(...info.reasoning_options.map(key => new Option(effortLabels[key],key)));
+    effortSelect.value = info.reasoning_effort;
+    modelControls();
+  }
+  modelSelect.onchange = effortSelect.onchange = () => { modelControls(); text('llm-result',''); };
+  async function modelAction(save) {
+    const model = modelSelect.value;
+    disable(['llm-model','llm-effort','llm-save','llm-test'], true);
+    message('llm-result', save ? '正在保存…' : '正在测试…');
+    try {
+      const result = await api(save ? '/api/llm-settings' : '/api/llm-test', save ? {model, reasoning_effort:effortSelect.value} : {model});
+      if (!save && result.ok !== true) throw new Error(result.error || '连通测试未通过');
+      if (save) renderLlm(result);
+      message('llm-result', save ? `已保存 ${result.model} · ${result.reasoning_effort}` : `${model} 连通正常 · ${result.api_mode} · ${result.latency_ms} ms`, 'good');
+    } catch(e) { message('llm-result', e.message, 'bad'); }
+    finally { modelControls(); }
+  }
+  $('llm-save').onclick = () => modelAction(true);
+  $('llm-test').onclick = () => modelAction(false);
   async function refresh() {
     disable(['refresh','switch','manual','auto'], true);
     text('overview-error', '');
@@ -563,6 +615,7 @@ rect:not(.track) {fill:currentColor}
       text('timers', data.timers || '暂无定时任务信息');
       renderToken(data.token);
       renderMode(data.enabled);
+      renderLlm(data.llm);
       $('auto').hidden = data.auto_callback !== true;
       disable(['manual','auto'], false);
       text('updated', `更新于 ${clock.format(new Date())} · 北京时间`);

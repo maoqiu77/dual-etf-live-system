@@ -337,3 +337,37 @@ def test_cards():
     assert 'https://ops.example.com/#reauth' in str(cards.feishu) and 'SSH' in str(cards.dingtalk)
     assert '自动回跳' in str(build_token_reauth_success_cards(now, 100, 'auto'))
     assert '暂停' in build_live_switch_cards(False, 'operator', now).title
+
+
+def test_llm_panel(panel, monkeypatch):
+    monkeypatch.delenv('LLM_API_KEY',raising=False)
+    monkeypatch.delenv('LLM_MODELS',raising=False)
+    assert panel.post('llm-test').status_code==409
+    for endpoint in ('llm-test','llm-settings'):
+        assert panel.post(endpoint,model='invalid').status_code==400
+        assert panel.c.post('/api/'+endpoint,headers=panel.h,json={}).status_code==403
+    original=panel.env.read_text()
+    assert panel.post('llm-settings',model='gpt-6.3-astra').json['model']=='gpt-6.3-astra'
+    assert panel.env.read_text()==original+'LLM_MODEL=gpt-6.3-astra\n'
+    panel.env.write_text(original+'LLM_API_KEY=private-key\nLLM_MODEL="gpt-6.3-astra" # keep\n')
+    assert panel.post('llm-settings',model='claude-haiku-5-5').status_code==200
+    assert panel.env.read_text().endswith('LLM_MODEL="claude-haiku-5-5" # keep\n')
+    assert panel.env.stat().st_mode & 0o777 == 0o600
+    info=panel.c.get('/api/overview',headers=panel.h)
+    assert info.json['llm']['model']=='claude-haiku-5-5' and 'private-key' not in info.text
+    for success in (True, False):
+        monkeypatch.setattr(ops,'test_llm_connection',Mock(return_value=dict(ok=success)))
+        result=panel.post('llm-test',model='gpt-6.2-sol')
+        assert result.json['ok']==success and 'private-key' not in result.text
+        assert ops.read_llm_settings(panel.env)['model']=='claude-haiku-5-5'
+
+
+def test_panel_effort(panel, monkeypatch):
+    monkeypatch.delenv('LLM_MODELS',raising=False)
+    assert 'id="llm-effort"' in panel.home.text
+    before=panel.env.read_bytes()
+    assert panel.post('llm-settings',model='gpt-6.2-sol',reasoning_effort='bad').status_code==400
+    assert panel.env.read_bytes()==before
+    result=panel.post('llm-settings',model='gpt-6.2-sol',reasoning_effort='high')
+    assert result.status_code==200 and 'LLM_REASONING_EFFORT=high' in panel.env.read_text()
+    assert panel.c.get('/api/overview',headers=panel.h).json['llm']['reasoning_effort']=='high'

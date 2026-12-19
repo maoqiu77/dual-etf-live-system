@@ -30,6 +30,7 @@ from werkzeug.serving import make_server, WSGIRequestHandler
 from .calendar_utils import TZ_BJT
 from .portfolio_attribution import ATTRIBUTION_RANGES, classify_external_asset, compute_external_attribution
 from .config import load_config
+from .llm_brief import LLM_REASONING_EFFORTS, load_llm_config, resolve_llm_model_options, is_valid_model_id, test_llm_connection
 from .notifier import build_live_switch_cards, build_token_reauth_success_cards, dispatch_notifications
 from .schwab_readonly import (
     _import_schwab, create_readonly_client, fetch_readonly_diagnostics, load_schwab_config,
@@ -38,6 +39,8 @@ from .schwab_readonly import (
     make_secure_token_writer, read_token_health, sanitize_text, SchwabReadOnlyError,
 )
 
+LLM_EFFORT_KEY = 'LLM_REASONING_EFFORT'
+LLM_MODEL_KEY = 'LLM_MODEL'
 LIVE = 'SCHWAB_LIVE_TRADING_ENABLED'
 UNITS = ('dual-etf-trade.service', 'dual-etf-morning.service', 'dual-etf-ops.service')
 COOKIE = '__Host-ops-csrf'
@@ -143,24 +146,46 @@ def read_live_trading_enabled(env_path):
 def update_live_trading_enabled(env_path: Path, enabled: bool, lock_dir: Path):
     if type(enabled) is not bool or env_path.is_symlink():
         raise ValueError('无效的开关或配置路径')
+    _write_setting(env_path, lock_dir, LIVE, str(enabled).lower(), '(?i:true|false)')
+
+
+def read_llm_settings(env_path):
+    cfg = load_llm_config(env_path, prefer_env_file=True)
+    models = resolve_llm_model_options(env_path, prefer_env_file=True)
+    return dict(configured=cfg.enabled, model=cfg.model, options=list(dict.fromkeys((*models, cfg.model))),
+                reasoning_options=list(LLM_REASONING_EFFORTS),
+                api_mode=cfg.api_mode, reasoning_effort=cfg.reasoning_effort, base_url_host=urlsplit(cfg.base_url).hostname)
+
+
+def update_llm_model(env_path, model, lock_dir):
+    if not is_valid_model_id(model) or env_path.is_symlink():
+        raise ValueError('模型或配置路径无效')
+    _write_setting(env_path, lock_dir, LLM_MODEL_KEY, model, '[A-Za-z0-9._:/-]*')
+
+
+def update_llm_reasoning_effort(env_path, effort, lock_dir):
+    if effort not in LLM_REASONING_EFFORTS or env_path.is_symlink():
+        raise ValueError('思考深度或配置路径无效')
+    _write_setting(env_path, lock_dir, LLM_EFFORT_KEY, effort, '(?i:none|low|medium|high)')
+
+
+def _write_setting(env_path, lock_dir, key, value, allowed):
     lock_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     with os.fdopen(os.open(lock_dir / 'env.lock', os.O_CREAT | os.O_RDWR, 0o600), 'r+') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         original = env_path.read_bytes()
         lines = original.decode().splitlines(keepends=True)
-        value = str(enabled).lower()
-        # Only replace standalone booleans; do not silently rewrite ambiguous dotenv syntax.
-        pattern = re.compile(rf'^([ \t]*(?:export[ \t]+)?{LIVE}[ \t]*=[ \t]*)([\'"]?)(?:true|false)\2([ \t]*(?:#.*)?(?:\r?\n)?)$', re.I)
+        pattern = re.compile(rf'^([ \t]*(?:export[ \t]+)?{key}[ \t]*=[ \t]*)([\'"]?)(?:{allowed})\2([ \t]*(?:#.*)?(?:\r?\n)?)$')
         matches = [(i, m) for i, line in enumerate(lines) if (m := pattern.fullmatch(line))]
         if len(matches) > 1:
-            raise ValueError('开关配置重复')
+            raise ValueError('配置项配置重复')
         if matches:
             i, m = matches[0]
             lines[i] = m[1] + m[2] + value + m[2] + m[3]
-        elif LIVE not in dotenv_values(env_path, interpolate=False):
-            lines.append(('' if not lines or lines[-1].endswith('\n') else '\n') + f'{LIVE}={value}\n')
+        elif key not in dotenv_values(env_path, interpolate=False):
+            lines.append(('' if not lines or lines[-1].endswith('\n') else '\n') + f'{key}={value}\n')
         else:
-            raise ValueError('开关格式异常')
+            raise ValueError('配置项格式异常')
         fd, path = tempfile.mkstemp(dir=env_path.parent, prefix='.ops-env-')
         try:
             with os.fdopen(fd, 'wb') as tmp:
@@ -169,7 +194,7 @@ def update_live_trading_enabled(env_path: Path, enabled: bool, lock_dir: Path):
                 os.fsync(tmp.fileno())
             before = dotenv_values(env_path, interpolate=False)
             after = dotenv_values(path, interpolate=False)
-            if (after != {**before, LIVE: value} or env_path.read_bytes() != original):
+            if (after != {**before, key: value} or env_path.read_bytes() != original):
                 raise ValueError('配置有冲突')
             os.replace(path, env_path)  # mkstemp creates 0600
             os.chmod(env_path, 0o600)
@@ -279,7 +304,7 @@ def run_command(command, timeout, redactions):
     except OSError:
         return dict(ok=False, output='系统命令不可用，请检查 Linux 服务或权限。')
     text = sanitize_text(proc.stdout + '\n' + proc.stderr, redactions)
-    text = re.sub(r'(?i)(access_token|refresh_token|client_secret|authorization|code|state|token|hashValue)[\s\'":=]+[^\s\'"&,]+', r'\1=***', text)
+    text = re.sub(r'(?i)(access_token|refresh_token|client_secret|api_key|authorization|code|state|token|hashValue)[\s\'":=]+[^\s\'"&,]+', r'\1=***', text)
     text = re.sub(r'https?://\S+', '[链接已隐藏]', text)
     text = re.sub(r'eyJ[\w-]+\.[\w-]+\.[\w-]+', '[JWT]', text)
     return dict(ok=proc.returncode == 0, output=text.strip()[-64000:])
@@ -428,11 +453,12 @@ def create_app(cfg: OpsPanelConfig | None = None):
     broker = load_schwab_config(cfg.env)
     settings = load_config(cfg.config, env_path=cfg.env)
     redactions = (broker.app_key, broker.app_secret, broker.account_hash, cfg.aud,
-                  *vars(settings.notifications).values())
+                  load_llm_config(cfg.env, prefer_env_file=True).api_key, *vars(settings.notifications).values())
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=16384)
     secret = secrets.token_bytes(32)
     flight = threading.Lock()
+    llm_flight = threading.Lock()
 
     def notify(cards):
         try:
@@ -501,7 +527,7 @@ def create_app(cfg: OpsPanelConfig | None = None):
         current = load_config(cfg.config, env_path=cfg.env)
         timers = run_command(['systemctl', 'list-timers', 'dual-etf-*', '--no-pager', '--full'], 5, redactions)
         return dict(token=token_summary(broker.token_path), enabled=read_live_trading_enabled(cfg.env),
-                    capital_usd=current.portfolio.capital_usd, timing=current.execution.timing,
+                    llm=read_llm_settings(cfg.env), capital_usd=current.portfolio.capital_usd, timing=current.execution.timing,
                     symbol_map=current.execution.symbol_map, managed_tickers=current.managed_execution_tickers(),
                     auto_callback=bool(cfg.callback), ledger=load_ledger(cfg.state_dir), timers=timers['output'])
 
@@ -588,6 +614,34 @@ def create_app(cfg: OpsPanelConfig | None = None):
     @app.get('/api/transactions')
     def transactions():
         return history(fetch_account_transactions, build_transactions_payload, 90)
+
+    @app.post('/api/llm-settings')
+    def save_llm():
+        model = g.body.get('model')
+        if model not in resolve_llm_model_options(cfg.env, prefer_env_file=True):
+            return {'error': '请选择列表内的模型'}, 400
+        effort = g.body.get('reasoning_effort')
+        if 'reasoning_effort' in g.body and effort not in LLM_REASONING_EFFORTS:
+            return {'error': '无效的思考深度'}, 400
+        update_llm_model(cfg.env, model, cfg.state_dir)
+        if effort is not None:
+            update_llm_reasoning_effort(cfg.env, effort, cfg.state_dir)
+        return read_llm_settings(cfg.env)
+
+    @app.post('/api/llm-test')
+    def check_llm():
+        model = g.body.get('model')
+        if 'model' in g.body and model not in resolve_llm_model_options(cfg.env, prefer_env_file=True):
+            return {'error': '请选择列表内的模型'}, 400
+        llm = load_llm_config(cfg.env, prefer_env_file=True)
+        if not llm.enabled:
+            return {'error': '请在服务器 .env 配置 LLM_API_KEY 和有效的 HTTPS 地址'}, 409
+        if not llm_flight.acquire(blocking=False):
+            return {'error': '已有模型测试在运行'}, 409
+        try:
+            return test_llm_connection(llm, model_override=model)
+        finally:
+            llm_flight.release()
 
     @app.post('/api/live-switch')
     def switch():

@@ -12,8 +12,9 @@ dependencies = [
     "tzdata>=2024.1",
     "yfinance>=0.2.50",
     "schwab-py>=1.6.0,<2.0",
-  "flask>=3.0",
-  "joserfc>=1.8,<2",
+    "flask>=3.0",
+    "joserfc>=1.8,<2",
+    "openai>=1.68",
 ]
 
 [dependency-groups]

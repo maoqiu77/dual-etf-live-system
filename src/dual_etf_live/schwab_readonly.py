@@ -905,7 +905,9 @@ def enrich_positions_with_quotes(client, positions, *, secrets=()) -> list[Posit
             px = q.mark_price or q.last_price or q.close_price
             p = replace(p, description=p.description or q.description,
                         asset_sub_type=p.asset_sub_type or q.asset_sub_type,
-                        mark_price=px if px and px > 0 else p.mark_price)
+                        # Keep valuation and market value on the same broker snapshot.
+                        mark_price=p.mark_price if p.mark_price is not None and p.mark_price > 0
+                        else (px if px and px > 0 else None))
         result.append(p)
     return result
 

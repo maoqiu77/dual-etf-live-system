@@ -228,6 +228,13 @@ def test_ui_security_and_structure(panel):
     assert set(re.findall(r"(?:\$|text|message)\('([\w-]+)'[,)]", page)) <= set(ids)
 
 
+def test_holdings_cost_view(panel):
+    page = panel.home.text
+    assert page.count('现价 / 均价') == page.count('市值 / 成本') == 2
+    assert '持仓成本' in page and '浮动盈亏' in page
+    assert '当日盈亏' not in page and 'day_pl' not in page
+
+
 def test_external_portfolio(panel, monkeypatch):
     def position(symbol, value, cost, kind='EQUITY', subtype=None):
         return dict(instrument=dict(symbol=symbol, assetType=kind, assetSubType=subtype),

@@ -230,7 +230,7 @@ rect:not(.track) {fill:currentColor}
         <div><dt>已结算资金</dt><dd id="settled">—</dd></div>
       </dl>
       <div class="scroll" tabindex="0" role="region" aria-label="当前持仓">
-        <table><thead><tr><th>标的</th><th class="num">净持仓</th><th class="num">参考价 / 均价</th><th class="num">市值</th><th class="num">浮动盈亏</th><th class="num">当日盈亏</th></tr></thead>
+        <table><thead><tr><th>标的</th><th class="num">净持仓</th><th class="num">现价 / 均价</th><th class="num">市值 / 成本</th><th class="num">浮动盈亏</th></tr></thead>
           <tbody id="positions"></tbody></table>
       </div>
     </div>
@@ -288,16 +288,16 @@ rect:not(.track) {fill:currentColor}
         <div class="row"><h2>账户资产分布</h2><span id="account-id" class="note"></span></div>
         <dl class="stats" id="portfolio-stats"></dl>
         <div id="allocation"></div><div id="legend" class="statline"></div>
-        <p>当日变动率按持仓市值与当日盈亏估算，交易会影响结果。买单占款仅估计近 60 天提交的委托。</p>
+        <p>市值与浮动盈亏按嘉信实时估值统计。买单占款仅估计近 60 天提交的委托。</p>
       </section>
       <section>
         <div class="row"><h2>策略外持仓明细</h2><div class="row">
           <input id="search" type="search" placeholder="搜索代码或名称" aria-label="搜索代码或名称">
           <select id="sort" aria-label="持仓排序"><option value="market_value">按市值</option><option value="open_pl">按浮盈额</option>
-            <option value="open_pl_pct">按浮盈率</option><option value="day_pl">按当日盈亏</option><option value="weight_external_pct">按占比</option></select>
+            <option value="open_pl_pct">按浮盈率</option><option value="weight_external_pct">按占比</option></select>
         </div></div>
         <div class="statline" id="filters"></div><div id="holdings"></div>
-        <p>浮盈优先用嘉信未实现盈亏，缺失时按市值与平均成本估算，期权按标准每张 100 股。参考价取行情或持仓市值折算。集中度和策略外占比按绝对市值计算，缺失值显示为 —。</p>
+        <p>浮盈优先用嘉信未实现盈亏，缺失时按市值与平均成本估算，期权按标准每张 100 股。现价优先按嘉信持仓市值折算（含盘前/盘后及夜盘估值），缺失时回退实时行情。集中度和策略外占比按绝对市值计算，缺失值显示为 —。</p>
       </section>
       <section id="attribution-card">
         <div class="row"><h2>累积盈亏贡献与集中度</h2>
@@ -773,8 +773,8 @@ rect:not(.track) {fill:currentColor}
       text('cash', usd(data.cash_balance));
       text('settled', usd(data.settled_funds));
       text('strategy-value', usd(data.strategy_market_value));
-      rows('positions', data.positions.map(p => [p.symbol, p.net_quantity, prices(p), usd(p.market_value),
-           profit(p.open_pl,p.open_pl_pct), profit(p.day_pl,p.day_pl_pct)]), [1,2,3,4,5], '当前无策略持仓');
+      rows('positions', data.positions.map(p => [p.symbol, p.net_quantity, prices(p),
+           pair(usd(p.market_value), usd(p.cost_basis)), profit(p.open_pl,p.open_pl_pct)]), [1,2,3,4], '当前无策略持仓');
       text('account-note', `账户 ${data.account_number_masked} · ${clock.format(new Date())} 北京时间 · USD`);
       text('account-result', '');
       text('load-account', '刷新账户');
@@ -842,15 +842,15 @@ rect:not(.track) {fill:currentColor}
     const sortValue = p => p[field] == null ? -Infinity : field === 'market_value' ? Math.abs(p[field]) : p[field];
     list.sort((a,b) => sortValue(b)-sortValue(a));
     const max = list.reduce((m,p) => Math.max(m,Math.abs(p.open_pl || 0)),1);
-    table('holdings',['标的','净持仓','参考价 / 均价','市值','策略外 / 账户','浮动盈亏','当日盈亏'],list.map(p => {
+    table('holdings',['标的','净持仓','现价 / 均价','市值 / 成本','策略外 / 账户','浮动盈亏'],list.map(p => {
       const name = pair(p.symbol,p.description || [p.underlying_symbol,p.put_call].filter(Boolean).join(' '));
       name.className = 'name';
       name.append(el('span',p.category_label,'tag'));
       const pnl = profit(p.open_pl,p.open_pl_pct);
       const width = 50*Math.abs(p.open_pl)/max;
       if (p.open_pl != null) pnl.append(bar([[p.open_pl < 0 ? 50-width : 50,width,tint(p.open_pl)]]));
-      return [name,p.net_quantity,prices(p),usd(p.market_value),pair(pct(p.weight_external_pct),pct(p.weight_account_pct)),pnl,profit(p.day_pl,p.day_pl_pct)];
-    }),[1,2,3,4,5,6],'没有符合条件的持仓');
+      return [name,p.net_quantity,prices(p),pair(usd(p.market_value),usd(p.cost_basis)),pair(pct(p.weight_external_pct),pct(p.weight_account_pct)),pnl];
+    }),[1,2,3,4,5],'没有符合条件的持仓');
   }
   let activeRange = '1m', attribution, attrRequest = 0;
   const signedPct = n => (n > 0 ? '+' : '') + pct(n);
@@ -1037,8 +1037,8 @@ rect:not(.track) {fill:currentColor}
       `策略外买单预计占用 ${usd(s.external_open_buy_usd)}，可能影响策略可用现金。`+(s.has_unpriced_open_buy?'另有未定价买单未计入。':''));
     stats('portfolio-stats',[
       ['策略外市值',usd(s.external_market_value),`${s.position_count} 项 · 占净值 ${pct(s.external_weight_of_account_pct)}`],
-      ['浮动盈亏',signed(s.external_open_pl),`${pct(s.external_open_pl_pct)} · 成本 ${usd(s.external_cost_basis)}`,tint(s.external_open_pl)],
-      ['当日盈亏',signed(s.external_day_pl),pct(s.external_day_pl_pct),tint(s.external_day_pl)],
+      ['持仓成本',usd(s.external_cost_basis),`盈利 ${s.winning_count} · 亏损 ${s.losing_count}`],
+      ['浮动盈亏',signed(s.external_open_pl),pct(s.external_open_pl_pct),tint(s.external_open_pl)],
       ['账户现金',usd(s.cash_balance),`已结算 ${usd(s.settled_funds)}`]
     ]);
     const allocation = [['策略外',s.external_market_value,'ext'],['策略内',s.strategy_market_value,'managed'],['现金',s.cash_balance,'cash']];

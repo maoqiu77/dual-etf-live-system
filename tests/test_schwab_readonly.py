@@ -229,7 +229,10 @@ def test_position_analytics_and_quotes():
     client.get_quotes.return_value.json.return_value = {'A': {'assetSubType': 'ETF', 'quote': {'mark': 12},
                                                              'reference': {'description': 'Test Fund'}}}
     enriched = sr.enrich_positions_with_quotes(client, positions)
-    assert (enriched[0].asset_sub_type, enriched[0].description, enriched[0].mark_price) == ('ETF', 'Test Fund', 12)
+    assert (enriched[0].asset_sub_type, enriched[0].description, enriched[0].mark_price) == ('ETF', 'Test Fund', 11)
+    from dataclasses import replace
+    missing = replace(positions[0], mark_price=None, market_value=None)
+    assert sr.enrich_positions_with_quotes(client, [missing])[0].mark_price == 12
     assert enriched[1:] == positions[1:]
     client.get_quotes.side_effect = IOError
     assert sr.enrich_positions_with_quotes(client, positions) == positions

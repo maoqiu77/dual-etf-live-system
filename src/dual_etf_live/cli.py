@@ -1,5 +1,7 @@
 """Side effects are confined to the live fetch and the final delivery gate."""
 import argparse
+import json
+import re
 from pathlib import Path
 from dataclasses import replace
 from datetime import date, datetime
@@ -81,9 +83,38 @@ def _build_cli_schwab_fallback(env_path, existing_client=None):
     return make_schwab_ohlc_fallback(existing_client if existing_client is not None else lazy_client)
 
 
+def _load_execution_recap(config_path: str | Path, signal_date: date, state_dir: str | Path | None = None) -> dict | None:
+    directory = Path(state_dir) if state_dir else Path(config_path).resolve().parent / '.schwab' / 'state'
+    try:
+        data = json.loads((directory / 'executions.json').read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    day = signal_date.isoformat()
+    entry = data.get(day) if isinstance(data, dict) else None
+    if not isinstance(entry, dict) or entry.get('signal_date') not in (None, day):
+        return None
+    status = str(entry.get('status') or '').strip().upper()
+    orders = []
+    for o in entry['orders'] if isinstance(entry.get('orders'), list) else []:
+        if not isinstance(o, dict) or o.get('action') not in ('BUY', 'SELL'):
+            continue
+        if not isinstance(o.get('ticker'), str) or not re.fullmatch('[A-Z][A-Z0-9.-]{0,11}', o['ticker']):
+            continue
+        if any(type(o[k]) is not int or o[k] < 0 for k in ('filled','requested') if o.get(k) is not None):
+            continue
+        order = {k: o.get(k) for k in ('ticker','action','requested','filled','avg_price','status')}
+        if not re.fullmatch('[A-Z_]{0,32}', str(order['status'] or '')):
+            continue
+        orders.append(order)
+    if not orders and status not in ('PARTIAL', 'FAILED', 'UNKNOWN_OUTCOME'):
+        return None
+    return dict(status=status, orders=orders)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description='双策略收盘监控 · 仅推送，不交易')
     parser.add_argument('--config', default='config.yaml')
+    parser.add_argument('--state-dir', default=None, help='可选执行账本目录，用于尾盘模式晨报回显成交')
     parser.add_argument('--env', default=None, help='可选环境变量文件路径')
     parser.add_argument('--mode', choices=('morning_digest','pre_open_alert'), default='morning_digest')
     parser.add_argument('--dry-run', action='store_true', help='不发机器人；已配置时仍调用 AI')
@@ -162,8 +193,11 @@ def main(argv=None) -> int:
         if not args.dry_run and datetime.now(TZ_UTC) >= window.market_open_utc:
             print('已过开盘时间，阻断过期提醒。')
             return 1
+    execution_recap = None
+    if args.mode == 'morning_digest' and cfg.execution.timing == 'close_same_day' and not args.as_of:
+        execution_recap = _load_execution_recap(args.config, plan.signal_date, args.state_dir)
     cards = build_signal_cards(plan, ibs, dd, cfg, window, bj, args.mode,
-                               ai_brief=brief and brief.text, ai_model=brief and brief.model)
+                               execution_recap=execution_recap, ai_brief=brief and brief.text, ai_model=brief and brief.model)
     status = '历史回放' if args.as_of else ('发送' if decision.should_run and send else '静默')
     banner = f'{args.mode} · 正常调度：{status} · {decision.reason} · has_trade_action={plan.has_trade_action}'
     return _deliver(cards, cfg.notifications, args.dry_run, banner)

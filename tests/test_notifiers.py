@@ -201,3 +201,51 @@ def test_rebound_digest_only():
                                     ai_brief='关注广度',ai_model='gpt-6.2-sol')
         for body in (str(cards.feishu),str(cards.dingtalk)):
             assert ('关注广度' in body and 'gpt-6.2-sol' in body)==(mode=='morning_digest')
+
+
+@pytest.mark.parametrize('case', ['filled', 'partial', 'diff', 'pre_open'])
+def test_close_recap(case):
+    from dataclasses import replace
+    from dual_etf_live.config import ExecutionConfig
+    data = bundle()
+    cfg = AppConfig(PortfolioConfig(1200.), execution=ExecutionConfig(timing='close_same_day'))
+    ibs, dd = run_ibs_strategy(data), run_drawdown_strategy(data)
+    dd.weights.iloc[-1] = 0.
+    dd.weights.loc[data.dates[-1], 'SHY'] = .4
+    cfg = replace(cfg, actual_shares={'SHY': 1 if case=='diff' else 2})
+    plan = replace(build_portfolio_plan(data, ibs, dd, cfg), baseline_source='schwab_live')
+    partial = case == 'partial'
+    recap = dict(status='PARTIAL' if partial else 'COMPLETED', orders=[dict(ticker='SHY', action='BUY',
+        requested=2, filled=1 if partial else 2, avg_price=81.075, status='PARTIAL' if partial else 'FILLED', order_ids=['hidden-id'])])
+    mode = 'pre_open_alert' if case=='pre_open' else 'morning_digest'
+    card = n.build_signal_cards(plan,ibs,dd,cfg,get_execution_window(NOW.date()),NOW,mode,execution_recap=recap)
+    text = card.dingtalk['markdown']['text']
+    assert '<font' not in text and 'hidden-id' not in str(card)
+    assert card.feishu['card']['header']['template'] == ('yellow' if case in ('diff','partial') else 'green')
+    if case=='pre_open':
+        assert '尾盘已自动成交' not in text and '81.075' not in text
+    elif partial:
+        assert '尾盘执行异常' in card.title and '成交 1/2 股' in text and '无需补单' not in text
+    elif case=='diff':
+        assert '昨收目标与实仓有差异' in card.title and text.index('已自动成交') < text.index('限价示例')
+    else:
+        assert '尾盘已调仓 · 双策略复盘' in card.title and '今日无需操作' not in text
+        assert '昨夜美东尾盘已自动成交' in text and '实仓已与昨收目标对齐，无需补单' in text
+        assert '🟢 买入 **SHY · 2 股**（成交均价 $81.075）' in text
+
+
+def test_recap_ledger(tmp_path):
+    import json
+    day = date(2026,12,22)
+    path = tmp_path / 'executions.json'
+    def load():
+        return cli._load_execution_recap('config.yaml', day, tmp_path)
+    assert load() is None
+    path.write_text('{')
+    assert load() is None
+    entry = dict(status='COMPLETED', orders=[dict(ticker='SHY', action='BUY', filled=2, order_ids=['hidden-id'])])
+    path.write_text(json.dumps({str(day):entry}))
+    assert load()['orders'][0]['filled']==2 and 'order_ids' not in str(load())
+    entry['signal_date'] = '2026-12-21'
+    path.write_text(json.dumps({str(day):entry}))
+    assert load() is None

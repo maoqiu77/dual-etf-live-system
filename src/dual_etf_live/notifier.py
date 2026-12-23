@@ -7,6 +7,7 @@ import hmac
 import math
 import re
 import time
+from typing import Any
 from urllib.parse import quote_plus
 
 import requests
@@ -123,8 +124,47 @@ def _order_attribution(o: OrderInstruction, ibs: IbsStrategyResult, dd: Drawdown
     return f'（{"，".join(parts)}）' if parts else ''
 
 
+def _format_fill_price(price: Any) -> str | None:
+    if type(price) not in (float, int) or not math.isfinite(price) or price <= 0:
+        return None
+    if abs(price * 100 - round(price * 100)) < 1e-6:
+        return f'${price:.2f}'
+    return f'${price:.4f}'.rstrip('0')
+
+
+def _execution_recap_lines(execution_recap: dict | None) -> tuple[list[str], bool, bool]:
+    if not isinstance(execution_recap, dict):
+        return [], False, False
+    status = str(execution_recap.get('status') or '').strip().upper()
+    issue = status in ('PARTIAL', 'FAILED', 'UNKNOWN_OUTCOME')
+    orders = [o for o in execution_recap.get('orders') or [] if isinstance(o, dict)
+              and o.get('action') in ('BUY', 'SELL') and isinstance(o.get('ticker'), str) and o['ticker'].strip()]
+    has_filled = any((o.get('filled') or 0) > 0 for o in orders)
+    if not has_filled and not issue:
+        return [], False, False
+    lines = [f'**⚠️ 昨夜美东尾盘执行未完全成交（状态：{status}）**' if issue else '**⚡ 昨夜美东尾盘已自动成交**']
+    for order in sorted(orders, key=lambda o: (o['action'] != 'SELL', o['ticker'])):
+        ticker = order['ticker']
+        side = '🔴 卖出' if order['action'] == 'SELL' else '🟢 买入'
+        price = _format_fill_price(order.get('avg_price'))
+        filled, requested = int(order.get('filled') or 0), int(order.get('requested') or 0)
+        state = str(order.get('status') or '').strip().upper()
+        if filled > 0 and filled >= requested and state in ('', 'FILLED'):
+            detail = f'（成交均价 {price}）' if price else ''
+            lines.append(f'- {side} **{ticker} · {filled} 股**{detail}')
+        else:
+            parts = [f'成交 {filled}/{requested} 股' if requested else f'成交 {filled} 股']
+            if state:
+                parts.append(f'状态 {state}')
+            if price:
+                parts.append(f'均价 {price}')
+            lines.append(f'- {side} **{ticker}**（{"，".join(parts)}）')
+    return lines, has_filled, issue
+
+
 def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
-            cfg: AppConfig, window: ExecutionWindow, tonight: bool, mode: str) -> str:
+            cfg: AppConfig, window: ExecutionWindow, tonight: bool, mode: str,
+            execution_recap: dict | None = None) -> str:
     when = '今晚' if tonight else f'{window.execution_date:%m-%d}（{window.weekday_cn}）'
     season = '夏令时' if window.is_dst else '冬令时'
     if plan.baseline_source == 'schwab_live':
@@ -146,6 +186,8 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
             rows.append(f"<font color='grey'>北京时间 · {window.open_bjt_str} 开盘（{season}）</font>")
     if not minimal:
         rows.append(f"<font color='grey'>晨报 · {baseline}</font>")
+    recap, filled, issue = _execution_recap_lines(execution_recap)
+    rows.extend(recap)
     if plan.has_both_sell_and_buy:
         rows.append("<font color='red'>**⚠️ 先等所有卖单成交，再挂买单**</font>")
     holds = []
@@ -163,7 +205,17 @@ def _orders(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyRes
         rows.append(f'- **{side} {o.ticker} · {abs(o.delta_shares)} 股**{mapped}{attr}')
         rows.append(f"  <font color='grey'>昨收 ${o.raw_close:.2f} · 限价示例 "
                     f'${o.limit_price_low:.2f}–${o.limit_price_high:.2f}</font>')
-    if holds:
+    if not plan.has_trade_action and (filled or issue):
+        if issue:
+            prefix = '⚠️ **请核对昨夜尾盘异常订单**，'
+        elif plan.baseline_source != 'schwab_live':
+            prefix = '⚠️ **未同步嘉信实仓，请核对持仓**，基准：'
+        elif any(o.noise_filtered for o in plan.orders):
+            prefix = '✅ **微小偏差未触发调仓**，'
+        else:
+            prefix = '✅ **实仓已与昨收目标对齐，无需补单**，'
+        rows.append(prefix + ('当前持有：' + '、'.join(holds) if holds else ('当前空仓' if issue else '当前空仓观望')))
+    elif holds:
         prefix = '⚪ **保持不动**：' if plan.has_trade_action else '✅ **本次无买卖指令**，继续持有：'
         rows.append(prefix + '、'.join(holds))
     elif not plan.has_trade_action:
@@ -289,7 +341,8 @@ def _strategy_summary(ibs: IbsStrategyResult, dd: DrawdownStrategyResult, cfg: A
 
 def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: DrawdownStrategyResult,
                        cfg: AppConfig, window: ExecutionWindow, now_bjt: datetime, mode: str,
-                       *, ai_brief: str | None = None, ai_model: str | None = None) -> Cards:
+                       *, ai_brief: str | None = None, ai_model: str | None = None,
+                       execution_recap: dict | None = None) -> Cards:
     tonight = window.execution_date == now_bjt.date()
     title = '✅ 今日无需操作 · 双策略简报'
     if plan.has_trade_action:
@@ -297,7 +350,9 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
             title = '📋 昨收目标与实仓有差异 · 双策略复盘'
         else:
             title = f'🚨 {"今晚" if tonight else "下个"}开盘需操作 · 双策略信号'
-    blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode)]
+    if mode != 'morning_digest' or cfg.execution.timing != 'close_same_day':
+        execution_recap = None
+    blocks = [_orders(plan, ibs, dd, cfg, window, tonight, mode, execution_recap)]
     if mode == 'morning_digest':
         blocks.extend([_allocation(plan, ibs, dd, cfg), _strategy_summary(ibs, dd, cfg)])
         if ai_brief and ai_brief.strip():
@@ -316,6 +371,12 @@ def build_signal_cards(plan: PortfolioPlan, ibs: IbsStrategyResult, dd: Drawdown
     card_color = 'green'
     if plan.has_trade_action:
         card_color = 'yellow' if (cfg.execution.timing == 'close_same_day' and mode == 'morning_digest') else 'red'
+    elif execution_recap:
+        _, filled, issue = _execution_recap_lines(execution_recap)
+        if issue:
+            title, card_color = '⚠️ 尾盘执行异常 · 双策略复盘', 'yellow'
+        elif filled:
+            title = '✅ 尾盘已调仓 · 双策略复盘'
     return _cards(f'{title}（{plan.signal_date}）', card_color, blocks, footer)
 
 

@@ -155,3 +155,66 @@ def test_invalid_prices_and_history():
     f['SHY'].iloc[-1,f['SHY'].columns.get_loc('raw_close')]=0.
     with pytest.raises(md.StaleMarketDataError):
         md.build_market_data_bundle(f)
+
+
+@pytest.mark.parametrize('day,hour,price,split,ok', [
+    ('2026-12-22',16,10,0,True), ('2026-11-27',13,10,0,True),
+    ('2026-12-22',40,10,0,False), ('2026-12-22',15.5,10,0,False),
+    ('2026-12-22',16,12,0,False), ('2026-12-22',16,10,2,False)])
+def test_verified_close(monkeypatch, day, hour, price, split, ok):
+    ts = pd.Timestamp(day, tz=cal.TZ_ET)
+    end = ts.date()
+    ticker = Mock()
+    ticker.history.return_value = pd.DataFrame({'Open':[10,10], 'High':[11,11], 'Low':[9,9],
+        'Close':[10,np.nan], 'Adj Close':[9,np.nan], 'Stock Splits':[0,split]},
+        index=[pd.Timestamp(cal.prev_nyse_session_before(end), tz=cal.TZ_ET), ts])
+    stamp = ts + timedelta(hours=hour)
+    ticker.history_metadata = dict(regularMarketPrice=price, regularMarketTime=stamp.timestamp() if hour==13 else stamp)
+    monkeypatch.setattr(md.yf,'Ticker',lambda _:ticker)
+    frame = md._fetch_single_ticker_yf('SPY',end-timedelta(days=7),end)
+    assert (frame.index[-1].date()==end) == ok
+    if ok:
+        assert frame.adj_close.iloc[-1] == 9 and frame.raw_close.iloc[-1] == 10
+        assert frame.adj_high.iloc[-1] == pytest.approx(9.9)
+    else:
+        assert frame.attrs['dropped_actions'][end] == (0,split,0)
+
+
+@pytest.mark.parametrize('case',['normal','dividend','anchor','gap','invalid','missing','vix','split'])
+def test_daily_recovery(case):
+    f = frames()
+    end = date(2026,12,11)
+    symbol = '^VIX' if case=='vix' else 'SPY'
+    frame = f[symbol] = f[symbol].iloc[:(-4 if case=='gap' else -1)].copy()
+    frame['adj_close'] = frame.raw_close*.9
+    raw = frame.raw_close.iloc[-1]
+    div = 1 if case=='dividend' else 0
+    frame.attrs['dropped_actions'] = {end:(div,2 if case=='split' else 0,0)}
+    bars = {frame.index[-1].date():(100,110,90,105 if case=='anchor' else 100)}
+    if case!='missing':
+        bars[end] = (100,101,99,110 if case=='invalid' else 100)
+    fallback = Mock(return_value=bars)
+    def run():
+        return md.fetch_live_market_data(end,DataConfig(),fetcher=lambda s,*_:f[s],sleep_fn=lambda _:None,
+                                         fallback_ohlc_fetcher=fallback)
+    if case in ('normal','dividend'):
+        result = run()
+        assert result.adj_close.SPY.iloc[-1] == pytest.approx(90/(1-div/raw))
+        fallback.assert_called_once()
+    else:
+        with pytest.raises(md.StaleMarketDataError):
+            run()
+        if case in ('vix','gap'):
+            fallback.assert_not_called()
+
+
+def test_yahoo_metadata_mapping_and_rounded_low(monkeypatch):
+    from types import MappingProxyType
+    ticker = Mock()
+    end = date(2026,12,22)
+    ticker.history_metadata = MappingProxyType(dict(regularMarketPrice=10., regularMarketTime=cal.get_session_close_utc(end)))
+    ticker.history.return_value = pd.DataFrame({'Open':[10.5], 'High':[11.], 'Low':[10.000003],
+        'Close':[np.nan], 'Adj Close':[np.nan]}, index=[pd.Timestamp(end, tz=cal.TZ_ET)])
+    monkeypatch.setattr(md.yf,'Ticker',lambda _:ticker)
+    frame = md._fetch_single_ticker_yf('SPY',end-timedelta(days=7),end)
+    assert frame.raw_low.iloc[-1] == frame.raw_close.iloc[-1] == frame.adj_low.iloc[-1] == 10.

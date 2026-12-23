@@ -35,6 +35,7 @@ from .config import load_config
 from .llm_brief import LLM_REASONING_EFFORTS, load_llm_config, resolve_llm_model_options, is_valid_model_id, test_llm_connection
 from .notifier import build_live_switch_cards, build_token_reauth_success_cards, dispatch_notifications
 from .schwab_readonly import (
+    make_schwab_ohlc_fallback,
     _import_schwab, create_readonly_client, fetch_readonly_diagnostics, load_schwab_config,
     enrich_positions_with_quotes, fetch_account_orders, fetch_account_snapshot, fetch_account_transactions,
     fetch_account_transactions_range, fetch_daily_price_histories,
@@ -548,7 +549,10 @@ def create_app(cfg: OpsPanelConfig | None = None):
         with shadow_lock:
             if (request.args.get('force') == '1' or shadow_cache.get('identity') != identity
                     or time.monotonic() >= shadow_cache['expires']):
+                fallback = (make_schwab_ohlc_fallback(lambda: create_readonly_client(broker), secrets=redactions)
+                            if broker.token_path.exists() else None)
                 bundle = fetch_live_market_data(expected, current.data,
+                                                fallback_ohlc_fetcher=fallback,
                                                 include_sgov=current.cash_management.enable_sgov,
                                                 extra_execution_tickers=current.extra_execution_tickers())
                 shadow_cache.update(identity=identity, bundle=bundle, expires=time.monotonic() + 900)

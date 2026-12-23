@@ -56,6 +56,7 @@ from .market_data import (
 )
 from .portfolio import OrderInstruction, PortfolioPlan, build_portfolio_plan
 from .schwab_readonly import (
+    make_schwab_ohlc_fallback,
     AccountSnapshot,
     QuoteSnapshot,
     SCHWAB_MACRO_CANDIDATES,
@@ -1381,6 +1382,7 @@ def run_schwab_execution(
                 if mode == 'live' or in_today_session:
                     use_live_close_synthesis = True
 
+        schwab_ohlc_fallback = make_schwab_ohlc_fallback(client, secrets=all_secrets)
         initial_quotes: dict[str, QuoteSnapshot] = {}
         signal_quotes: dict[str, QuoteSnapshot] = {}
         live_exec_closes: dict[str, float] = {}
@@ -1393,6 +1395,7 @@ def run_schwab_execution(
                 hist_bundle = fetch_live_market_data(
                     prev_session,
                     app_cfg.data,
+                    fallback_ohlc_fetcher=schwab_ohlc_fallback,
                     include_sgov=app_cfg.cash_management.enable_sgov,
                     extra_execution_tickers=(),
                 )
@@ -1439,6 +1442,7 @@ def run_schwab_execution(
                 bundle = fetch_live_market_data(
                     hist_signal_date,
                     app_cfg.data,
+                    fallback_ohlc_fetcher=schwab_ohlc_fallback,
                     include_sgov=app_cfg.cash_management.enable_sgov,
                     extra_execution_tickers=missing_extra,
                 )

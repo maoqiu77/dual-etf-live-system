@@ -1025,8 +1025,9 @@ def test_append_live_close_bar_validation_and_ibs_parity() -> None:
     assert merged_irx.irx_pct.iloc[-1] == pytest.approx(4.25)
 
 
+@pytest.mark.parametrize('recover_history', [False, True])
 def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    recover_history, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from datetime import date
     from dual_etf_live import schwab_executor
@@ -1036,8 +1037,15 @@ def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
     hist = make_test_bundle(False)  # ends 2026-12-11
     fetched_dates: list[date] = []
 
-    def _fake_fetch(expected_date, cfg, include_sgov=False, extra_execution_tickers=()):
+    def _fake_fetch(expected_date, cfg, include_sgov=False, extra_execution_tickers=(), **_kwargs):
         fetched_dates.append(expected_date)
+        if recover_history and len(fetched_dates) == 1:
+            from . import frames
+            from dual_etf_live.market_data import fetch_live_market_data
+            data = frames()
+            data['SPY'] = data['SPY'].iloc[:-1]
+            return fetch_live_market_data(expected_date, cfg, fetcher=lambda s,*_:data[s],
+                                          sleep_fn=lambda _:None, **_kwargs)
         return hist
 
     monkeypatch.setattr(schwab_executor, 'fetch_live_market_data', _fake_fetch)
@@ -1085,6 +1093,12 @@ def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
     )
     schwab_cfg = SchwabConfig('k', 's', token_path=tmp_path / 'token.json')
     client = FakeSchwabClient(cash_balance=2000.0, quotes=quotes)
+    if recover_history:
+        def history(symbol, **kwargs):
+            assert symbol == 'SPY'
+            return FakeResp(200, {'candles': [dict(datetime=datetime(2026,12,d,tzinfo=TZ_UTC).timestamp()*1000,
+                                                  open=100, high=101, low=99, close=100) for d in (10,11)]})
+        client.get_price_history_every_day = history
 
     res = run_schwab_execution(
         app_cfg,

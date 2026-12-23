@@ -314,3 +314,29 @@ def test_extended_history_chunks():
     assert sr.fetch_account_transactions_range(client,'locked') == (result[:1], True)
     with pytest.raises(IOError):
         sr.fetch_account_transactions_range(client, 'locked')
+
+
+def test_ohlc_fallback_lazy_and_validated():
+    from datetime import date, datetime, timezone
+    from unittest.mock import Mock
+    day = date(2026,12,11)
+    ms = datetime(2026,12,11,tzinfo=timezone.utc).timestamp()*1000
+    bar = dict(datetime=ms, open=100, high=101, low=99, close=101.01)
+    payload = dict(candles=[bar, dict(bar,high=98), dict(bar,close=103), dict(bar,low=None), dict(bar,open=-1)])
+    expected = {day:(100,101.01,99,101.01)}
+    assert sr.parse_daily_ohlc_history(payload) == expected
+    factory = Mock()
+    get = factory.return_value.get_price_history_every_day
+    resp = Mock(status_code=200)
+    resp.json.return_value = payload
+    get.side_effect = [resp,resp,IOError]
+    fetch = sr.make_schwab_ohlc_fallback(factory)
+    factory.assert_not_called()
+    assert fetch('SPY',day,day) == fetch('QQQ',day,day) == expected
+    assert get.call_args.kwargs['need_extended_hours_data'] is False
+    assert fetch('GLD',day,day) == {}
+    factory.assert_called_once()
+    fail = Mock(side_effect=ValueError)
+    fetch = sr.make_schwab_ohlc_fallback(fail)
+    assert fetch('SPY',day,day) == fetch('GLD',day,day) == {}
+    fail.assert_called_once()

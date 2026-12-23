@@ -65,10 +65,20 @@ def _try_load_schwab_snapshot(cfg, env_path, *, enrich=False):
                 acct = replace(acct, positions=[p for p in acct.positions if p.is_strategy_managed] + list(extra))
             except Exception:
                 pass  # Raw broker snapshot remains usable.
-        return {sym: shares.get(sym, 0) for sym in managed}, acct
+        return {sym: shares.get(sym, 0) for sym in managed}, acct, client
     except (SchwabReadOnlyError, Exception) as exc:
         print(f'[警告] 同步嘉信实仓失败，回退使用 config.yaml 持仓（{type(exc).__name__}）。')
         return None
+
+
+def _build_cli_schwab_fallback(env_path, existing_client=None):
+    from .schwab_readonly import create_readonly_client, load_schwab_config, make_schwab_ohlc_fallback
+
+    def lazy_client():
+        cfg = load_schwab_config(env_path)
+        return create_readonly_client(cfg, auth_mode='existing') if cfg.token_path.exists() else None
+
+    return make_schwab_ohlc_fallback(existing_client if existing_client is not None else lazy_client)
 
 
 def main(argv=None) -> int:
@@ -102,7 +112,7 @@ def main(argv=None) -> int:
         if not args.dry_run and (not args.force or now >= window.market_open_utc):
             return 0
     expected = decision.expected_signal_date
-    llm = broker_snapshot = None
+    llm = broker_snapshot = client = None
     if args.mode == 'morning_digest' and not args.no_llm:
         try:
             from .llm_brief import load_llm_config
@@ -113,12 +123,13 @@ def main(argv=None) -> int:
     if args.use_schwab_positions and not args.as_of:
         snapshot = _try_load_schwab_snapshot(cfg, args.env, enrich=bool(llm and llm.enabled))
         if snapshot is not None:
-            broker_shares, broker_snapshot = snapshot
+            broker_shares, broker_snapshot, client = snapshot
             cfg = replace(cfg, actual_shares=broker_shares)
     try:
         bundle = fetch_live_market_data(
             expected,
             cfg.data,
+            fallback_ohlc_fetcher=None if args.as_of else _build_cli_schwab_fallback(args.env, client),
             include_sgov=cfg.cash_management.enable_sgov,
             extra_execution_tickers=cfg.extra_execution_tickers(),
         )

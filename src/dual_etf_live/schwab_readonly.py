@@ -1146,3 +1146,50 @@ def fetch_daily_price_histories(client, symbols, *, days=740, now_utc=None, secr
         except Exception:
             histories[symbol] = {}
     return histories
+
+
+DailyBars = dict[date, tuple[float, float, float, float]]
+
+
+def parse_daily_ohlc_history(payload: Any) -> DailyBars:
+    bars = {}
+    for candle in _records(payload.get('candles') if isinstance(payload, dict) else None):
+        ms, o, h, l, c = (_to_float(candle.get(k)) for k in ('datetime','open','high','low','close'))
+        if None in (ms, o, h, l, c) or min(o, h, l, c) <= 0 or h < l:
+            continue
+        if max(o, c) > h * 1.005 or min(o, c) < l * .995:
+            continue
+        try:
+            day = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date()
+        except (ValueError, OverflowError, OSError):
+            continue
+        bars[day] = (o, max(h, o, c), min(l, o, c), c)
+    return dict(sorted(bars.items()))
+
+
+def fetch_daily_ohlc_history(client, symbol: str, *, start_date: date, end_date: date,
+                             secrets: Iterable[str | None] = ()) -> DailyBars:
+    start = datetime.combine(start_date, datetime.min.time(), timezone.utc) - timedelta(days=1)
+    end = datetime.combine(end_date, datetime.min.time(), timezone.utc) + timedelta(days=2, seconds=-1)
+    response = client.get_price_history_every_day(symbol, start_datetime=start, end_datetime=end,
+                                                  need_extended_hours_data=False)
+    return parse_daily_ohlc_history(_check_http_ok(response, f'读取 {symbol} 历史日线 OHLC', secrets=secrets))
+
+
+def make_schwab_ohlc_fallback(client_or_factory: Any, *, secrets: Iterable[str | None] = ()) -> Callable[[str, date, date], DailyBars]:
+    resolved = False
+    client = None
+
+    def fetch(symbol, start_date, end_date):
+        nonlocal resolved, client
+        try:
+            if not resolved:
+                resolved = True
+                client = client_or_factory() if callable(client_or_factory) else client_or_factory
+            if client is not None:
+                return fetch_daily_ohlc_history(client, symbol, start_date=start_date, end_date=end_date, secrets=secrets)
+        except Exception:
+            pass  # Preserve the original stale-data error without disclosing broker details.
+        return {}
+
+    return fetch

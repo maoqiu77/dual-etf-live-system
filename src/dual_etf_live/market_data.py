@@ -1,6 +1,8 @@
 """Build aligned daily bars without replacing missing critical closes."""
 from dataclasses import dataclass, field
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+import math
+from collections.abc import Callable, Mapping
 import time
 
 import numpy as np
@@ -8,7 +10,8 @@ import pandas as pd
 import yfinance as yf
 
 from .config import DataConfig
-from .calendar_utils import NYSE, prev_nyse_session_before
+from .calendar_utils import (NYSE, TZ_ET, TZ_UTC, get_session_close_utc, is_nyse_trading_day,
+                             last_closed_nyse_session, prev_nyse_session_before)
 
 LIVE_TRADABLE_ETFS = ('SPY','QQQ','SHY','TLT','GLD')
 BROAD_EQUITY_ETFS = ('SPY','QQQ','IWM','DIA')
@@ -51,8 +54,59 @@ class MarketDataBundle:
     execution_raw_close: dict[str, pd.Series] = field(default_factory=dict)
 
 
+def _positive(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _extract_verified_yf_meta_close(meta: object, end_date: date, low_val: float, high_val: float) -> float | None:
+    if not isinstance(meta, Mapping) or not is_nyse_trading_day(end_date):
+        return None
+    price, stamp = meta.get('regularMarketPrice'), meta.get('regularMarketTime')
+    tol = max(1e-4, high_val * 1e-6)
+    if not _positive(price) or not 0 < low_val <= high_val or not low_val-tol <= price <= high_val+tol:
+        return None
+    try:
+        if isinstance(stamp, datetime) and stamp.tzinfo is not None:
+            utc = stamp.astimezone(TZ_UTC)
+        elif _positive(stamp):
+            utc = datetime.fromtimestamp(stamp, TZ_UTC)
+        else:
+            return None
+    except (ValueError, OverflowError, OSError):
+        return None
+    if utc.astimezone(TZ_ET).date() != end_date or utc < get_session_close_utc(end_date)-timedelta(seconds=60):
+        return None
+    for key, ref in [('regularMarketDayHigh', high_val), ('regularMarketDayLow', low_val)]:
+        value = meta.get(key)
+        if _positive(value) and abs(value-ref)/ref > .005:
+            return None
+    return float(price)
+
+
+def _actions(df, ts):
+    return tuple(float(df.at[ts, k]) if k in df and pd.notna(df.at[ts, k]) else 0.
+                 for k in ('Dividends', 'Stock Splits', 'Capital Gains'))
+
+
+def _resolve_repair_adj_factor(df, out, ts, end_date):
+    div, split, cg = _actions(df, ts)
+    if abs(split) > 1e-9 or not all(math.isfinite(x) and x >= 0 for x in (div, split, cg)):
+        return None
+    prev = out.loc[:ts].iloc[:-1].dropna(subset=['raw_close', 'adj_close'])
+    if prev.empty or (div + cg > 0 and end_date >= last_closed_nyse_session()):
+        return 1.
+    raw, adj = float(prev.raw_close.iloc[-1]), float(prev.adj_close.iloc[-1])
+    if not _positive(raw) or not _positive(adj) or div + cg >= raw * .2:
+        return None
+    factor = adj / raw
+    if div + cg > 0:
+        factor = min(1., factor / (1. - (div + cg) / raw))
+    return factor if _positive(factor) and factor <= 1. + 1e-6 else None
+
+
 def _fetch_single_ticker_yf(ticker: str, start_date: date, end_date: date) -> pd.DataFrame:
-    df = yf.Ticker(ticker).history(start=start_date.isoformat(), end=(end_date+timedelta(days=1)).isoformat(),
+    ticker_obj = yf.Ticker(ticker)
+    df = ticker_obj.history(start=start_date.isoformat(), end=(end_date+timedelta(days=1)).isoformat(),
                                     interval='1d', auto_adjust=False, actions=True, repair=False, timeout=10)
     if df.empty:
         raise MarketDataFetchError('行情为空')
@@ -63,9 +117,32 @@ def _fetch_single_ticker_yf(ticker: str, start_date: date, end_date: date) -> pd
     df = df[~df.index.duplicated(keep='last')].sort_index().loc[:pd.Timestamp(end_date)]
     out = pd.DataFrame(index=df.index)
     out['raw_close'] = df['Close'].astype(float)
-    if ticker.startswith('^'):
+    ts = pd.Timestamp(end_date)
+    is_index = ticker.startswith('^')
+    if not is_index:
+        out['adj_close'] = df['Adj Close'].astype(float)
+    dropped = {t.date(): _actions(df, t) for t in out.index[out.isna().any(axis=1)]}
+    if end_date in dropped and {'High', 'Low'} <= set(df):
+        lo, hi = float(df.at[ts, 'Low']), float(df.at[ts, 'High'])
+        if _positive(lo) and _positive(hi) and hi >= lo and (is_index or ('Open' in df and _positive(float(df.at[ts, 'Open'])))):
+            close = float(out.at[ts, 'raw_close'])
+            if pd.isna(close):
+                close = _extract_verified_yf_meta_close(getattr(ticker_obj, 'history_metadata', None), end_date, lo, hi)
+            tol = max(1e-4, hi * 1e-6)
+            if _positive(close) and lo-tol <= close <= hi+tol:
+                adjustment = 1. if is_index else _resolve_repair_adj_factor(df, out, ts, end_date)
+                if adjustment is not None:
+                    out.at[ts, 'raw_close'] = close
+                    if not is_index:
+                        out.at[ts, 'adj_close'] = close * adjustment
+                        # Yahoo rounds daily extrema to float32, unlike regularMarketPrice.
+                        df.at[ts, 'High'] = max(hi, close)
+                        df.at[ts, 'Low'] = min(lo, close)
+                    dropped.pop(end_date)
+    if dropped:
+        out.attrs['dropped_actions'] = dropped
+    if is_index:
         return out.dropna()
-    out['adj_close'] = df['Adj Close'].astype(float)
     factor = out.adj_close / out.raw_close.replace(0., np.nan)
     for field_name in ('open','high','low'):
         out['raw_'+field_name] = df[field_name.title()].astype(float)
@@ -128,9 +205,58 @@ def build_market_data_bundle(ticker_frames: dict[str,pd.DataFrame], expected_dat
                             execution_raw_close=exec_closes)
 
 
+def _try_patch_frames_with_fallback(frames, stale_details, expected_date, fallback_ohlc_fetcher,
+                                    *, max_missing_sessions=3) -> list[str]:
+    patched = []
+    for symbol in stale_details:
+        if symbol.startswith('^') or symbol not in frames or frames[symbol].empty:
+            continue
+        frame = frames[symbol]
+        last = frame.index[-1].date()
+        if last >= expected_date:
+            continue
+        missing = NYSE.valid_days(last + timedelta(days=1), expected_date).tz_localize(None)
+        if not 1 <= len(missing) <= max_missing_sessions or missing[-1].date() != expected_date:
+            continue
+        try:
+            candles = fallback_ohlc_fetcher(symbol, last - timedelta(days=7), expected_date)
+            if not isinstance(candles, dict) or last not in candles:
+                continue
+            anchor = candles[last]
+            raw, adj = float(frame.raw_close.iloc[-1]), float(frame.adj_close.iloc[-1])
+            if len(anchor) != 4 or not all(map(_positive, anchor)) or not _positive(raw):
+                continue
+            factor = adj / raw
+            if abs(anchor[3]-raw)/raw > .01 or not _positive(factor) or factor > 1.+1e-6:
+                continue
+            actions = frame.attrs.get('dropped_actions', {})
+            rows = []
+            for day in missing.date:
+                o, h, l, c = candles[day]
+                if not all(map(_positive, (o, h, l, c))) or h < l or min(o,c) < l-1e-6 or max(o,c) > h+1e-6:
+                    break
+                div, split, cg = actions.get(day, (0., 0., 0.))
+                if not all(math.isfinite(x) and x >= 0 for x in (div, split, cg)) or abs(split) > 1e-9 or div+cg >= raw*.2:
+                    break
+                if div+cg > 0:
+                    factor = min(1., factor / (1. - (div+cg)/raw))
+                rows.append(dict(raw_open=o, raw_high=h, raw_low=l, raw_close=c,
+                                 adj_open=o*factor, adj_high=h*factor, adj_low=l*factor, adj_close=c*factor))
+                raw = c
+            if len(rows) != len(missing):
+                continue
+            combined = pd.concat([frame, pd.DataFrame(rows, index=missing, columns=frame.columns)])
+            frames[symbol] = combined[~combined.index.duplicated(keep='last')].sort_index()
+            patched.append(symbol)
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError, ArithmeticError):
+            continue  # Never append a partial series.
+    return patched
+
+
 def fetch_live_market_data(expected_date: date, config: DataConfig, include_sgov: bool = False,
                            fetcher=None, sleep_fn=time.sleep,
-                           extra_execution_tickers: tuple[str, ...] = ()) -> MarketDataBundle:
+                           extra_execution_tickers: tuple[str, ...] = (),
+                           fallback_ohlc_fetcher: Callable[[str, date, date], dict[date, tuple[float, float, float, float]]] | None = None) -> MarketDataBundle:
     fetcher = fetcher or _fetch_single_ticker_yf
     start = expected_date - timedelta(days=config.lookback_calendar_days)
     short_start = expected_date - timedelta(days=30)
@@ -159,6 +285,13 @@ def fetch_live_market_data(expected_date: date, config: DataConfig, include_sgov
                                             extra_execution_tickers=extras)
         except StaleMarketDataError as exc:
             if attempt == config.max_retries:
+                if fallback_ohlc_fetcher is not None:
+                    patched = _try_patch_frames_with_fallback(frames, exc.stale_details, expected_date, fallback_ohlc_fetcher)
+                    if patched:
+                        bundle = build_market_data_bundle(frames, expected_date, config.min_history_trading_days,
+                                                          include_sgov=include_sgov, extra_execution_tickers=extras)
+                        print(f'[行情兜底] Yahoo 缺失 {expected_date} 收盘价，已使用备用日线补全 {len(patched)} 只标的：{", ".join(patched)}')
+                        return bundle
                 raise
             for symbol in exc.stale_details:
                 frames.pop(symbol, None)

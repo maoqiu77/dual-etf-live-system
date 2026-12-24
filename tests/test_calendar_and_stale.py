@@ -180,11 +180,11 @@ def test_verified_close(monkeypatch, day, hour, price, split, ok):
         assert frame.attrs['dropped_actions'][end] == (0,split,0)
 
 
-@pytest.mark.parametrize('case',['normal','dividend','anchor','gap','invalid','missing','vix','split'])
+@pytest.mark.parametrize('case',['normal','dividend','anchor','gap','invalid','missing','split'])
 def test_daily_recovery(case):
     f = frames()
     end = date(2026,12,11)
-    symbol = '^VIX' if case=='vix' else 'SPY'
+    symbol = 'SPY'
     frame = f[symbol] = f[symbol].iloc[:(-4 if case=='gap' else -1)].copy()
     frame['adj_close'] = frame.raw_close*.9
     raw = frame.raw_close.iloc[-1]
@@ -204,7 +204,7 @@ def test_daily_recovery(case):
     else:
         with pytest.raises(md.StaleMarketDataError):
             run()
-        if case in ('vix','gap'):
+        if case == 'gap':
             fallback.assert_not_called()
 
 
@@ -218,3 +218,79 @@ def test_yahoo_metadata_mapping_and_rounded_low(monkeypatch):
     monkeypatch.setattr(md.yf,'Ticker',lambda _:ticker)
     frame = md._fetch_single_ticker_yf('SPY',end-timedelta(days=7),end)
     assert frame.raw_low.iloc[-1] == frame.raw_close.iloc[-1] == frame.adj_low.iloc[-1] == 10.
+
+
+@pytest.mark.parametrize('case', ['vix', 'vix_anchor', 'vix_invalid', 'irx'])
+def test_index_daily_recovery(case):
+    f = frames()
+    end = date(2026, 12, 11)
+    symbol = '^IRX' if case == 'irx' else '^VIX'
+    frame = f[symbol] = f[symbol].iloc[:-1]
+    fallback = Mock(return_value={frame.index[-1].date(): (16, 17, 15.5, 17 if case == 'vix_anchor' else 16),
+                                  end: (17.5, 18.22, 17.08, 19 if case == 'vix_invalid' else 17.35)})
+    if case == 'irx':
+        assert not md._try_patch_frames_with_fallback(f, {symbol: 'stale'}, end, fallback)
+        fallback.assert_not_called()
+        return
+
+    def run():
+        return md.fetch_live_market_data(end, DataConfig(max_retries=0), fetcher=lambda s,*_: f[s],
+                                         fallback_ohlc_fetcher=fallback)
+    if case == 'vix':
+        assert run().vix.iloc[-1] == pytest.approx(17.35)
+    else:
+        with pytest.raises(md.StaleMarketDataError, match='VIX'):
+            run()
+    fallback.assert_called_once()
+
+
+def test_cboe_csv_parser_and_fallback():
+    text = ''' date ,open,HIGH,low,CLOSE
+12/09/2026,16,17,15,16
+12/10/2026,16,17,15,17.01
+2026-12-11,17,18,16,17.35
+12/12/2026,16,17,15,16
+bad,16,17,15,16
+12/11/2026,16,17,15,NaN
+12/11/2026,16,17,-1,16
+12/11/2026,16,17,15,19
+12/11/2026,16,17,15,bad'''
+    start, end = date(2026,12,10), date(2026,12,11)
+    expected = {start: (16,17.01,15,17.01), end: (17,18,16,17.35)}
+    assert md.parse_cboe_daily_ohlc_csv(text, start_date=start, end_date=end) == expected
+    session = Mock()
+    ok = Mock(status_code=200, text=text)
+    session.get.side_effect = [ok, ok, Mock(status_code=500), TimeoutError]
+    fetch = md.make_cboe_index_fallback(session=session)
+    assert fetch('SPY', start, end) == fetch('^IRX', start, end) == {}
+    session.get.assert_not_called()
+    assert fetch('^VIX', start, end) == fetch('^VIX3M', start, end) == expected
+    assert fetch('^VIX', start, end) == fetch('^VIX', start, end) == {}
+
+
+def test_compose_ohlc_fallbacks():
+    start, end = date(2026,12,10), date(2026,12,11)
+    bar = (16,17,15,16)
+    full = {start: bar, end: bar}
+    assert md.compose_ohlc_fallbacks(None) is None
+    for result in (TimeoutError(), {}, {start: bar}, {end: bar}, full):
+        first, second = Mock(side_effect=[result]), Mock(return_value=full)
+        assert md.compose_ohlc_fallbacks(first, None, second)('^VIX', start, end) == full
+        first.assert_called_once()
+        assert second.call_count == int(result != full)
+
+
+def test_fetch_clears_yf_cache_before_retries(monkeypatch):
+    f = frames()
+    clear = Mock()
+    monkeypatch.setattr(md, '_clear_yf_cache', clear)
+    calls = []
+    def get(s, *_):
+        if s == '^VIX':
+            calls.append(clear.call_count)
+            if len(calls) < 4:
+                return f[s].iloc[:-1]
+        return f[s]
+    monkeypatch.setattr(md, '_fetch_single_ticker_yf', get)
+    md.fetch_live_market_data(date(2026,12,11), DataConfig(), sleep_fn=lambda _: None)
+    assert calls == [1,2,3,4]

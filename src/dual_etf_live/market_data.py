@@ -1,4 +1,6 @@
 """Build aligned daily bars without replacing missing critical closes."""
+import csv
+import io
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 import math
@@ -7,6 +9,7 @@ import time
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 
 from .config import DataConfig
@@ -56,6 +59,94 @@ class MarketDataBundle:
 
 def _positive(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+CBOE_INDEX_CSV_URLS = {
+    '^VIX': 'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX_History.csv',
+    '^VIX3M': 'https://cdn.cboe.com/api/global/us_indices/daily_prices/VIX3M_History.csv',
+}
+DailyBars = dict[date, tuple[float, float, float, float]]
+OhlcFetcher = Callable[[str, date, date], DailyBars]
+
+
+def _clear_yf_cache() -> None:
+    # Historical requests share an LRU even across different Ticker instances.
+    try:
+        from yfinance.data import YfData
+        clear = getattr(YfData().cache_get, 'cache_clear', None)
+        if callable(clear):
+            clear()
+    except Exception:
+        pass  # Optional yfinance internal API; freshness checks still apply.
+
+
+def _parse_cboe_date(raw: str) -> date | None:
+    for fmt in ('%m/%d/%Y', '%Y-%m-%d'):
+        try:
+            return datetime.strptime(raw.strip(), fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def parse_cboe_daily_ohlc_csv(csv_text: str, *, start_date: date | None = None,
+                              end_date: date | None = None) -> DailyBars:
+    bars = {}
+    for record in csv.DictReader(io.StringIO(csv_text)):
+        row = {k.strip().upper(): v for k, v in record.items() if k}
+        day = _parse_cboe_date(row.get('DATE') or '')
+        if not day or (start_date and day < start_date) or (end_date and day > end_date):
+            continue
+        try:
+            o, h, l, c = (float(row[k]) for k in ('OPEN', 'HIGH', 'LOW', 'CLOSE'))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not all(map(_positive, (o, h, l, c))) or h < l or max(o, c) > h * 1.005 or min(o, c) < l * .995:
+            continue
+        bars[day] = (o, max(h, o, c), min(l, o, c), c)
+    return dict(sorted(bars.items()))
+
+
+def fetch_cboe_daily_ohlc(symbol: str, start_date: date, end_date: date, *,
+                          timeout: float = 10., session=None) -> DailyBars:
+    url = CBOE_INDEX_CSV_URLS.get(symbol)
+    if not url:
+        return {}
+    response = (session or requests).get(url, timeout=timeout)
+    if response.status_code != 200:
+        return {}
+    return parse_cboe_daily_ohlc_csv(response.text, start_date=start_date, end_date=end_date)
+
+
+def make_cboe_index_fallback(*, timeout: float = 10., session=None) -> OhlcFetcher:
+    def fetch(symbol, start_date, end_date):
+        try:
+            return fetch_cboe_daily_ohlc(symbol, start_date, end_date, timeout=timeout, session=session)
+        except Exception:
+            return {}
+    return fetch
+
+
+def compose_ohlc_fallbacks(*fetchers: OhlcFetcher | None) -> OhlcFetcher | None:
+    sources = [f for f in fetchers if f is not None]
+    if not sources:
+        return None
+
+    def fetch(symbol, start_date, end_date):
+        best = {}
+        for source in sources:
+            try:
+                bars = source(symbol, start_date, end_date)
+                if not isinstance(bars, dict) or not bars:
+                    continue
+                if end_date in bars and (start_date >= end_date or any(d < end_date for d in bars)):
+                    return bars
+                if not best:
+                    best = bars
+            except Exception:
+                continue
+        return best
+    return fetch
 
 
 def _extract_verified_yf_meta_close(meta: object, end_date: date, low_val: float, high_val: float) -> float | None:
@@ -209,7 +300,10 @@ def _try_patch_frames_with_fallback(frames, stale_details, expected_date, fallba
                                     *, max_missing_sessions=3) -> list[str]:
     patched = []
     for symbol in stale_details:
-        if symbol.startswith('^') or symbol not in frames or frames[symbol].empty:
+        is_index = symbol.startswith('^')
+        if is_index and symbol not in CBOE_INDEX_CSV_URLS:
+            continue
+        if symbol not in frames or frames[symbol].empty:
             continue
         frame = frames[symbol]
         last = frame.index[-1].date()
@@ -223,18 +317,24 @@ def _try_patch_frames_with_fallback(frames, stale_details, expected_date, fallba
             if not isinstance(candles, dict) or last not in candles:
                 continue
             anchor = candles[last]
-            raw, adj = float(frame.raw_close.iloc[-1]), float(frame.adj_close.iloc[-1])
+            raw = float(frame.raw_close.iloc[-1])
             if len(anchor) != 4 or not all(map(_positive, anchor)) or not _positive(raw):
                 continue
-            factor = adj / raw
-            if abs(anchor[3]-raw)/raw > .01 or not _positive(factor) or factor > 1.+1e-6:
+            if abs(anchor[3]-raw)/raw > (.02 if is_index else .01):
                 continue
+            if not is_index:
+                factor = float(frame.adj_close.iloc[-1]) / raw
+                if not _positive(factor) or factor > 1.+1e-6:
+                    continue
             actions = frame.attrs.get('dropped_actions', {})
             rows = []
             for day in missing.date:
                 o, h, l, c = candles[day]
                 if not all(map(_positive, (o, h, l, c))) or h < l or min(o,c) < l-1e-6 or max(o,c) > h+1e-6:
                     break
+                if is_index:
+                    rows.append({'raw_close': float(c)})
+                    continue
                 div, split, cg = actions.get(day, (0., 0., 0.))
                 if not all(math.isfinite(x) and x >= 0 for x in (div, split, cg)) or abs(split) > 1e-9 or div+cg >= raw*.2:
                     break
@@ -257,6 +357,7 @@ def fetch_live_market_data(expected_date: date, config: DataConfig, include_sgov
                            fetcher=None, sleep_fn=time.sleep,
                            extra_execution_tickers: tuple[str, ...] = (),
                            fallback_ohlc_fetcher: Callable[[str, date, date], dict[date, tuple[float, float, float, float]]] | None = None) -> MarketDataBundle:
+    use_default_yf = fetcher is None
     fetcher = fetcher or _fetch_single_ticker_yf
     start = expected_date - timedelta(days=config.lookback_calendar_days)
     short_start = expected_date - timedelta(days=30)
@@ -268,6 +369,8 @@ def fetch_live_market_data(expected_date: date, config: DataConfig, include_sgov
     for attempt in range(config.max_retries + 1):
         if attempt:
             sleep_fn(config.retry_backoff_seconds * 2**(attempt-1))
+        if use_default_yf:
+            _clear_yf_cache()
         errors = {}
         for symbol in symbols:
             if symbol in frames:

@@ -8,7 +8,7 @@ from datetime import date, datetime
 
 from .calendar_utils import TZ_UTC, TZ_BJT, evaluate_schedule
 from .config import load_config, NotificationConfig
-from .market_data import fetch_live_market_data, MarketDataFetchError
+from .market_data import compose_ohlc_fallbacks, make_cboe_index_fallback, fetch_live_market_data, MarketDataFetchError
 from .strategy_drawdown import run_drawdown_strategy
 from .strategy_ibs import run_ibs_strategy
 from .portfolio import build_portfolio_plan
@@ -160,7 +160,9 @@ def main(argv=None) -> int:
         bundle = fetch_live_market_data(
             expected,
             cfg.data,
-            fallback_ohlc_fetcher=None if args.as_of else _build_cli_schwab_fallback(args.env, client),
+            fallback_ohlc_fetcher=None if args.as_of else compose_ohlc_fallbacks(
+                _build_cli_schwab_fallback(args.env, client), make_cboe_index_fallback(),
+            ),
             include_sgov=cfg.cash_management.enable_sgov,
             extra_execution_tickers=cfg.extra_execution_tickers(),
         )

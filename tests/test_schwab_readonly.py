@@ -343,3 +343,25 @@ def test_ohlc_fallback_lazy_and_validated():
     fetch = sr.make_schwab_ohlc_fallback(fail)
     assert fetch('SPY',day,day) == fetch('GLD',day,day) == {}
     fail.assert_called_once()
+
+
+@pytest.mark.parametrize('failure', ['400', 'empty', 'missing_end', 'missing_anchor'])
+def test_ohlc_fallback_macro_candidates(failure):
+    from datetime import date, datetime, timezone
+    from unittest.mock import Mock
+    start, end = date(2026,12,10), date(2026,12,11)
+    factory = Mock()
+    fetch = sr.make_schwab_ohlc_fallback(factory)
+    assert fetch('^IRX', start, end) == {}
+    factory.assert_not_called()
+    bars = [dict(datetime=datetime(2026,12,d,tzinfo=timezone.utc).timestamp()*1000,
+                 open=16, high=18, low=15, close=17) for d in (10,11)]
+    bad = Mock(status_code=400 if failure == '400' else 200)
+    bad.json.return_value = {'candles': {'missing_end': bars[:1], 'missing_anchor': bars[1:]}.get(failure, [])}
+    good = Mock(status_code=200)
+    good.json.return_value = {'candles': bars}
+    get = factory.return_value.get_price_history_every_day
+    get.side_effect = [bad, good]
+    assert set(fetch('^VIX', start, end)) == {start, end}
+    assert [c.args[0] for c in get.call_args_list] == ['$VIX', '$VIX.X']
+    factory.assert_called_once()

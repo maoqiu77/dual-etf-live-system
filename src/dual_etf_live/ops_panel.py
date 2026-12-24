@@ -28,7 +28,7 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.serving import make_server, WSGIRequestHandler
 
 from .calendar_utils import TZ_BJT, TZ_UTC, last_closed_nyse_session
-from .market_data import fetch_live_market_data
+from .market_data import compose_ohlc_fallbacks, make_cboe_index_fallback, fetch_live_market_data
 from .shadow_compare import SHADOW_RANGES, build_shadow_comparison_payload
 from .portfolio_attribution import ATTRIBUTION_RANGES, classify_external_asset, compute_external_attribution
 from .config import load_config
@@ -549,8 +549,9 @@ def create_app(cfg: OpsPanelConfig | None = None):
         with shadow_lock:
             if (request.args.get('force') == '1' or shadow_cache.get('identity') != identity
                     or time.monotonic() >= shadow_cache['expires']):
-                fallback = (make_schwab_ohlc_fallback(lambda: create_readonly_client(broker), secrets=redactions)
-                            if broker.token_path.exists() else None)
+                schwab_fallback = (make_schwab_ohlc_fallback(lambda: create_readonly_client(broker), secrets=redactions)
+                                   if broker.token_path.exists() else None)
+                fallback = compose_ohlc_fallbacks(schwab_fallback, make_cboe_index_fallback())
                 bundle = fetch_live_market_data(expected, current.data,
                                                 fallback_ohlc_fetcher=fallback,
                                                 include_sgov=current.cash_management.enable_sgov,

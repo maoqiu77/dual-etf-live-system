@@ -1184,14 +1184,27 @@ def make_schwab_ohlc_fallback(client_or_factory: Any, *, secrets: Iterable[str |
 
     def fetch(symbol, start_date, end_date):
         nonlocal resolved, client
-        try:
-            if not resolved:
-                resolved = True
+        if symbol == '^IRX':
+            return {}  # Broker yield units may differ by 10x.
+        if not resolved:
+            resolved = True
+            try:
                 client = client_or_factory() if callable(client_or_factory) else client_or_factory
-            if client is not None:
-                return fetch_daily_ohlc_history(client, symbol, start_date=start_date, end_date=end_date, secrets=secrets)
-        except Exception:
-            pass  # Preserve the original stale-data error without disclosing broker details.
-        return {}
+            except Exception:
+                return {}
+        if client is None:
+            return {}
+        best = {}
+        for candidate in SCHWAB_MACRO_CANDIDATES.get(symbol, (symbol,)):
+            try:
+                bars = fetch_daily_ohlc_history(client, candidate, start_date=start_date,
+                                                end_date=end_date, secrets=secrets)
+                if end_date in bars and (start_date >= end_date or any(d < end_date for d in bars)):
+                    return bars
+                if bars and not best:
+                    best = bars
+            except Exception:
+                continue  # Unsupported aliases must not prevent trying the next source.
+        return best
 
     return fetch

@@ -1025,7 +1025,7 @@ def test_append_live_close_bar_validation_and_ibs_parity() -> None:
     assert merged_irx.irx_pct.iloc[-1] == pytest.approx(4.25)
 
 
-@pytest.mark.parametrize('recover_history', [False, True])
+@pytest.mark.parametrize('recover_history', [False, True, 'broker', 'cboe', 'blocked'])
 def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
     recover_history, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1043,7 +1043,8 @@ def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
             from . import frames
             from dual_etf_live.market_data import fetch_live_market_data
             data = frames()
-            data['SPY'] = data['SPY'].iloc[:-1]
+            symbol = 'SPY' if recover_history is True else '^VIX'
+            data[symbol] = data[symbol].iloc[:-1]
             return fetch_live_market_data(expected_date, cfg, fetcher=lambda s,*_:data[s],
                                           sleep_fn=lambda _:None, **_kwargs)
         return hist
@@ -1093,23 +1094,47 @@ def test_close_same_day_live_synthesis_vix_fallback_and_gap_circuit_breaker(
     )
     schwab_cfg = SchwabConfig('k', 's', token_path=tmp_path / 'token.json')
     client = FakeSchwabClient(cash_balance=2000.0, quotes=quotes)
-    if recover_history:
+    if recover_history is True:
         def history(symbol, **kwargs):
             assert symbol == 'SPY'
             return FakeResp(200, {'candles': [dict(datetime=datetime(2026,12,d,tzinfo=TZ_UTC).timestamp()*1000,
                                                   open=100, high=101, low=99, close=100) for d in (10,11)]})
         client.get_price_history_every_day = history
 
-    res = run_schwab_execution(
-        app_cfg,
-        schwab_cfg,
-        client,
-        mode='live',
-        confirm_live=True,
-        guards=TradeGuardConfig(state_dir=tmp_path / 's_close', poll_interval_seconds=0.0, first_wait_seconds=1.0),
-        now_utc=in_close,
-        sleep_fn=lambda _: None,
-    )
+    elif recover_history:
+        from unittest.mock import Mock
+        from dual_etf_live import market_data as md
+        response = Mock(status_code=503 if recover_history == 'blocked' else 200,
+                        text='DATE,OPEN,HIGH,LOW,CLOSE\n12/10/2026,16,17,15,16\n12/11/2026,16,18,15,17.35')
+        get = Mock(return_value=response)
+        monkeypatch.setattr(md.requests, 'get', get)
+        candles = [dict(datetime=datetime(2026, 12, d, tzinfo=TZ_UTC).timestamp()*1000,
+                        open=16, high=18, low=15, close=16 if d == 10 else 17.35) for d in (10, 11)]
+        client.get_price_history_every_day = Mock(return_value=FakeResp(200, {
+            'candles': candles if recover_history == 'broker' else []}))
+
+    def execute():
+        return run_schwab_execution(
+            app_cfg,
+            schwab_cfg,
+            client,
+            mode='live',
+            confirm_live=True,
+            guards=TradeGuardConfig(state_dir=tmp_path / 's_close', poll_interval_seconds=0.0, first_wait_seconds=1.0),
+            now_utc=in_close,
+            sleep_fn=lambda _: None,
+        )
+    if recover_history == 'blocked':
+        with pytest.raises(md.StaleMarketDataError, match='VIX'):
+            execute()
+        get.assert_called_once()
+        assert not client.place_calls
+        return
+    res = execute()
+    if recover_history == 'broker':
+        get.assert_not_called()
+    elif recover_history == 'cboe':
+        get.assert_called_once()
     assert fetched_dates == [date(2026, 12, 11)]
     assert res.status == 'COMPLETED'
     assert res.signal_date == date(2026, 12, 14)

@@ -52,6 +52,8 @@ from .market_data import (
     MarketDataBundle,
     REQUIRED_ETFS,
     append_live_close_bar,
+    compose_ohlc_fallbacks,
+    make_cboe_index_fallback,
     fetch_live_market_data,
 )
 from .portfolio import OrderInstruction, PortfolioPlan, build_portfolio_plan
@@ -1382,7 +1384,9 @@ def run_schwab_execution(
                 if mode == 'live' or in_today_session:
                     use_live_close_synthesis = True
 
-        schwab_ohlc_fallback = make_schwab_ohlc_fallback(client, secrets=all_secrets)
+        schwab_ohlc_fallback = compose_ohlc_fallbacks(
+            make_schwab_ohlc_fallback(client, secrets=all_secrets), make_cboe_index_fallback(),
+        )
         initial_quotes: dict[str, QuoteSnapshot] = {}
         signal_quotes: dict[str, QuoteSnapshot] = {}
         live_exec_closes: dict[str, float] = {}

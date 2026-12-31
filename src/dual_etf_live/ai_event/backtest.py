@@ -3,6 +3,7 @@
 The demo is deliberately synthetic. External replay is a reduced execution
 experiment, not a reconstruction of LLM output or full production performance.
 """
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -12,10 +13,10 @@ from pathlib import Path
 from ..calendar_utils import TZ_ET, get_session_close_utc, nth_nyse_trading_day_after
 from .decision import compute_leveraged_etf_levels
 from .dedup_filter import rth
-from .etf_universe import select_etf_candidates
+from .etf_universe import CATALOG, select_etf_candidates
 from .models import BacktestSummary, utcstamp
 from .priced_in import assess_priced_in
-from .technical import Bar, calc_atr, completed
+from .technical import Bar, calc_atr
 
 
 @dataclass(frozen=True)
@@ -72,8 +73,50 @@ def load_recorded_events(store):
     return result
 
 
-def _replay(events,bars,cfg,delay,veto,forbidden):
-    from .etf_universe import CATALOG
+@dataclass(frozen=True)
+class _BarIndex:
+    bars: tuple=()
+    ends: tuple=()
+    rth_bars: tuple=()
+    rth_starts: tuple=()
+
+    def latest(self, cutoff):
+        end = bisect_right(self.ends,cutoff)
+        return self.bars[end-1] if end else None
+
+    def atr(self, cutoff):
+        end = bisect_right(self.ends,cutoff)
+        return calc_atr(self.bars[max(0,end-15):end],cutoff)
+
+
+_EMPTY_INDEX = _BarIndex()
+
+
+def _prepare_bars(bars,symbols):
+    result = {}
+    for key, values in bars.items():
+        sym,frame = key
+        if sym not in symbols:
+            continue
+        ordered = tuple(sorted(values,key=lambda b:b.end))
+        if any(a.end>b.start for a,b in zip(ordered,ordered[1:])):
+            raise ValueError('OVERLAPPING_BARS')
+        session_bars = tuple(b for b in ordered if rth(b.start)) if frame=='intraday' else ()
+        result[key] = _BarIndex(ordered,tuple(b.end for b in ordered),session_bars,tuple(b.start for b in session_bars))
+    return result
+
+
+def _replay_symbols(events):
+    return {symbol for e in events for symbol in (CATALOG[e.underlying][0].reference,e.ticker)}
+
+
+def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
+    if indexed is None:
+        events = list(events)
+        indexed = _prepare_bars(bars,_replay_symbols(events))
+
+    def frame(symbol,name):
+        return indexed.get((symbol,name),_EMPTY_INDEX)
     qty=cfg.risk.default_shares
     trades=[]
     seen=set()
@@ -95,15 +138,17 @@ def _replay(events,bars,cfg,delay,veto,forbidden):
             stats['watch']+=1
             continue
         reference=CATALOG[event.underlying][0].reference
-        base=completed(bars.get((reference,'intraday'),()),event.published_at)
-        current=completed(bars.get((reference,'intraday'),()),available)
-        etf_current=completed(bars.get((event.ticker,'intraday'),()),available)
-        atr=calc_atr(bars.get((reference,'daily'),()),event.published_at)
-        etf_atr=calc_atr(bars.get((event.ticker,'daily'),()),available)
-        if not base or not current or not etf_current or not atr or not etf_atr or available-current[-1].end>timedelta(minutes=7) or available-etf_current[-1].end>timedelta(minutes=7):
+        reference_bars=frame(reference,'intraday')
+        etf_bars=frame(event.ticker,'intraday')
+        base=reference_bars.latest(event.published_at)
+        current=reference_bars.latest(available)
+        etf_current=etf_bars.latest(available)
+        atr=frame(reference,'daily').atr(event.published_at)
+        etf_atr=frame(event.ticker,'daily').atr(available)
+        if not base or not current or not etf_current or not atr or not etf_atr or available-current.end>timedelta(minutes=7) or available-etf_current.end>timedelta(minutes=7):
             stats['watch']+=1
             continue
-        price=assess_priced_in(reference=base[-1].close,current=current[-1].close,atr14=atr,direction=event.direction,
+        price=assess_priced_in(reference=base.close,current=current.close,atr14=atr,direction=event.direction,
                     delay_minutes=(available-event.published_at).total_seconds()/60,threshold=cfg.decision.priced_in_veto_threshold)
         if price.divergence:
             stats['divergence']+=1
@@ -111,9 +156,9 @@ def _replay(events,bars,cfg,delay,veto,forbidden):
         if price.status=='PRICED_IN' and veto:
             stats['priced_in']+=1
             continue
-        limit=round(etf_current[-1].close*(1+2*slip),2)
+        limit=round(etf_current.close*(1+2*slip),2)
         leverage=next(spec.leverage for spec in CATALOG[event.underlying] if spec.ticker==event.ticker)
-        levels=compute_leveraged_etf_levels(entry=limit,underlying_price=current[-1].close,direction=event.direction,
+        levels=compute_leveraged_etf_levels(entry=limit,underlying_price=current.close,direction=event.direction,
                  leverage=leverage,underlying_tp_pct=cfg.decision.underlying_take_profit_pct,
                  underlying_sl_pct=cfg.decision.underlying_stop_loss_pct,spread_bps=10.,
                  slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
@@ -122,12 +167,13 @@ def _replay(events,bars,cfg,delay,veto,forbidden):
             stats['watch']+=1
             continue
         tp,stop,stop_limit=levels[:3]
-        future=sorted((b for b in bars.get((event.ticker,'intraday'),()) if b.start>available and rth(b.start)),key=lambda b:b.start)
+        session_bars=etf_bars.rth_bars
+        k=bisect_right(etf_bars.rth_starts,available)
         # Place limit for one full bar only. No fills at the event/decision bar.
-        if not future or future[0].start-available>timedelta(minutes=7):
+        if k==len(session_bars) or session_bars[k].start-available>timedelta(minutes=7):
             stats['unfilled']+=1
             continue
-        entry_bar=future[0]
+        entry_bar=session_bars[k]
         entry_date=entry_bar.start.astimezone(TZ_ET).date()
         days=min(event.hold_days,cfg.decision.max_hold_trading_days)
         exit_date=entry_date if days==1 else nth_nyse_trading_day_after(entry_date,days-1)
@@ -139,7 +185,8 @@ def _replay(events,bars,cfg,delay,veto,forbidden):
         paid=min(limit,entry_bar.open*(1+slip)) if entry_bar.open*(1+slip)<=limit else limit
         close=None
         stop_pending=False
-        for bar in future:
+        for i in range(k,len(session_bars)):
+            bar=session_bars[i]
             if bar.volume<=0:
                 continue
             if bar.start>=deadline:
@@ -186,10 +233,12 @@ def _replay(events,bars,cfg,delay,veto,forbidden):
 
 
 def run_historical_backtest(events,price_bars_by_symbol,cfg,*,dataset='USER_SUPPLIED_PIT_REPLAY',
-                            latency_minutes_list=(1,5,15,60),compare_without_priced_in=True,forbidden=()):
+                            latency_minutes_list=(1,5,15,60),compare_without_priced_in=True,forbidden=(),_indexed=None):
     events=list(events)
-    rows=tuple(_replay(events,price_bars_by_symbol,cfg,d,True,forbidden) for d in latency_minutes_list)
-    baseline=tuple(_replay(events,price_bars_by_symbol,cfg,d,False,forbidden) for d in latency_minutes_list) if compare_without_priced_in else ()
+    index=_prepare_bars(price_bars_by_symbol,_replay_symbols(events)) if _indexed is None else _indexed
+    rows=tuple(_replay(events,price_bars_by_symbol,cfg,d,True,forbidden,indexed=index) for d in latency_minutes_list)
+    baseline=tuple(_replay(events,price_bars_by_symbol,cfg,d,False,forbidden,indexed=index)
+                   for d in latency_minutes_list) if compare_without_priced_in else ()
     return BacktestSummary(dataset,rows,tuple(dict(b,pnl_delta_with_filter=round(a['net_pnl_usd']-b['net_pnl_usd'],4))
                                              for a,b in zip(rows,baseline)))
 

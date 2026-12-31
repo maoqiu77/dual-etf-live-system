@@ -138,3 +138,48 @@ def test_cli_offline_export_does_not_create_ai_database(tmp_path,capsys):
     assert main(['--export-pit','--offline','--state-dir',str(tmp_path)])==1
     assert capsys.readouterr().err.strip()=='BROKER_CLIENT_REQUIRED'
     assert not list(tmp_path.iterdir())
+
+
+def test_indexed_replay_keeps_preoptimization_results():
+    from hashlib import sha256
+    from dual_etf_live.ai_event.backtest import demo_fixture
+
+    def signature(data):
+        return sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+
+    cfg=AiEventConfig()
+    demo=run_historical_backtest(*demo_fixture(),cfg).to_dict()
+    assert signature(demo)=='c28600f50c07b2b76fad2ab60f6f3ac4370aac0f685353dd74bec33d3ed6b45d'
+    assert demo['results'][-1]['priced_in']>0 and demo['ablation'][-1]['priced_in']==0
+
+    t,source,bars=replay_fixture()
+    events,_=pit.build_causal_replay_events([source],bars,t+timedelta(hours=6))
+    sweep=pit.run_parameter_sweep(events,bars,cfg)
+    # Same results as the original evaluator; cohorts omit unused ablations.
+    assert signature(sweep)=='259f0c1e1dd7b5cf7268d7b429978109c33a9a9ade3efcd0e63290b7d08e40c2'
+    etf=(events[0].ticker,'intraday')
+    bad={**bars,etf:[*bars[etf],bars[etf][0]]}
+    with pytest.raises(ValueError,match='OVERLAPPING_BARS'):
+        run_historical_backtest(events,bad,cfg)
+    # First full regular-session entry bar is missing from ETF data.
+    available=events[0].available_at
+    partial={**bars,etf:[b for b in bars[etf] if not available<b.start<=available+timedelta(minutes=7)]}
+    assert run_historical_backtest(events,partial,cfg).results[0]['unfilled']==1
+
+
+def test_offline_cli_sweep_reuses_export_and_persists_baseline(tmp_path,capsys):
+    from dual_etf_live.ai_event.cli import main
+    from dual_etf_live.ai_event.storage import AiEventStore
+
+    t,source,bars=replay_fixture()
+    end=t+timedelta(hours=6)
+    events,skips=pit.build_causal_replay_events([source],bars,end)
+    pit.write_pit_export(tmp_path,[source],events,bars,skips,t-timedelta(days=1),end,.15)
+    code=main(['--backtest','--events',str(tmp_path/'events.jsonl'),'--bars',str(tmp_path/'bars.jsonl'),
+               '--run-sweep','--offline','--state-dir',str(tmp_path)])
+    assert code==0
+    baseline=json.loads(capsys.readouterr().out)
+    report=json.loads((tmp_path/'report.json').read_text())
+    assert report['manifest']['replay_events']==1
+    assert report['baseline']['results']==baseline['results']
+    assert AiEventStore(tmp_path/'ai_event.db',create=False).dashboard()['latest_backtest']==baseline

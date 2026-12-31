@@ -1,6 +1,7 @@
 """Deterministic, version-aware first pass. Never calls a model."""
 from dataclasses import replace
 from datetime import timedelta
+from functools import lru_cache
 from hashlib import sha256
 import json
 import re
@@ -62,10 +63,17 @@ def simhash(text):
     return sum(1 << i for i,v in enumerate(weights) if v > 0)
 
 
+@lru_cache(maxsize=512)
+def _rth_bounds(session):
+    if not is_nyse_trading_day(session):
+        return None
+    return get_execution_window(session).market_open_utc, get_session_close_utc(session)
+
+
 def rth(now):
     now = utcstamp(now)
-    session = now.astimezone(TZ_ET).date()
-    return is_nyse_trading_day(session) and get_execution_window(session).market_open_utc <= now < get_session_close_utc(session)
+    bounds = _rth_bounds(now.astimezone(TZ_ET).date())
+    return bounds is not None and bounds[0] <= now < bounds[1]
 
 
 def validate_event_freshness(event, now, cfg):

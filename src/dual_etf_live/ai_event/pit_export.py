@@ -17,7 +17,7 @@ import tempfile
 from ..calendar_utils import (TZ_ET, get_execution_window, get_session_close_utc,
                               is_nyse_trading_day, nth_nyse_trading_day_after)
 from ..schwab_readonly import _check_http_ok
-from .backtest import ReplayEvent, run_historical_backtest
+from .backtest import ReplayEvent, _prepare_bars, _replay_symbols, run_historical_backtest
 from .dedup_filter import rth
 from .etf_universe import CATALOG, CIK_TO_TICKER, select_etf_candidates
 from .models import utcstamp
@@ -253,9 +253,13 @@ def write_pit_export(out, catalysts, events, bars, skips, start, end, min_move_p
 
 
 def run_parameter_sweep(events,bars,base_cfg,*,forbidden=()):
-    def run(rows,cfg=base_cfg):
-        return run_historical_backtest(rows,bars,cfg,dataset=_DATASET,forbidden=forbidden).to_dict()
-    baseline = run(events)
+    events = list(events)
+    index = _prepare_bars(bars,_replay_symbols(events))
+
+    def run(rows,cfg=base_cfg,*,ablation=False):
+        return run_historical_backtest(rows,bars,cfg,dataset=_DATASET,forbidden=forbidden,
+                                       compare_without_priced_in=ablation,_indexed=index).to_dict()
+    baseline = run(events,ablation=True)
     thresholds = {str(v):run(events,replace(base_cfg,decision=replace(base_cfg.decision,priced_in_veto_threshold=v)))['results']
                   for v in (.55,.70,.85)}
     thresholds['off'] = baseline['ablation']
@@ -272,6 +276,13 @@ def run_parameter_sweep(events,bars,base_cfg,*,forbidden=()):
                    for kind in ('STOP_LIMIT','STOP')})
 
 
+def write_replay_report(output, events, bars, cfg, *, forbidden=(), manifest=None):
+    path = Path(output)
+    report = dict(manifest=manifest,**run_parameter_sweep(events,bars,cfg,forbidden=forbidden))
+    _write(path/'report.json',report)
+    return report['baseline']
+
+
 def export_pit(client, sec_user_agent, start, end, output, cfg, *, min_move_pct=.15, forbidden=(), run_sweep=False):
     catalysts = sorted(fetch_sec_8k_events(sec_user_agent,start,end)+fetch_fed_and_bea_events(start,end),
                        key=lambda c:(c.published_at,c.id))
@@ -284,5 +295,5 @@ def export_pit(client, sec_user_agent, start, end, output, cfg, *, min_move_pct=
     events, skips = build_causal_replay_events(catalysts,bars,end,min_move_pct=min_move_pct,forbidden=forbidden)
     manifest = write_pit_export(output,catalysts,events,bars,skips,start,end,min_move_pct)
     if run_sweep:
-        _write(Path(output)/'report.json',dict(manifest=manifest,**run_parameter_sweep(events,bars,cfg,forbidden=forbidden)))
+        write_replay_report(output,events,bars,cfg,forbidden=forbidden,manifest=manifest)
     return manifest

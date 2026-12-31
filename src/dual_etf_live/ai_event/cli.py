@@ -54,8 +54,10 @@ def main(argv=None):
         parser.error('--verify-broker 需要 --event-id')
     if args.export_pit and (not 1 <= args.days <= 60 or not math.isfinite(args.min_move_pct) or not 0 <= args.min_move_pct <= 100):
         parser.error('回放区间须为 1–60 日，最小涨跌幅须在 0–100 之间')
-    if (args.out_dir or args.run_sweep or args.days!=60 or args.min_move_pct!=.15) and not args.export_pit:
+    if (args.out_dir or args.days!=60 or args.min_move_pct!=.15) and not args.export_pit:
         parser.error('导出参数需要 --export-pit')
+    if args.run_sweep and not (args.export_pit or args.backtest and args.events and args.bars):
+        parser.error('扫描参数需要 --export-pit 或 --backtest --events --bars')
     now=datetime.now(timezone.utc)
     db=Path(args.state_dir)/'ai_event.db'
     try:
@@ -98,7 +100,21 @@ def main(argv=None):
             else:
                 events,bars=demo_fixture()
                 label='SYNTHETIC_DEMO_FIXTURE'
-            result=run_historical_backtest(events,bars,cfg,dataset=label,forbidden=get_forbidden_dual_etf_tickers(dual))
+            forbidden=get_forbidden_dual_etf_tickers(dual)
+            if args.run_sweep:
+                from .pit_export import write_replay_report
+
+                folder=args.events.parent
+                manifest_path=folder/'manifest.json'
+                manifest=None
+                if args.events.name=='events.jsonl' and args.bars.resolve()==(folder/'bars.jsonl').resolve() and manifest_path.is_file():
+                    manifest=json.loads(manifest_path.read_text(encoding='utf-8'))
+                baseline=write_replay_report(folder,events,bars,cfg,forbidden=forbidden,manifest=manifest)
+                baseline['dataset']=label
+                store.save_backtest(baseline)
+                _show(baseline)
+                return 0
+            result=run_historical_backtest(events,bars,cfg,dataset=label,forbidden=forbidden)
             store.save_backtest(result)
             _show(result.to_dict())
             return 0

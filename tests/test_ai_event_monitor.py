@@ -56,6 +56,36 @@ def test_missing_stale_future_and_noise():
     assert score_event_importance(event(title='Opinion: CPI preview and what to expect'))[0]<55
 
 
+@pytest.mark.parametrize('published,checked,status',[
+    ('2025-02-03T08:30','2025-02-03T09:35','FRESH'),
+    ('2025-02-03T08:30','2025-02-03T09:59:59','FRESH'),
+    ('2025-02-03T08:30','2025-02-03T10:00','EXPIRED'),
+    ('2025-02-03T08:30','2025-02-03T10:01','EXPIRED'),
+    ('2025-02-03T09:31','2025-02-03T10:17','EXPIRED'),
+    ('2025-02-03T09:30','2025-02-03T09:59','FRESH'),
+    ('2025-02-03T05:34','2025-02-03T09:35','EXPIRED'),
+    ('2025-01-31T15:00','2025-02-03T09:35','EXPIRED'),
+    ('2025-07-07T08:30','2025-07-07T09:35','FRESH'),
+])
+def test_opening_freshness_handover(published,checked,status):
+    from dual_etf_live.calendar_utils import TZ_ET
+    publication=datetime.fromisoformat(published).replace(tzinfo=TZ_ET)
+    now=datetime.fromisoformat(checked).replace(tzinfo=TZ_ET)
+    assert validate_event_freshness(event(published_at=publication,received_at=publication+timedelta(seconds=20)),now,CFG.filter)==(status,20000)
+
+
+@pytest.mark.parametrize('title',[
+    'SueWallSt Reminds Shareholders of a Lead Plaintiff Deadline: NVDA Material Agreement',
+    'INVESTOR ALERT: Pomerantz Law Firm announcement for NVDA earnings',
+    'Securities Class Action concerning NVDA quarterly earnings',
+])
+def test_law_firm_promotions_do_not_qualify_even_with_watchlist_hit(title):
+    assert score_event_importance(event(source='pr-newswire',tier='issuer',title=title))[0]<55
+    for agency in ('SEC','DOJ'):
+        score,kind,subjects=score_event_importance(event(source='sec-8k',tier='sec',title=f'{agency} charges involving NVDA'))
+        assert score>=55 and kind=='regulatory' and subjects==('NVDA',)
+
+
 def test_feed_formats_and_conditional_get(monkeypatch):
     from dual_etf_live.ai_event import sources
     rss=b'<rss version="2.0"><channel><item><guid>x</guid><title>Earnings</title><pubDate>Mon, 03 Feb 2025 15:00:00 GMT</pubDate></item></channel></rss>'

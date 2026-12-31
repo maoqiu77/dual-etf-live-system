@@ -13,7 +13,11 @@ from .models import EventCluster, RawEvent, utcstamp
 from .storage import dump, stamp
 
 _PREFIX = re.compile(r'^(?:(?:breaking|urgent|corrected|correction|update\s*\d*|exclusive)[:\s—–-]+)+', re.I)
-_NOISE = re.compile(r'\b(?:opinion|recap|weekly roundup|stocks to watch|form 4|10b5-1|regular quarterly dividend|preview|what to expect)\b', re.I)
+_NOISE = re.compile(
+    r'\b(?:opinion|recap|weekly roundup|stocks to watch|form 4|10b5-1|regular quarterly dividend|preview|what to expect|'
+    r'class action|lead plaintiff|shareholder alert|investor alert|deadline alert|reminds (?:shareholders|investors)|law firm)\b',
+    re.I,
+)
 _KINDS = {
     'earnings': r'\bguidance\b|\bearnings\b|financial results|\breports? .*quarter|item\s+2\.02',
     'macro': r'\bfomc\b|fed(?:eral reserve)? .*rates?|consumer price index|producer price index|\bcpi\b|\bppi\b|\bpce\b|employment situation|nonfarm|\bgdp\b|personal income and outlays|monetary policy',
@@ -71,7 +75,11 @@ def validate_event_freshness(event, now, cfg):
     publication = utcstamp(event.published_at)
     ingested = (utcstamp(event.received_at)-publication).total_seconds()
     age = (now-publication).total_seconds()
-    minutes = cfg.max_breaking_age_minutes if rth(now) else cfg.max_overnight_age_minutes
+    minutes = cfg.max_overnight_age_minutes
+    if rth(now):
+        opening = get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc
+        if not (publication < opening and now < opening + timedelta(minutes=30)):
+            minutes = cfg.max_breaking_age_minutes
     if ingested < -60 or age < -60:
         return 'CLOCK_SKEW', None
     return ('EXPIRED' if age > minutes*60 else 'FRESH'), round(max(0, ingested)*1000)

@@ -3,7 +3,7 @@ from datetime import timedelta
 import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from ..calendar_utils import TZ_ET, get_session_close_utc, nth_nyse_trading_day_after
+from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, nth_nyse_trading_day_after
 from .dedup_filter import rth, validate_event_freshness
 from .etf_universe import CATALOG, select_etf_candidates, verify_etf_leverage_from_description
 from .models import TradePlan
@@ -83,6 +83,7 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
     if not rth(now):
         return watch('WAIT_FOR_RTH')
     date = now.astimezone(TZ_ET).date()
+    opening_bar_pending = now < get_execution_window(date).market_open_utc + timedelta(minutes=6)
     entry_deadline = min(get_session_close_utc(date)-timedelta(minutes=20),now+timedelta(seconds=90))
     if now>=entry_deadline:
         return watch('ENTRY_WINDOW_CLOSED')
@@ -143,7 +144,7 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
             tech = compute_technical_snapshot(asset.ticker,bar_fetcher(asset.ticker,now,intraday=False),
                         bar_fetcher(asset.ticker,now,intraday=True),quote,now,max_spread=cfg.decision.max_spread_bps)
             entry = entry_limit(tech,quote,cfg.decision.entry_timing_mode) if tech else None
-            if tech and not entry:
+            if (tech and not entry) or (tech is None and opening_bar_pending):
                 waiting_timing = True
             if not entry or entry<=1 or entry*cfg.risk.default_shares+cfg.backtest.fees_per_order_usd>cfg.risk.budget_usd:
                 continue

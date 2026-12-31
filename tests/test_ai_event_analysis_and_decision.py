@@ -102,3 +102,50 @@ def test_broker_catalog_contradiction_and_entry_limits():
     assert entry_limit(tech,q,'breakout_confirm')==20.03
     assert entry_limit(tech,q,'pullback_limit') is None
     assert entry_limit(tech,SimpleNamespace(ask_price=1.001),'auto') is None
+
+
+@pytest.mark.parametrize('clock,opening_bar,action,reason',[
+    ('09:29',False,'WATCH','WAIT_FOR_RTH'),
+    ('09:31',False,'WATCH','WAIT_FOR_ENTRY_TIMING'),
+    ('09:34',True,'WATCH','WAIT_FOR_ENTRY_TIMING'),
+    ('09:36',True,'BUY','BREAKOUT_CONFIRM'),
+    ('09:37',False,'WATCH','NO_LIQUID_ETF_OR_ENTRY'),
+    ('10:01',True,'WATCH','EVENT_EXPIRED_OR_UNKNOWN_TIME'),
+])
+def test_premarket_plan_waits_for_completed_opening_bar(clock,opening_bar,action,reason):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from dual_etf_live.calendar_utils import TZ_ET
+    from dual_etf_live.ai_event.decision import build_trade_plan
+    from dual_etf_live.ai_event.models import AssetOpportunity,EventAnalysis,EventCluster,MacroFilterResult
+
+    def at(hm):
+        return datetime.fromisoformat(f'2025-02-03T{hm}').replace(tzinfo=TZ_ET)
+
+    now, published, opening = at(clock),at('08:30'),at('09:30')
+    catalyst=event(published_at=published,received_at=published+timedelta(seconds=20))
+    cluster=EventCluster('CPI',catalyst.received_at,catalyst.title,'macro',('SP500',),85,'DEFERRED',(catalyst,))
+    analysis=EventAnalysis('Example result','LONG',.9,(),(AssetOpportunity('SP500','LONG',.9,.9,1,'test'),),(),'test')
+    verified=VerificationBundle((),.9,True,'PRIMARY_DOCUMENT_RETRIEVED')
+    macro=MacroFilterResult('NORMAL_BULL',('LONG','SHORT'),max_days=3)
+
+    def bar(start,length):
+        return Bar(start,start+length,100,100.1,99.9,100,1000)
+
+    step=timedelta(minutes=5)
+    daily=[bar(opening-timedelta(days=i),timedelta(hours=6)) for i in range(20,0,-1)]
+    intraday_bars=[bar(opening-i*step,step) for i in range(30,0,-1)]
+    if opening_bar:
+        intraday_bars.append(bar(opening,step))
+
+    def quote(symbol):
+        if symbol in ('SPY','SSO'):
+            return SimpleNamespace(bid_price=100.02,ask_price=100.04,bid_size=100,ask_size=100,
+                                   spread_bps=2.,quote_time_ms=int(now.timestamp()*1000),security_status='Normal')
+
+    plan=build_trade_plan(cluster,analysis,verified,macro,quote,
+                         lambda symbol,when,*,intraday: intraday_bars if intraday else daily,
+                         CFG,(),now)
+    assert (plan.action,plan.reason)==(action,reason)
+    if action=='BUY':
+        assert plan.ticker=='SSO' and plan.entry>0

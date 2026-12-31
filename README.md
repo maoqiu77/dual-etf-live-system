@@ -69,7 +69,7 @@ SPY、QQQ **独立判断**。把当天最低价看作 0、最高价看作 1：`I
 2. 打开本项目目录（不要在上层研究目录操作）。从其他位置克隆请自行调整第一行：
 
 ```bash
-cd '/Users/yaochengzhi/Documents/股票策略回测/dual-etf-live-system'
+cd dual-etf-live-system
 uv python install 3.12
 uv sync --frozen
 uv run pytest -v
@@ -147,3 +147,7 @@ git push -u origin main
 - A 在 SHY、GLD、TLT 中筛选趋势和跑赢现金者，前二按波动预算分配。**冻结源码的 10 日计数是先检查后递增**：进入日重平衡，随后 10 个交易日保持，第 11 个交易日再检查；倒计时按这一实现，不擅自改成相隔 10 日。今日合格不等于今日入选。B 进场锁定规模，信号日计 0，下一开盘第 1 日；满 4 日收盘发退出信号，再下一开盘执行。可提前退出，退出 B 不一定清空合并 SPY。
 - 行情来自 yfinance，默认回看 1500 自然日，至少 300 交易日。16 ETF 与 VIX、VIX3M、IRX；ETF 复权高低开共用 Adj Close / Close，下单只用 Close。IRX 滞后一天、负值截零再转日率。宏观序列最多向前沿用 3 日，但 SPY、QQQ、VIX 必须有目标日原始有效收盘；按 NYSE 实际收盘加 15 分钟确认。失败默认首次加 3 次重试，间隔 2、4、8 秒。黄色卡片时不下单，核对 Yahoo、日历与券商；不要通过降低预热或改日期绕过告警。退出码 0 表示成功或静默，1 表示行情或发送失败，2 表示参数/配置问题。
 - 本地逐位验收：在同级保留 `etf-swing-research` 和 `drawdown-regime-research` 及已获授权的 `data/holdout`、`data/sealed_holdout` 完整历史，执行 `uv run pytest -vs tests/test_parity_with_research.py`。测试只读缓存且禁止写回字节码；不下载或修改研究数据。检验 2024-01-01 至 2026-12-11 的 740 个交易日，比较同输入下收盘**目标权重**的 float64 位模式，不是实际成交、收益率或持仓市值比例。独立克隆无同级仓库时外部对照会标为跳过，不构成通过验收；云端运行信号无需研究库。行情事后修订、起始历史不同、整股取整及真实滑点都可能造成实盘与历史差别，历史一致不保证未来收益。
+
+## 开源许可
+
+本项目采用 [MIT 许可证](LICENSE)。

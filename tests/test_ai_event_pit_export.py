@@ -251,3 +251,22 @@ def test_ai_research_caches_public_text_hypotheses_without_market_inputs(tmp_pat
     assert pit.run_ai_text_research(*args,proxy_events=events)['llm_calls']==0
     llm.assert_called_once()
     assert public not in (tmp_path/'ai_decisions.jsonl').read_text()
+
+
+def test_new_research_cache_reanalyzes_old_version_and_records_reason(tmp_path,monkeypatch):
+    from dual_etf_live.ai_event.config import AiEventSecrets
+    from dual_etf_live.ai_event.models import EventAnalysis
+
+    _,source,_=replay_fixture()
+    cache=tmp_path/'ai_decisions.jsonl'
+    old=dict(version=1,id=source.id,published_at=source.published_at.isoformat(),provenance=source.provenance,
+             stance='WATCH',status='ANALYZED')
+    cache.write_text(json.dumps(old)+'\n')
+    monkeypatch.setattr(pit,'retrieve_primary_text',Mock(return_value='Original official text in this fixture.'))
+    analyze=Mock(return_value=EventAnalysis('指引未变', 'WATCH', .86, (), (), ('缺乏催化','风险二','风险三'), 'test'))
+    monkeypatch.setattr(pit,'analyze_event',analyze)
+    rows,calls,halt=pit._analysis_rows([source],'.env',AiEventSecrets(),cache,True,1)
+    analyze.assert_called_once()
+    assert calls==1 and halt is None and pit._AI_CACHE_VERSION==2
+    assert rows[0]['summary']=='指引未变' and rows[0]['risks']==['缺乏催化','风险二']
+    assert json.loads(cache.read_text())==rows[0]

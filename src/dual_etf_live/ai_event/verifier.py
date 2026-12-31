@@ -36,21 +36,59 @@ def validate_safe_public_https_url(url, *, hosts, resolver=socket.getaddrinfo):
 
 
 class VisibleText(HTMLParser):
+    _SKIP = frozenset(('script','style','noscript','svg','template','nav','footer','aside','form'))
+    _VOID = frozenset(('area','base','br','col','embed','hr','img','input','link','meta','param','source','track','wbr'))
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.parts, self.hidden = [], []
+        self.parts, self.article_parts, self.content_parts = [], [], []
+        self.stack = []
+        self.hidden_depth = self.article_depth = self.content_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        if tag in ('script','style','noscript','svg','template'):
-            self.hidden.append(tag)
+        if tag in self._VOID:
+            return
+        attrs=dict(attrs)
+        ignored=tag in self._SKIP or (tag=='header' and not self.article_depth)
+        name=(attrs.get('id') or '').lower()
+        visible=not (ignored or self.hidden_depth)
+        article=visible and (tag in ('main','article') or (attrs.get('role') or '').lower()=='main'
+                            or name in ('article','main-content'))
+        content=visible and name=='content'
+        self.stack.append((tag,ignored,article,content))
+        self.hidden_depth+=ignored
+        self.article_depth+=article
+        self.content_depth+=content
 
     def handle_endtag(self, tag):
-        if self.hidden and self.hidden[-1]==tag:
-            self.hidden.pop()
+        for i in range(len(self.stack)-1,-1,-1):
+            if self.stack[i][0]!=tag:
+                continue
+            # HTML may omit some nested end tags. Unwind to the matching container.
+            for _,ignored,article,content in self.stack[i:]:
+                self.hidden_depth-=ignored
+                self.article_depth-=article
+                self.content_depth-=content
+            del self.stack[i:]
+            break
 
     def handle_data(self,data):
-        if not self.hidden and data.strip():
-            self.parts.append(data.strip())
+        if not self.hidden_depth and (text:=' '.join(data.split())):
+            self.parts.append(text)
+            if self.article_depth:
+                self.article_parts.append(text)
+            if self.content_depth:
+                self.content_parts.append(text)
+
+    def full_text(self):
+        return ' '.join(self.parts)
+
+    def extracted_text(self):
+        for parts in (self.article_parts,self.content_parts):
+            text=' '.join(parts)
+            if len(text)>=200:
+                return text
+        return self.full_text()
 
 
 _SEC_INDEX = re.compile(r'(?P<folder>/Archives/edgar/data/\d{1,10}/(?P<dir>\d{18})/)(?P<accession>\d{10}-\d{2}-\d{6})-index\.html?',re.I)
@@ -134,11 +172,11 @@ def _filing_documents(html, index):
 def _visible_text(body,headers):
     content=headers.get('Content-Type','').casefold()
     if 'html' not in content and 'text/plain' not in content:
-        return '', ''
+        return '', '', ''
     document=body.decode('utf-8',errors='replace')
     parser=VisibleText()
     parser.feed(document)
-    return ' '.join(parser.parts), document
+    return parser.extracted_text(), document, parser.full_text()
 
 
 def retrieve_primary_text(source, origin, url, title, *, sec_user_agent='', sec_limiter=None):
@@ -160,11 +198,11 @@ def retrieve_primary_text(source, origin, url, title, *, sec_user_agent='', sec_
         sec_limiter.acquire()
     headers={'User-Agent':sec_user_agent if is_sec else 'DualEtfEventMonitor/1.0'}
     _, meta, body=get_body(safe,limit=262144,headers=headers)
-    text, document=_visible_text(body,meta)
+    text, document, full_text=_visible_text(body,meta)
     if len(text)<80:
         return None
     terms={word for word in normalize_title(title).split() if len(word)>3}
-    if title and (not terms or len(terms & set(normalize_title(text[:20000]).split()))<min(3,len(terms))):
+    if title and (not terms or len(terms & set(normalize_title(full_text[:20000]).split()))<min(3,len(terms))):
         return None
     if not is_sec or not (index:=_SEC_INDEX.fullmatch(urlsplit(safe).path)):
         return text[:6500]
@@ -182,7 +220,7 @@ def retrieve_primary_text(source, origin, url, title, *, sec_user_agent='', sec_
             if exc.code not in ('HTTP_404','RESPONSE_LIMIT'):
                 raise
             continue
-        contents,_=_visible_text(file_body,file_meta)
+        contents,_,_=_visible_text(file_body,file_meta)
         if len(contents)>=80:
             parts.append(f'{label}: {contents[:cap]}')
     return '\n\n'.join(parts)[:6500] if len(parts)>1 else None

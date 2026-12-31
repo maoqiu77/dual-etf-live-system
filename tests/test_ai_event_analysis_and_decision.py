@@ -180,3 +180,35 @@ def test_edgar_index_reads_only_bounded_same_accession_documents(monkeypatch):
     assert [c.kwargs['limit'] for c in mock.call_args_list]==[262144,1_048_576,1_048_576]
     assert all('max_redirects' not in c.kwargs for c in mock.call_args_list)
     assert limiter.acquire.call_count==3
+
+
+@pytest.mark.parametrize('source,origin,url,markup,opening',[
+    ('fed','federalreserve.gov','https://www.federalreserve.gov/newsevents/pressreleases/test.htm',
+     '<div id="content"><h1>Distinctive Test Document</h1>GLOBAL MENU<div id="article"><p>{body}</p><aside>MENU AGAIN</aside></div></div>',
+     'Statement on the target range'),
+    ('bea','bea.gov','https://www.bea.gov/news/test',
+     '<h1>Distinctive Test Document</h1><article><header>BEA release</header><p>{body}</p><form>MENU AGAIN</form></article>',
+     'BEA release Personal Consumption Expenditures'),
+])
+def test_official_body_beats_navigation_without_losing_external_title(monkeypatch,source,origin,url,markup,opening):
+    from dual_etf_live.ai_event import verifier
+    body=opening.removeprefix('BEA release ')+' '+('The approved public release includes data and a clear denominator. '*8)
+    clutter='<header><nav><div>'+('NAVIGATION MENU '*500)+'</div></nav></header>'
+    html='<html><body>'+clutter+markup.format(body=body)+'<footer>FOOTER MENU</footer></body></html>'
+    monkeypatch.setattr(verifier,'validate_safe_public_https_url',lambda u,*,hosts:u)
+    monkeypatch.setattr(verifier,'get_body',Mock(return_value=(200,{'Content-Type':'text/html'},html.encode())))
+    result=verifier.retrieve_primary_text(source,origin,url,'Distinctive Test Document')
+    assert result.startswith(opening)
+    assert 'Distinctive Test Document' not in result and 'MENU' not in result
+
+
+def test_visible_text_secondary_container_and_table_fallback():
+    from dual_etf_live.ai_event.verifier import VisibleText
+    parser=VisibleText()
+    parser.feed('<header>hide<nav>nested</nav></header><table><tr><td>SEC filing text<br>quarterly results</td></tr></table>')
+    assert parser.full_text()==parser.extracted_text()=='SEC filing text quarterly results'
+    parser=VisibleText()
+    core='Official release begins here. '*12
+    parser.feed('<div>outer text</div><div id="content"><nav>hidden</nav><p>'+core+'</p></div><div>outside</div>')
+    assert parser.extracted_text()==core.strip()
+    assert 'outer text' in parser.full_text()

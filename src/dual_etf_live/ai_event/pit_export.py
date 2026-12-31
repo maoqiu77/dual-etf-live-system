@@ -303,7 +303,7 @@ def export_pit(client, sec_user_agent, start, end, output, cfg, *, min_move_pct=
 
 _AI_DATASET = 'OFFLINE_AI_TEXT_HYPOTHESIS_REPLAY'
 _AI_ORIGINAL_LIMITER = TokenBucketRateLimiter(2)
-_AI_CACHE_VERSION = 1
+_AI_CACHE_VERSION = 2
 
 
 def load_catalysts(path):
@@ -366,6 +366,7 @@ def _analysis_rows(catalysts, env_path, secrets, target, reuse_cache, max_calls)
             analysis=analyze_event(cluster,bundle,env_path,research_secrets)
             row.update(verified=True,text_len=len(text),stance=analysis.stance,confidence=analysis.confidence,
                        assets=[asdict(a) for a in analysis.assets],model=analysis.model,
+                       summary=analysis.summary,risks=list(analysis.risks[:2]),
                        status=analysis.summary if analysis.summary in ('MODEL_UNAVAILABLE','AI_NOT_CONFIGURED','MODEL_OUTPUT_REJECTED')
                        else 'ANALYZED')
             if row['status']=='ANALYZED':

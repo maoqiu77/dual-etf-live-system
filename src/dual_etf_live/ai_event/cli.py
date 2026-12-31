@@ -1,6 +1,7 @@
 """Independent worker CLI; default paper, no network for status or demo replay."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import math
 import json
 from pathlib import Path
 import sys
@@ -36,17 +37,25 @@ def main(argv=None):
     parser.add_argument('--no-notify',action='store_true')
     parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
     action=parser.add_mutually_exclusive_group(required=True)
-    for name in ('once','daemon','check-exits','verify-broker','backtest','status'):
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit'):
         action.add_argument('--'+name,action='store_true')
     parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
     parser.add_argument('--bars',type=Path,help='PIT 行情 JSONL')
     parser.add_argument('--recorded',action='store_true',help='从 SQLite 读已记录的 BUY 决策')
     parser.add_argument('--event-id',help='使用已记录的计划做预检；不会认证生产保护能力')
+    parser.add_argument('--days',type=int,default=60,help='时点回放导出区间，最多 60 个日历日')
+    parser.add_argument('--out-dir',type=Path,help='时点回放私有数据目录，默认 state-dir/pit_replay')
+    parser.add_argument('--min-move-pct',type=float,default=.15,help='方向代理的最小初始价格变化百分比')
+    parser.add_argument('--run-sweep',action='store_true',help='导出后在同目录写入参数敏感性报告')
     args=parser.parse_args(argv)
     if (args.events or args.bars or args.recorded) and (not args.backtest or not args.bars or (bool(args.events)==args.recorded)):
         parser.error('PIT 回放需 --backtest --bars 并二选一 --events 或 --recorded')
     if args.verify_broker and not args.event_id:
         parser.error('--verify-broker 需要 --event-id')
+    if args.export_pit and (not 1 <= args.days <= 60 or not math.isfinite(args.min_move_pct) or not 0 <= args.min_move_pct <= 100):
+        parser.error('回放区间须为 1–60 日，最小涨跌幅须在 0–100 之间')
+    if (args.out_dir or args.run_sweep or args.days!=60 or args.min_move_pct!=.15) and not args.export_pit:
+        parser.error('导出参数需要 --export-pit')
     now=datetime.now(timezone.utc)
     db=Path(args.state_dir)/'ai_event.db'
     try:
@@ -62,6 +71,24 @@ def main(argv=None):
                        last_config_sync=metrics['last_config_sync']))
             return 0
         dual=load_config(args.dual_config,env_path=args.env)
+        if args.export_pit:
+            from .pit_export import export_pit
+
+            if args.offline:
+                print('BROKER_CLIENT_REQUIRED',file=sys.stderr)
+                return 1
+            try:
+                client=create_readonly_client(load_schwab_config(args.env),auth_mode='existing')
+            except (SchwabReadOnlyError,ValueError,OSError):
+                print('BROKER_CLIENT_REQUIRED',file=sys.stderr)
+                return 1
+            out=args.out_dir or Path(args.state_dir)/'pit_replay'
+            manifest=export_pit(client,load_ai_event_secrets(args.env).sec_edgar_user_agent,
+                now-timedelta(days=args.days),now,out,cfg,min_move_pct=args.min_move_pct,
+                forbidden=get_forbidden_dual_etf_tickers(dual),run_sweep=args.run_sweep)
+            summary={k:manifest[k] for k in ('dataset','official_events_by_source','replay_events','skipped')}
+            _show(summary)
+            return 0
         store=AiEventStore(db)
         if args.backtest:
             if args.bars:

@@ -1325,11 +1325,13 @@ rect:not(.track) {fill:currentColor}
     stats('ai-stats',[
       ['独立预算',usd(d.budget_usd),`持仓上限 ${d.max_positions} · 日入场上限 ${d.max_daily_trades}`],
       ['日亏损上限',usd(d.max_daily_loss_usd),d.flags.execution_frozen ? '已冻结入场，需对账' : '只限制新入场'],
-      ['采集 p95',ms(d.latency.ingest_ms?.p95),`采集 p50 ${ms(d.latency.ingest_ms?.p50)}`],
+      ['实时采集 p95',ms(d.latency.ingest_ms?.p95),d.latency.ingest_ms ?
+        `实时 p50 ${ms(d.latency.ingest_ms.p50)} · n=${d.latency.ingest_ms.n}` :
+        `等待实时增量样本${d.latency.backlog_count ? ` · 已排除 ${d.latency.backlog_count} 条冷启动/积压分析` : ''}`],
       ['分析 p95',ms(d.latency.analysis_ms?.p95),`端到端 p95 ${ms(d.latency.end_to_end_ms?.p95)}`],
       ['模拟进度',`${d.paper_observation_days} / ${d.settings.min_paper_days_before_live} 个观测日`,`平仓 ${d.paper_closed_trades} / ${d.settings.min_paper_trades_before_live} 笔 · ${d.settings.trading_day_only ? `开盘前 ${d.settings.preopen_minutes} 分钟起` : '全天监测'}`]
     ]);
-    tags('ai-sources',d.sources.map(s=>`${s.source} · ${s.last_error || (s.last_ok ? timeLabel(s.last_ok) : '未收到')} · ${s.seen ?? 0} 条 · p95 ${ms(s.p95_ingest_ms)}`));
+    tags('ai-sources',d.sources.map(s=>`${s.source} · ${s.last_error || (s.last_ok ? timeLabel(s.last_ok) : '未收到')} · 累计 ${s.seen ?? 0}（实时 ${s.realtime_seen ?? 0}）· 实时 p95 ${ms(s.p95_ingest_ms)}`));
     renderAiEvents();
     table('ai-analysis',['事实与证据','影响链','多空底层','风险与定价假设'],d.analyses.map(x=>[
       pair(x.analysis.summary,x.verification.reason + ' · ' + x.verification.evidence.map(e=>e.origin).join('、'),'name'),

@@ -16,7 +16,7 @@ PRIMARY = {
     'fed': ('federalreserve.gov', ('www.federalreserve.gov',), ('/newsevents/', '/monetarypolicy/')),
     'bls': ('bls.gov', ('www.bls.gov',), ('/news.release/',)),
     'bea': ('bea.gov', ('www.bea.gov',), ('/news/',)),
-    'white-house': ('whitehouse.gov', ('www.whitehouse.gov',), ('/presidential-actions/', '/fact-sheets/', '/briefings-statements/')),
+    'white-house': ('whitehouse.gov', ('www.whitehouse.gov',), ('/presidential-actions/', '/fact-sheets/', '/briefings-statements/', '/releases/')),
     'fda-drugs': ('fda.gov', ('www.fda.gov',), ('/drugs/', '/news-events/press-announcements/')),
     'sec-8k': ('sec.gov', ('www.sec.gov',), ('/Archives/edgar/data/',)),
 }

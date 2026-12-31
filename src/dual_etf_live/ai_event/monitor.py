@@ -166,9 +166,12 @@ class EventTradingOrchestrator:
             why=('WAIT_FOR_RTH' if result.stance!='WATCH' and not rth(now) else
                   'MARKET_DATA_NOT_CONFIGURED' if not self.market and result.stance!='WATCH' else 'ANALYSIS_WATCH')
             p=TradePlan(cluster.id,now,reason=why)
-        publication=min(e.published_at for e,_ in fresh)
+        realtime_fresh=[(e,ms) for e,ms in fresh if e.ingest_kind not in ('bootstrap','backlog')]
+        sample_fresh=realtime_fresh or fresh
+        publication=min(e.published_at for e,_ in sample_fresh)
         elapsed=round(max(0,(clock()-publication).total_seconds())*1000)
-        latency=LatencyMetrics(min(ms for _,ms in fresh),round((after_verify-started)*1000),round((after_ai-after_verify)*1000),elapsed)
+        latency=LatencyMetrics(min(ms for _,ms in sample_fresh),round((after_verify-started)*1000),
+                               round((after_ai-after_verify)*1000),elapsed,backlog=not realtime_fresh)
         self.store.save_decision(cluster,verified,result,p,latency,state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
         self._dispatch(p,clock())
         return p
@@ -257,7 +260,7 @@ class EventTradingOrchestrator:
         for source in self.registry.sources:
             if isinstance(source,AlpacaNewsStreamSource):
                 def push(e):
-                    n=self.registry.persist('alpaca-ws',(e,),{},utcnow())
+                    n=self.registry.persist('alpaca-ws',(e,),{},utcnow(),realtime_stream=True)
                     if n:
                         self.wake.set()
                 def stream_health(value):

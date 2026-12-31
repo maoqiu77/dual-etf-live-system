@@ -84,7 +84,7 @@ def score_event_importance(event):
     score = _TIERS.get(event.tier,0) + (30 if kind != 'other' else 0) + (20 if subjects else 0)
     if _NOISE.search(event.title):
         score -= 75
-    if event.tier == 'media' or (event.tier == 'sec' and kind == 'other'):
+    if event.tier == 'media' or (event.tier == 'sec' and (kind == 'other' or not subjects)):
         score = min(score, 49)
     return max(0, min(score,100)), kind, subjects
 
@@ -100,12 +100,13 @@ def cluster_from_dict(d):
                            'evidence':tuple(event_from_dict(e) for e in d['evidence'])})
 
 
-def ingest(db, events, now, cfg):
+def ingest(db, events, now, cfg, *, return_new=False):
     """Run in the caller's transaction, including cursor advancement."""
     rows = list(db.execute('SELECT state,payload FROM event_clusters WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 750',
                            (stamp(now-timedelta(hours=6)),)))
     clusters = [replace(cluster_from_dict(json.loads(raw)), state=state) for state,raw in rows]
     accepted = 0
+    inserted = []
     for event in events:
         title = normalize_title(event.title)
         if not title:
@@ -158,4 +159,6 @@ def ingest(db, events, now, cfg):
         clusters.append(cluster)
         db.execute('INSERT INTO raw_events VALUES (?,?,?,?)', (digest,cluster.id,stamp(event.received_at),dump(event)))
         db.execute('INSERT OR REPLACE INTO event_clusters VALUES (?,?,?,?)', (cluster.id,stamp(cluster.first_seen),cluster.state,dump(cluster)))
-    return accepted
+        if return_new:
+            inserted.append(event)
+    return (accepted, inserted) if return_new else accepted

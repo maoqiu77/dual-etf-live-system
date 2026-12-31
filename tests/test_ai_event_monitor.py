@@ -1,6 +1,6 @@
 from datetime import datetime,timedelta,timezone
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -25,6 +25,7 @@ def test_feed_dedup_and_revision(tmp_path):
     registry=SourceRegistry((),db,CFG.filter)
     first=event()
     assert registry.persist('bls',(first,),{'etag':'e1'},NOW)==1
+    assert db.cursor('bls')['p95_ingest_ms'] is None
     assert registry.persist('bls',(first,),{'etag':'e1'},NOW)==0
     copy=event(source='cnbc',origin='cnbc',tier='media',external_id='B',title='BREAKING: Consumer Price Index: CPI rises 0.2%',
                url='https://www.cnbc.com/example?utm_content=test')
@@ -34,6 +35,7 @@ def test_feed_dedup_and_revision(tmp_path):
     assert len(db.pending())==2 and any(c['parent_id'] for c in db.pending())
     assert db.path.stat().st_mode & 0o777==0o600
     assert (db.cursor('bls')['etag'], db.cursor('bls')['p95_ingest_ms'])==('e1',20000)
+    assert db.cursor('bls')['latency_sample']==[20000]  # Only the newly inserted correction.
 
 
 def test_fuzzy_merge_same_material_claim(tmp_path):
@@ -243,3 +245,135 @@ def test_runtime_does_not_follow_override_symlink(tmp_path):
         with pytest.raises(ValueError):
             fn()
     assert base.read_text()=='mode: paper\n'
+
+
+def mock_feed_reply(code, *, location=None, body=b''):
+    reply=Mock(status_code=code,headers={'Location':location} if location else {})
+    reply.iter_content.side_effect=lambda n: (body[i:i+n] for i in range(0,len(body),n))
+    manager=MagicMock()
+    manager.__enter__.return_value=reply
+    return manager
+
+
+def test_redirects_default_off_and_bounded_same_host():
+    from dual_etf_live.ai_event.sources import get_body
+    url='https://www.prnewswire.com/rss/news-releases-list.rss/'
+    redirects=[mock_feed_reply(301,location=url.rstrip('/')),mock_feed_reply(200,body=b'<rss/>')]
+    client=Mock()
+    client.get.side_effect=redirects
+    assert get_body(url,session=client,max_redirects=2,params={'a':1})==(200,{},b'<rss/>')
+    assert client.get.call_args.args==(url.rstrip('/'),)
+    assert client.get.call_args.kwargs['params'] is None
+    assert all(call.kwargs['allow_redirects'] is False for call in client.get.call_args_list)
+    client.reset_mock(side_effect=True)
+    client.get.return_value=redirects[0]
+    with pytest.raises(SourceError,match='^HTTP_301$'):
+        get_body(url,session=client)
+    client.get.assert_called_once()
+
+
+@pytest.mark.parametrize('locations',[
+    ('https://other.example/feed',), ('http://example.com/feed',), ('/a',),
+    ('/b','/a'), ('/b','/c','/d'), ('https://user@example.com/feed',),
+    ('https://example.com:8443/feed',), ('/b\tfoo',),
+])
+def test_unsafe_or_excess_feed_redirects(locations):
+    from dual_etf_live.ai_event.sources import get_body
+    client=Mock()
+    client.get.side_effect=[mock_feed_reply(302,location=loc) for loc in locations]
+    with pytest.raises(SourceError,match='^HTTP_302$'):
+        get_body('https://example.com/a',session=client,max_redirects=2)
+    assert client.get.call_count==len(locations)
+
+
+def test_fda_access_block_stops_polling(tmp_path,monkeypatch):
+    from dual_etf_live.ai_event import sources
+    from dual_etf_live.ai_event.config import AiEventSecrets
+    fda=next(f for f in sources.configured_sources(AiEventSecrets()) if f.name=='fda-drugs')
+    req=Mock(return_value=mock_feed_reply(302,location='/apology_objects/abuse-detection-apology.html'))
+    monkeypatch.setattr(sources.requests,'get',req)
+    db=AiEventStore(tmp_path/'events.db')
+    registry=SourceRegistry((fda,),db,CFG.filter)
+    assert registry.collect(NOW,'ACTIVE',20)==0
+    assert db.cursor(fda.name)['last_error']=='ACCESS_BLOCKED_HTTP_302'
+    assert registry.collect(NOW+timedelta(minutes=30),'ACTIVE',20)==0
+    req.assert_called_once()
+
+
+def test_white_house_accepts_larger_feed_and_releases(monkeypatch):
+    from dual_etf_live.ai_event import sources, verifier
+    from dual_etf_live.ai_event.config import AiEventSecrets
+    feed=next(f for f in sources.configured_sources(AiEventSecrets()) if f.name=='white-house')
+    assert feed.max_bytes==2_097_152
+    xml=(b'<rss xmlns:content="urn:test"><channel><item><title>New tariff</title>'
+         b'<link>https://www.whitehouse.gov/releases/new-tariff/</link><description>Summary</description>'
+         b'<content:encoded>'+b'x'*600_000+b'</content:encoded></item></channel></rss>')
+    req=Mock(side_effect=lambda *a,**k: mock_feed_reply(200,body=xml))
+    monkeypatch.setattr(sources.requests,'get',req)
+    with pytest.raises(SourceError,match='^RESPONSE_LIMIT$'):
+        sources.get_body(feed.url)
+    (item,),_=feed.read({},NOW)
+    assert item.excerpt=='Summary'
+    monkeypatch.setattr(verifier,'validate_safe_public_https_url',lambda url,**kwargs:url)
+    page=Mock(return_value=(200,{'Content-Type':'text/html'},b'<p>New tariff is published. '+b'This is a test of the approved official releases path. '*3+b'</p>'))
+    monkeypatch.setattr(verifier,'get_body',page)
+    assert verifier._retrieve(item,'',None)
+    assert 'max_redirects' not in page.call_args.kwargs
+
+
+def test_latency_only_counts_unique_steady_state_messages(tmp_path):
+    db=AiEventStore(tmp_path/'events.db')
+    registry=SourceRegistry((),db,CFG.filter)
+    name='sec-8k'
+    old=event(source=name,external_id='old',published_at=NOW.replace(year=2013))
+    assert registry.persist(name,[old],{},NOW)==1
+    c=db.cursor(name)
+    assert (c['bootstrap_seen'],c['seen'],c['latency_sample'],c['p50_ingest_ms'],c['p95_ingest_ms'])==(1,1,[],None,None)
+    t=NOW+timedelta(minutes=1)
+    assert registry.persist(name,[replace(old,received_at=t)],{},t)==0
+    assert db.cursor(name)['latency_sample']==[]
+    recent=event(source=name,external_id='recent',received_at=t,published_at=t-timedelta(seconds=32))
+    assert registry.persist(name,[recent],{},t)==1
+    assert registry.persist(name,[replace(recent,received_at=t+timedelta(minutes=1))],{},t+timedelta(minutes=1))==0
+    t+=timedelta(hours=12)
+    catchup=event(source=name,external_id='gap',received_at=t,published_at=t-timedelta(minutes=30))
+    assert registry.persist(name,[catchup],{},t)==1
+    historical=event(source=name,external_id='late-old',received_at=t,published_at=t-timedelta(hours=1))
+    assert registry.persist(name,[historical],{},t)==1
+    c=db.cursor(name)
+    assert (c['seen'],c['bootstrap_seen'],c['backlog_seen'],c['realtime_seen'])==(4,1,2,1)
+    assert c['latency_sample']==[32_000] and c['p50_ingest_ms']==c['p95_ingest_ms']==32_000
+
+
+def test_dashboard_keeps_processing_times_but_excludes_backlog_ingest(tmp_path,monkeypatch):
+    from dual_etf_live.ai_event import monitor
+    from dual_etf_live.ai_event.analyzer import watch
+    from dual_etf_live.ai_event.config import AiEventSecrets
+    from dual_etf_live.ai_event.models import VerificationBundle
+    db=AiEventStore(tmp_path/'events.db')
+    registry=SourceRegistry((),db,CFG.filter)
+    worker=monitor.EventTradingOrchestrator(db,CFG,AiEventSecrets(),registry,None)
+    monkeypatch.setattr(monitor,'verify_event',Mock(return_value=VerificationBundle((),.9,True,'primary')))
+    monkeypatch.setattr(monitor,'analyze_event',Mock(return_value=watch('NO_EDGE')))
+    registry.persist('bls',[event()],{},NOW)
+    assert len(worker.analyze_pending(lambda:NOW))==1
+    metrics=db.dashboard(NOW)['latency']
+    assert metrics['backlog_count']==1 and metrics['ingest_ms'] is None and metrics['end_to_end_ms'] is None
+    assert metrics['verification_ms']['n']==metrics['analysis_ms']['n']==1
+    t=NOW+timedelta(minutes=1)
+    recent=event(external_id='new',title='Employment Situation: unemployment rate at 4.5%',
+                 received_at=t,published_at=t-timedelta(seconds=32))
+    registry.persist('bls',[recent],{},t)
+    assert len(worker.analyze_pending(lambda:t))==1
+    metrics=db.dashboard(t)['latency']
+    assert metrics['ingest_ms']==metrics['end_to_end_ms']=={'n':1,'p50':32_000,'p95':32_000}
+    assert metrics['verification_ms']['n']==metrics['analysis_ms']['n']==2
+
+
+def test_sec_out_of_universe_scoring_leaves_official_policy_unchanged():
+    unknown=event(source='sec-8k',tier='sec',title='8-K - Example REIT',excerpt='Item 1.01')
+    assert score_event_importance(unknown)==(49,'corporate',())
+    score,_,subjects=score_event_importance(replace(unknown,title='8-K - NVIDIA CORP',symbols=('NVDA',)))
+    assert score>=55 and subjects==('NVDA',)
+    policy=event(source='white-house',tier='official',title='Executive order regarding tariffs')
+    assert score_event_importance(policy)==(65,'policy',())

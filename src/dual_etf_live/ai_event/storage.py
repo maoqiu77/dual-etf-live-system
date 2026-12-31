@@ -135,9 +135,10 @@ class AiEventStore:
                 item['evidence'] = [{k: e[k] for k in ('source', 'origin', 'published_at', 'received_at')} for e in item['evidence']]
                 events.append(item)
             analyses = self._payloads(db, 'SELECT payload FROM event_analyses ORDER BY at DESC LIMIT 50')
-            latency = {}
+            latency = {'backlog_count':sum(bool(a['latency'].get('backlog')) for a in analyses)}
             for key in ('ingest_ms', 'verification_ms', 'analysis_ms', 'end_to_end_ms'):
-                values = sorted(a['latency'][key] for a in analyses if a['latency'].get(key) is not None)
+                values = sorted(a['latency'][key] for a in analyses if a['latency'].get(key) is not None
+                                and (key not in ('ingest_ms','end_to_end_ms') or not a['latency'].get('backlog')))
                 latency[key] = dict(n=len(values), p50=values[math.ceil(.5*len(values))-1], p95=values[math.ceil(.95*len(values))-1]) if values else None
             for a in analyses:
                 a.pop('market', None)
@@ -155,7 +156,8 @@ class AiEventStore:
                 plans=self._payloads(db, 'SELECT payload FROM trade_plans ORDER BY at DESC LIMIT 50'),
                 positions=positions,
                 reviews=self._payloads(db, 'SELECT payload FROM trade_reviews ORDER BY at DESC LIMIT 50'),
-                sources=[dict(source=k, **{x: v for x,v in json.loads(p).items() if x in ('last_ok','last_error','seen','last_latency_ms','p50_ingest_ms','p95_ingest_ms')})
+                sources=[dict(source=k, **{x: v for x,v in json.loads(p).items() if x in ('last_ok','last_error','seen','last_latency_ms','p50_ingest_ms','p95_ingest_ms',
+                                                                                      'bootstrap_seen','backlog_seen','realtime_seen','primed_at')})
                          for k,p in db.execute('SELECT id,payload FROM source_cursors ORDER BY id')],
                 latest_backtest=next(iter(self._payloads(db, 'SELECT payload FROM backtest_runs ORDER BY id DESC LIMIT 1')), None),
                 flags={k: bool(json.loads(v)) for k,v in db.execute("SELECT id,payload FROM system_flags WHERE id IN ('execution_frozen', 'broker_capability_verified')")})

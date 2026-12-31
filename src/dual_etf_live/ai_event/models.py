@@ -31,6 +31,7 @@ class RawEvent(Record):
     symbols: tuple[str, ...] = ()
     updated_at: datetime | None = None
     version: str = ''
+    ingest_kind: str = ''
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class LatencyMetrics(Record):
     verification_ms: int | None = None
     analysis_ms: int | None = None
     end_to_end_ms: int | None = None
+    backlog: bool = False
 
 
 @dataclass(frozen=True)

@@ -9,6 +9,7 @@ import re
 import ssl
 import time
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
@@ -16,6 +17,11 @@ from .dedup_filter import ingest, validate_event_freshness
 from .etf_universe import CIK_TO_TICKER
 from .models import RawEvent, utcstamp
 from .storage import dump, stamp
+
+
+_BLOCKED_REDIRECT = re.compile(r'(?:abuse[-_]?detection|apology|captcha|access[-_]?denied|bot[-_]?check|blocked)', re.I)
+_STEADY_STATE_GAP = timedelta(minutes=10)
+_INCREMENTAL_GRACE = timedelta(minutes=10)
 
 
 class SourceError(Exception):
@@ -87,30 +93,56 @@ def parse_rss_or_atom(xml_text):
     return result
 
 
-def get_body(url, *, headers=None, params=None, session=None, limit=524288):
-    deadline = time.monotonic()+8
-    with (session or requests).get(url, headers=headers, params=params, timeout=(3,4),
-                                   allow_redirects=False, stream=True) as response:
-        code = response.status_code
-        if response.headers.get('cf-mitigated','').casefold() == 'challenge' or code in (401,403):
-            raise SourceError(f'ACCESS_BLOCKED_HTTP_{code}')
-        retry = response.headers.get('Retry-After','')
-        no_retry = 0
-        if code in (403,429,503):
-            if retry.isdecimal() and len(retry)<=8:
-                no_retry = int(retry)
-            elif retry and (dt:=parse_time(retry)):
-                no_retry = math.ceil((dt-datetime.now(timezone.utc)).total_seconds())
-            no_retry = max(120,no_retry)
-        if code not in (200,304):
-            raise SourceError(f'HTTP_{code}',no_retry)
-        body = bytearray()
-        if code == 200:
-            for chunk in response.iter_content(16384):
-                body.extend(chunk)
-                if len(body)>limit or time.monotonic()>deadline:
-                    raise SourceError('RESPONSE_LIMIT')
-        return code, response.headers, bytes(body)
+def get_body(url, *, headers=None, params=None, session=None, limit=524288, max_redirects=0):
+    deadline = time.monotonic() + 12
+    current, seen, redirects = url, {url}, 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SourceError('RESPONSE_LIMIT')
+        with (session or requests).get(current, headers=headers, params=params if not redirects else None,
+                                       timeout=(min(3,remaining),min(8,remaining)), allow_redirects=False,
+                                       stream=True) as response:
+            code = response.status_code
+            if response.headers.get('cf-mitigated','').casefold() == 'challenge' or code in (401,403):
+                raise SourceError(f'ACCESS_BLOCKED_HTTP_{code}')
+            location = response.headers.get('Location')
+            if code in (301,302,303,307,308) and location:
+                try:
+                    target = urljoin(current, location.strip())
+                    cur, nxt = urlsplit(current), urlsplit(target)
+                    if _BLOCKED_REDIRECT.search(unquote(nxt.path)) or _BLOCKED_REDIRECT.search(unquote(nxt.query)):
+                        raise SourceError(f'ACCESS_BLOCKED_HTTP_{code}')
+                    safe = (nxt.scheme == 'https' and nxt.hostname and nxt.hostname == cur.hostname
+                            and nxt.username is None and nxt.password is None and nxt.port in (None,443)
+                            and '\\' not in location and not any(ord(c)<=32 or ord(c)==127 for c in location))
+                except ValueError:
+                    safe = False
+                if safe and redirects < max_redirects and target not in seen and time.monotonic()<deadline:
+                    seen.add(target)
+                    current = target
+                    redirects += 1
+                    continue
+                raise SourceError(f'HTTP_{code}')
+            retry = response.headers.get('Retry-After','')
+            no_retry = 0
+            if code in (429,503):
+                if retry.isdecimal() and len(retry)<=8:
+                    no_retry = int(retry)
+                elif retry and (dt:=parse_time(retry)):
+                    no_retry = math.ceil((dt-datetime.now(timezone.utc)).total_seconds())
+                no_retry = max(120,no_retry)
+            if code not in (200,304):
+                raise SourceError(f'HTTP_{code}',no_retry)
+            if time.monotonic()>deadline:
+                raise SourceError('RESPONSE_LIMIT')
+            body = bytearray()
+            if code == 200:
+                for chunk in response.iter_content(16384):
+                    body.extend(chunk)
+                    if len(body)>limit or time.monotonic()>deadline:
+                        raise SourceError('RESPONSE_LIMIT')
+            return code, response.headers, bytes(body)
 
 
 @dataclass(frozen=True)
@@ -122,13 +154,14 @@ class Feed:
     minimum_seconds: int = 20
     schedule_group: str = ''
     user_agent: str = ''
+    max_bytes: int = 524_288
 
     def read(self, cursor, now):
         headers = {'User-Agent': self.user_agent or 'DualEtfEventMonitor/1.0'}
         for k,h in [('etag','If-None-Match'),('modified','If-Modified-Since')]:
             if cursor.get(k):
                 headers[h] = cursor[k]
-        code, meta, body = get_body(self.url,headers=headers)
+        code, meta, body = get_body(self.url,headers=headers,limit=self.max_bytes,max_redirects=2)
         if code == 304:
             return (), {}
         received = datetime.now(timezone.utc)
@@ -299,10 +332,11 @@ def configured_sources(secrets):
         ('fed','https://www.federalreserve.gov/feeds/press_all.xml','official','federalreserve.gov',5,'fed'),
         ('bls','https://www.bls.gov/feed/bls_latest.rss','official','bls.gov',15,'bls'),
         ('bea','https://apps.bea.gov/rss/rss.xml','official','bea.gov',15,'bea'),
-        ('white-house','https://www.whitehouse.gov/news/feed/','official','whitehouse.gov',60,''),
         ('fda-drugs','https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/drugs/rss.xml','official','fda.gov',60,''),
     )]
-    sources += [CorporateWireRssSource('pr-newswire','https://www.prnewswire.com/rss/news-releases-list.rss/','issuer','prnewswire',30,'corporate'),
+    sources.append(OfficialGovRssSource('white-house','https://www.whitehouse.gov/news/feed/',
+                                        'official','whitehouse.gov',60,max_bytes=2_097_152))
+    sources += [CorporateWireRssSource('pr-newswire','https://www.prnewswire.com/rss/news-releases-list.rss','issuer','prnewswire',30,'corporate'),
                 FinancialMediaRssSource('cnbc','https://www.cnbc.com/id/100003114/device/rss/rss.html','media','cnbc',90)]
     if secrets.sec_edgar_user_agent:
         sources.append(SecEdgar8kSource('sec-8k','https://www.sec.gov/cgi-bin/browse-edgar?action=getcurrent&type=8-K&count=100&output=atom',
@@ -318,16 +352,39 @@ class SourceRegistry:
     def __init__(self, sources, store, filter_cfg):
         self.sources,self.store,self.filter_cfg = sources,store,filter_cfg
 
-    def persist(self,name,events,updates,now):
-        latencies = [ms for event in events if (ms:=validate_event_freshness(event,now,self.filter_cfg)[1]) is not None]
+    def persist(self,name,events,updates,now,*,realtime_stream=False):
         with self.store.connect(write=True) as db:
             old = next(iter(self.store._payloads(db,'SELECT payload FROM source_cursors WHERE id=?',(name,))),{})
-            new = ingest(db,events,now,self.filter_cfg)
+            prev_ok = parse_time(old.get('last_ok'))
+            cold = not realtime_stream and prev_ok is None
+            catchup = not realtime_stream and prev_ok is not None and now-prev_ok > _STEADY_STATE_GAP
+
+            def classify(event):
+                if cold:
+                    return 'bootstrap'
+                if catchup:
+                    return 'backlog'
+                _, ms = validate_event_freshness(event,now,self.filter_cfg)
+                if ms is None:
+                    return 'backlog'
+                if realtime_stream:
+                    return 'realtime' if ms <= 600_000 else 'backlog'
+                return 'realtime' if utcstamp(event.published_at) >= prev_ok-_INCREMENTAL_GRACE else 'backlog'
+
+            tagged = (replace(event,ingest_kind=classify(event)) for event in events)
+            new, inserted = ingest(db,tagged,now,self.filter_cfg,return_new=True)
+            latencies = [ms for event in inserted if event.ingest_kind == 'realtime'
+                         and (ms:=validate_event_freshness(event,now,self.filter_cfg)[1]) is not None]
             sample = (old.get('latency_sample',[])+latencies)[-128:]
             sorted_sample = sorted(sample)
             metrics = {f'p{p}_ingest_ms':sorted_sample[math.ceil(len(sorted_sample)*p/100)-1] if sorted_sample else None for p in (50,95)}
             cursor = dict(old, **updates)
-            cursor.update(metrics,last_ok=stamp(now),last_error=None,seen=old.get('seen',0)+new,latency_sample=sample,failures=0)
+            for kind in ('bootstrap','backlog','realtime'):
+                key = f'{kind}_seen'
+                cursor[key] = old.get(key,0)+sum(event.ingest_kind == kind for event in inserted)
+            cursor.update(metrics,last_ok=stamp(now),last_error=None,seen=old.get('seen',0)+new,latency_sample=sample,failures=0,
+                          last_latency_ms=latencies[-1] if latencies else old.get('last_latency_ms'),
+                          primed_at=stamp(now) if cold or catchup else old.get('primed_at') or stamp(now))
             db.execute('INSERT OR REPLACE INTO source_cursors VALUES (?,?)',(name,dump(cursor)))
         return new
 

@@ -35,6 +35,23 @@ def test_dashboard_access_and_switch_isolation(panel,monkeypatch):
         assert args[-4:]==['--mode','paper',flag,'--no-notify'] and '--confirm-live' not in args
 
 
+def test_ai_panel_prioritizes_trade_and_monitoring_over_tools(panel):
+    import re
+
+    page=panel.home.text
+    ai=page[page.index('id="view-ai-event"'):page.index('id="view-ops"')]
+    ids=('ai-stats','ai-positions','ai-plan-filters','ai-plans','ai-analysis','ai-sources',
+         'ai-event-filters','ai-events','ai-settings-drawer','ai-reviews','ai-tools-drawer','ai-danger-switch-drawer')
+    indexes=[ai.index(f'id="{name}"') for name in ids]
+    assert indexes==sorted(indexes)
+    for name in ('ai-settings-drawer','ai-tools-drawer','ai-danger-switch-drawer'):
+        drawer=re.search(fr'<details[^>]+\bid="{name}"[^>]*>',ai).group()
+        assert not re.search(r'\sopen(?:\s|=|>)',drawer)
+    for name in ('ai-plan-filters','ai-event-filters'):
+        assert re.search(fr'id="{name}" role="group" aria-label="[^"]+"',ai)
+    assert 'id="ai-settings-brief"' in ai and 'id="ai-tools-status"' in ai
+
+
 def test_save_ai_settings_access_bounds_and_persistence(panel):
     import re
     from dual_etf_live.ai_event.config import load_ai_event_config,settings_override_path

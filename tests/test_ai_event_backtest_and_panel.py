@@ -98,3 +98,21 @@ def test_save_ai_settings_access_bounds_and_persistence(panel):
     assert reset.status_code==200 and reset.json['settings']['underlying_take_profit_pct']==7.5
     assert not reset.json['settings']['has_overrides'] and not override.exists()
     assert base.read_bytes()==original and panel.env.read_text()==initial
+
+
+def test_research_panel(panel,monkeypatch):
+    import re
+    from dual_etf_live import ops_panel as ops
+    path='/api/ai-event/premarket-scan'
+    d=panel.c.get('/api/ai-event/dashboard',headers=panel.h).json
+    assert {'briefing','briefing_config','watchlist','watchlist_transitions','recent_catalysts','upcoming_catalysts'}<=d.keys()
+    assert panel.c.post(path,json={}).status_code==401
+    assert panel.c.post(path,json={},headers=panel.h).status_code==403
+    assert panel.post('ai-event/premarket-scan').status_code==403
+    csrf=re.search(r'name="csrf-token" content="([^"]+)"',panel.home.text)[1]
+    headers={**panel.h,'Origin':panel.cfg.public_url,'X-CSRF-Token':csrf}
+    run=Mock(return_value={'ok':True})
+    monkeypatch.setattr(ops,'run_command',run)
+    assert panel.c.post(path,json={'mode':'live'},headers=headers).status_code==400
+    assert panel.c.post(path,json={},headers=headers).json['ok']
+    assert run.call_args.args[0][-5:]==['--mode','paper','--premarket-scan','--force','--no-notify']

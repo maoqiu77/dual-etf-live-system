@@ -1,6 +1,8 @@
 """Dedicated, local SQLite WAL journal; no legacy state reads/writes."""
 from contextlib import contextmanager, closing
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+from ..calendar_utils import TZ_ET
 import fcntl
 import json
 import math
@@ -11,6 +13,14 @@ import sqlite3
 from .models import utcstamp
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS briefing_runs(id TEXT PRIMARY KEY,kind TEXT,session_date TEXT,at TEXT,status TEXT,payload TEXT);
+CREATE INDEX IF NOT EXISTS briefing_date ON briefing_runs(session_date,kind,at);
+CREATE TABLE IF NOT EXISTS catalyst_events(id TEXT PRIMARY KEY,bucket TEXT,event_time TEXT,session_date TEXT,updated_at TEXT,payload TEXT);
+CREATE INDEX IF NOT EXISTS catalyst_time ON catalyst_events(bucket,event_time);
+CREATE TABLE IF NOT EXISTS watchlist_pool(underlying TEXT PRIMARY KEY,direction TEXT,in_catalog INTEGER,updated_at TEXT,payload TEXT);
+CREATE INDEX IF NOT EXISTS pool_time ON watchlist_pool(direction,updated_at);
+CREATE TABLE IF NOT EXISTS watchlist_transitions(id INTEGER PRIMARY KEY,at TEXT,underlying TEXT,from_direction TEXT,to_direction TEXT,payload TEXT);
+CREATE INDEX IF NOT EXISTS transition_time ON watchlist_transitions(underlying,at DESC);
 CREATE TABLE IF NOT EXISTS source_cursors (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS raw_events (id TEXT PRIMARY KEY, cluster_id TEXT, received TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS raw_received ON raw_events(received);
@@ -107,9 +117,12 @@ class AiEventStore:
         with self.connect() as db:
             return self._payloads(db, "SELECT payload FROM event_clusters WHERE state='QUEUED' ORDER BY first_seen LIMIT 100")
 
-    def save_decision(self, cluster, verification, analysis, plan, latency, *, state='ANALYZED', market=None):
+    def save_decision(self, cluster, verification, analysis, plan, latency, *, state='ANALYZED', market=None, upsert_cluster=False):
         with self.connect(write=True) as db:
-            db.execute('UPDATE event_clusters SET state=? WHERE id=?', (state, cluster.id))
+            if upsert_cluster:
+                db.execute('INSERT OR REPLACE INTO event_clusters VALUES (?,?,?,?)',(cluster.id,stamp(cluster.first_seen),state,dump(cluster)))
+            else:
+                db.execute('UPDATE event_clusters SET state=? WHERE id=?', (state, cluster.id))
             db.execute('INSERT OR REPLACE INTO event_analyses VALUES (?,?,?)', (cluster.id, stamp(plan.created_at), dump({
                 'event_id': cluster.id, 'verification': verification.to_dict(), 'analysis': analysis.to_dict(),
                 'latency': latency.to_dict(), 'market': market})))
@@ -119,9 +132,86 @@ class AiEventStore:
         with self.connect(write=True) as db:
             db.execute('INSERT INTO backtest_runs(at,payload) VALUES (?,?)', (stamp(), dump(summary)))
 
+    def record_briefing_run(self,run_id,kind,session_date,status,payload,at=None):
+        with self.connect(write=True) as db:
+            db.execute('INSERT OR REPLACE INTO briefing_runs VALUES(?,?,?,?,?,?)',
+                       (run_id,kind,session_date,stamp(at),status,dump(dict(payload,status=status,at=stamp(at),session_date=session_date))))
+
+    def briefing_attempts(self,kind,session_date):
+        with self.connect() as db:
+            return [dict(id=i,at=t,status=s) for i,t,s in db.execute(
+                'SELECT id,at,status FROM briefing_runs WHERE kind=? AND session_date=? ORDER BY at DESC',(kind,session_date))]
+
+    def has_completed_briefing(self,kind,session_date):
+        return any(x['status']=='COMPLETED' for x in self.briefing_attempts(kind,session_date))
+
+    def web_search_quota_usage(self,now):
+        local = now.astimezone(TZ_ET)
+        day = local.replace(hour=0,minute=0,second=0,microsecond=0)
+        return dict(hour_count=self.recent_count('WEB_SEARCH_ATTEMPT',utcstamp(now)-timedelta(hours=1)),
+                    day_count=self.recent_count('WEB_SEARCH_ATTEMPT',day),session_date=local.date().isoformat())
+
+    def recent_ticker_web_search(self,symbols,since):
+        with self.connect() as db:
+            rows = self._payloads(db,"SELECT payload FROM audit_logs WHERE kind='WEB_SEARCH_ATTEMPT' AND at>=?",(stamp(since),))
+        return any(set(symbols).intersection(x.get('symbols',())) for x in rows)
+
+    def upsert_catalysts(self,items,*,bucket,session_date,now):
+        with self.connect(write=True) as db:
+            for x in items:
+                at = stamp(x['event_time']) if x['event_time'] else None
+                key = sha256(dump([bucket=='UPCOMING',x['source_url'] or x['title'],at,x['title'] if not at else '']).encode()).hexdigest()
+                db.execute('INSERT OR REPLACE INTO catalyst_events VALUES(?,?,?,?,?,?)',
+                           (key,bucket,at,session_date,stamp(now),dump(dict(x,bucket=bucket))))
+
+    def upcoming_scheduled_releases(self,now):
+        from .calendar_watcher import ScheduledRelease,release_source
+        with self.connect() as db:
+            rows = self._payloads(db,"SELECT payload FROM catalyst_events WHERE bucket='UPCOMING' AND event_time>=?",
+                                  (stamp(now-timedelta(minutes=15)),))
+        return tuple(ScheduledRelease(utcstamp(x['event_time']),x['title'],release_source(x['title']) or 'corporate')
+                     for x in rows if x['source_url'])
+
+    def current_watchlist_map(self):
+        with self.connect() as db:
+            return {k:json.loads(v) for k,v in db.execute('SELECT underlying,payload FROM watchlist_pool')}
+
+    def apply_watchlist_updates(self,items,*,trigger_kind,trigger_event_id,now,position_actions=None):
+        from .etf_universe import CATALOG
+        changes = []
+        at = stamp(now)
+        with self.connect(write=True) as db:
+            for item in items:
+                sym,new = item['underlying'],item['direction']
+                old = next(iter(self._payloads(db,'SELECT payload FROM watchlist_pool WHERE underlying=?',(sym,))),{})
+                prev = old.get('direction','NONE')
+                action = (position_actions or {}).get(sym,'NONE')
+                row = dict(item,in_catalog=sym in CATALOG,trigger_kind=trigger_kind,trigger_event_id=trigger_event_id,
+                           updated_at=at,previous_direction=prev if prev!=new else old.get('previous_direction'),
+                           last_transition_at=at if prev!=new else old.get('last_transition_at'))
+                db.execute('INSERT OR REPLACE INTO watchlist_pool VALUES(?,?,?,?,?)',(sym,new,int(sym in CATALOG),at,dump(row)))
+                if prev!=new or action!='NONE':
+                    change = dict(row,from_direction=prev,to_direction=new,at=at,previous_confidence=old.get('confidence'),
+                                  previous_rationale=old.get('rationale'),position_action=action)
+                    db.execute('INSERT INTO watchlist_transitions VALUES(NULL,?,?,?,?,?)',(at,sym,prev,new,dump(change)))
+                    changes.append(change)
+        return changes
+
+    def _research_dashboard(self,db,now):
+        empty = dict(watchlist=[],watchlist_transitions=[],recent_catalysts=[],upcoming_catalysts=[],briefing={})
+        if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='briefing_runs'").fetchone():
+            return empty
+        usage = self.web_search_quota_usage(now)
+        latest = next(iter(self._payloads(db,"SELECT payload FROM briefing_runs WHERE kind='premarket' ORDER BY at DESC LIMIT 1")),{})
+        return dict(briefing=dict(latest,hour_used=usage['hour_count'],day_used=usage['day_count']),
+            watchlist=self._payloads(db,"SELECT payload FROM watchlist_pool WHERE updated_at>=? ORDER BY in_catalog DESC,direction='WATCH',updated_at DESC LIMIT 50",(stamp(now-timedelta(days=5)),)),
+            watchlist_transitions=self._payloads(db,'SELECT payload FROM watchlist_transitions ORDER BY id DESC LIMIT 50'),
+            recent_catalysts=self._payloads(db,"SELECT payload FROM catalyst_events WHERE bucket!='UPCOMING' AND event_time>=? ORDER BY event_time DESC LIMIT 30",(stamp(now-timedelta(hours=48)),)),
+            upcoming_catalysts=self._payloads(db,"SELECT payload FROM catalyst_events WHERE bucket='UPCOMING' AND (event_time>=? OR (event_time IS NULL AND updated_at>=?)) ORDER BY event_time IS NULL,event_time LIMIT 30",(stamp(now),stamp(now-timedelta(days=1)))))
+
     def dashboard(self, now=None):
         now = now or datetime.now(timezone.utc)
-        empty = dict(events=[], analyses=[], plans=[], positions=[], reviews=[], sources=[],
+        empty = dict(**self._research_dashboard(None,now),events=[], analyses=[], plans=[], positions=[], reviews=[], sources=[],
                      latest_backtest=None, latency={}, flags={}, paper_observation_days=0, paper_closed_trades=0, last_config_sync=None)
         if not self.path.exists():
             return empty
@@ -145,13 +235,13 @@ class AiEventStore:
                 for evidence in a['verification']['evidence']:
                     evidence.pop('text', None)
             positions = self._payloads(db, "SELECT payload FROM positions WHERE state NOT IN ('CLOSED','EXPIRED') LIMIT 50")
-            positions = [{k: p[k] for k in ('mode','ticker','state','qty','filled_qty','entry','protection','entry_timing',
+            positions = [{k: p[k] for k in ('mode','ticker','state','thesis_warning','qty','filled_qty','entry','protection','entry_timing',
                           'leverage','underlying_target','underlying_stop','etf_tp_pct','etf_sl_pct','stop_order_type') if k in p}
                          for p in positions]
             counted = db.execute("SELECT count(*) FROM daily_risk_state WHERE id LIKE 'paper-observation:%'").fetchone()[0]
             closed = db.execute("SELECT count(*) FROM trade_reviews WHERE id LIKE 'paper:%'").fetchone()[0]
             sync = db.execute("SELECT at FROM audit_logs WHERE kind='CONFIG_RELOADED' ORDER BY id DESC LIMIT 1").fetchone()
-            return dict(events=events, analyses=analyses, latency=latency, paper_observation_days=counted,
+            return dict(**self._research_dashboard(db,now),events=events, analyses=analyses, latency=latency, paper_observation_days=counted,
                 paper_closed_trades=closed, last_config_sync=sync[0] if sync else None,
                 plans=self._payloads(db, 'SELECT payload FROM trade_plans ORDER BY at DESC LIMIT 50'),
                 positions=positions,

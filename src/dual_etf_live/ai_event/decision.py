@@ -68,12 +68,50 @@ def entry_limit(tech,quote,mode):
     return None
 
 
+def assess_asset_price(underlying,direction,publication,quote_fetcher,bar_fetcher,cfg,now,*,premarket=False):
+    date = now.astimezone(TZ_ET).date()
+    group = CATALOG[underlying]
+    symbol = group[0].reference
+    q = quote_fetcher(symbol)
+    prior = bar_fetcher(symbol,now,intraday=True)
+    base = completed(prior, publication)
+    atr = calc_atr(bar_fetcher(symbol,now,intraday=False),publication)
+    if (not base or publication-base[-1].end>(timedelta(days=5) if premarket else timedelta(hours=16)) or not atr or not quote_is_fresh(q,now)):
+        return None,q,'MISSING_EVENT_REFERENCE_OR_QUOTE'
+    closed = completed(prior,now)
+    recent = [b for b in closed if b.start.astimezone(TZ_ET).date()==date and rth(b.start)]
+    v = sum(b.volume for b in recent)
+    vwap = sum((b.high+b.low+b.close)/3*b.volume for b in recent)/v if v>0 else None
+    benchmark = 0.
+    if symbol == underlying and symbol not in ('SPY','QQQ','IWM','TLT','GLD','XLF','XBI','XLE','SOXX','USO'):
+        benchmark_bars = bar_fetcher('SPY',now,intraday=True)
+        bp, bc = completed(benchmark_bars,publication),completed(benchmark_bars,now)
+        if not bp or not bc or abs(bp[-1].end-base[-1].end)>timedelta(minutes=5) or now-bc[-1].end>timedelta(minutes=7):
+            return None,q,'NO_TIMELY_BENCHMARK'
+        benchmark = bc[-1].close/bp[-1].close-1.
+    price = assess_priced_in(reference=base[-1].close,current=(q.bid_price+q.ask_price)/2,atr14=atr,direction=direction,
+                            benchmark_return=benchmark,
+                            delay_minutes=max(0,(now-publication).total_seconds()/60),rvol=intraday_rvol(closed,now),vwap=vwap,
+                            threshold=cfg.decision.priced_in_veto_threshold)
+    return price,q,''
+
+
 def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_fetcher, cfg, forbidden_tickers, now):
     def watch(reason,**values):
         return TradePlan(cluster.id,now,reason=reason,**values)
     if cluster.parent_id:
         return watch('EVENT_REVISION_REVIEW_ONLY')
     fresh = [e for e in cluster.evidence if validate_event_freshness(e,now,cfg.filter)[0]=='FRESH']
+    pool = cluster.kind=='premarket_pool' or any(e.source=='web-search-premarket' for e in cluster.evidence)
+    if pool:
+        day = now.astimezone(TZ_ET).date()
+        if not rth(now) or cluster.first_seen.astimezone(TZ_ET).date()!=day:
+            return watch('EVENT_EXPIRED_OR_UNKNOWN_TIME')
+        elapsed = now-get_execution_window(day).market_open_utc
+        if elapsed<timedelta(minutes=5):
+            return watch('WAIT_FOR_ENTRY_TIMING')
+        fresh = elapsed<timedelta(minutes=45) and all(e.published_at and
+            timedelta(0)<=now-e.published_at<=timedelta(hours=cfg.web_search.premarket_lookback_hours) for e in cluster.evidence)
     if not fresh:
         return watch('EVENT_EXPIRED_OR_UNKNOWN_TIME')
     if not verification.verified or verification.confidence<cfg.analysis.min_confidence:
@@ -99,30 +137,11 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         group = CATALOG.get(a.underlying,())
         if not group:
             continue
-        symbol = group[0].reference
-        q = quote_fetcher(symbol)
-        prior = bar_fetcher(symbol,now,intraday=True)
-        base = completed(prior, publication)
-        atr = calc_atr(bar_fetcher(symbol,now,intraday=False),publication)
-        if (not base or publication-base[-1].end>timedelta(hours=16) or not atr or not quote_is_fresh(q,now)):
-            reason = 'MISSING_EVENT_REFERENCE_OR_QUOTE'
+        price,q,failure = assess_asset_price(a.underlying,a.direction,publication,quote_fetcher,bar_fetcher,cfg,now,premarket=pool)
+        if failure:
+            reason = failure
             continue
-        closed = completed(prior,now)
-        recent = [b for b in closed if b.start.astimezone(TZ_ET).date()==date and rth(b.start)]
-        v = sum(b.volume for b in recent)
-        vwap = sum((b.high+b.low+b.close)/3*b.volume for b in recent)/v if v>0 else None
-        benchmark = 0.
-        if symbol == a.underlying and symbol not in ('SPY','QQQ','IWM','TLT','GLD','XLF','XBI','XLE','SOXX','USO'):
-            benchmark_bars = bar_fetcher('SPY',now,intraday=True)
-            bp, bc = completed(benchmark_bars,publication),completed(benchmark_bars,now)
-            if not bp or not bc or abs(bp[-1].end-base[-1].end)>timedelta(minutes=5) or now-bc[-1].end>timedelta(minutes=7):
-                reason = 'NO_TIMELY_BENCHMARK'
-                continue
-            benchmark = bc[-1].close/bp[-1].close-1.
-        price = assess_priced_in(reference=base[-1].close,current=(q.bid_price+q.ask_price)/2,atr14=atr,direction=a.direction,
-                                benchmark_return=benchmark,
-                                delay_minutes=max(0,(now-publication).total_seconds()/60),rvol=intraday_rvol(closed,now),vwap=vwap,
-                                threshold=cfg.decision.priced_in_veto_threshold)
+        symbol = group[0].reference
         details['priced_in'] = price
         if price.status in ('PRICED_IN','INSUFFICIENT_DATA') or price.divergence:
             # Do not replace a vetoed top event thesis with a weaker correlated proxy.

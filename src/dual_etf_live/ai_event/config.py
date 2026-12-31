@@ -5,6 +5,10 @@ import math
 import os
 from pathlib import Path
 import tempfile
+import re
+from urllib.parse import urlsplit
+from dataclasses import replace
+from ..llm_brief import load_llm_config, is_valid_model_id, LLM_REASONING_EFFORTS
 
 from dotenv import dotenv_values
 import yaml
@@ -79,7 +83,26 @@ class BacktestConfig:
 
 
 @dataclass(frozen=True)
+class WebSearchConfig:
+    enabled: bool = False
+    model: str = 'gpt-6.3-astra'
+    timeout_seconds: float = 90.
+    premarket_enabled: bool = True
+    premarket_time_et: str = '08:40'
+    premarket_lookback_hours: int = 48
+    premarket_lookahead_days: int = 7
+    intraday_enabled: bool = True
+    intraday_min_score: int = 70
+    calls_per_hour: int = 4
+    calls_per_day: int = 12
+    ticker_cooldown_minutes: int = 20
+    reversal_policy: str = 'close_only'
+    reversal_min_confidence: float = .75
+
+
+@dataclass(frozen=True)
 class AiEventConfig:
+    web_search: WebSearchConfig = WebSearchConfig()
     mode: str = 'paper'
     monitor: MonitorConfig = MonitorConfig()
     filter: FilterConfig = FilterConfig()
@@ -100,9 +123,29 @@ class AiEventSecrets:
     alpaca_api_secret: str = field(default='', repr=False)
     fmp_api_key: str = field(default='', repr=False)
     tavily_api_key: str = field(default='', repr=False)
+    ai_event_llm_base_url: str = field(default='', repr=False)
+    ai_event_llm_api_key: str = field(default='', repr=False)
     ai_event_llm_model: str = ''
     ai_event_llm_reasoning_effort: str = ''
     ai_event_allow_shared_account: str = ''
+
+
+def resolve_ai_llm_config(env_path, secrets, *, default_model=None, timeout_override=None):
+    cfg = load_llm_config(env_path)
+    base = (secrets.ai_event_llm_base_url or cfg.base_url).rstrip('/')
+    try:
+        u = urlsplit(base)
+        if (u.scheme != 'https' or not u.hostname or u.username is not None or u.password is not None
+                or u.query or u.fragment or chr(92) in base or any(ord(c)<=32 for c in base) or u.port == 0):
+            raise ValueError
+    except ValueError:
+        return replace(cfg, api_key='')
+    key = secrets.ai_event_llm_api_key or (cfg.api_key if base == cfg.base_url.rstrip('/') else '')
+    model = secrets.ai_event_llm_model
+    effort = secrets.ai_event_llm_reasoning_effort
+    return replace(cfg, base_url=base, api_key=key, model=model if is_valid_model_id(model) else default_model or cfg.model,
+                   reasoning_effort=effort if effort in LLM_REASONING_EFFORTS else cfg.reasoning_effort,
+                   timeout_seconds=timeout_override or cfg.timeout_seconds)
 
 
 def load_ai_event_secrets(env_path='.env'):
@@ -140,6 +183,14 @@ def _parse(raw, cls):
 def _validate_config_dict(raw):
     c = _parse(raw, AiEventConfig)
     m, f, a, d, r, e, b = c.monitor, c.filter, c.analysis, c.decision, c.risk, c.execution, c.backtest
+    w = c.web_search
+    if not (is_valid_model_id(w.model) and 75 <= w.timeout_seconds <= 90
+            and re.fullmatch(r'0[78]:[0-5][0-9]|09:[01][0-9]|09:20',w.premarket_time_et)
+            and 1 <= w.premarket_lookback_hours <= 168 and 1 <= w.premarket_lookahead_days <= 14
+            and 55 <= w.intraday_min_score <= 100 and 1 <= w.calls_per_hour <= min(w.calls_per_day,30)
+            and w.calls_per_day <= 60 and 1 <= w.ticker_cooldown_minutes <= 240
+            and w.reversal_policy in ('close_only','alert_only','close_and_flip') and .5 <= w.reversal_min_confidence <= 1):
+        raise ValueError('联网配置超出允许范围')
     if not (c.mode in ('paper', 'preview', 'live')
             and 3 <= m.burst_seconds <= m.active_seconds <= m.idle_seconds <= 900
             and 0 <= m.preopen_minutes <= 180 and 0 <= m.postclose_minutes <= 120

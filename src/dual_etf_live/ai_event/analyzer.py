@@ -4,7 +4,8 @@ import json
 import math
 import re
 
-from ..llm_brief import LLM_REASONING_EFFORTS, _invoke_llm, is_valid_model_id, load_llm_config
+from ..llm_brief import _invoke_llm
+from .config import resolve_ai_llm_config
 from .etf_universe import CATALOG
 from .models import AssetOpportunity, EventAnalysis, ImpactPath
 
@@ -68,15 +69,10 @@ def parse_analysis(text, verification, model):
 
 
 def analyze_event(cluster,verification,env_path,secrets,*,client=None):
-    cfg = load_llm_config(env_path)
+    cfg = resolve_ai_llm_config(env_path,secrets)
     if not cfg.enabled or not verification.verified:
         return watch('AI_NOT_CONFIGURED' if not cfg.enabled else 'EVIDENCE_NOT_VERIFIED')
-    overrides = dict(timeout_seconds=min(cfg.timeout_seconds,20.))
-    if is_valid_model_id(secrets.ai_event_llm_model):
-        overrides['model'] = secrets.ai_event_llm_model
-    if secrets.ai_event_llm_reasoning_effort in LLM_REASONING_EFFORTS:
-        overrides['reasoning_effort'] = secrets.ai_event_llm_reasoning_effort
-    cfg = replace(cfg,**overrides)
+    cfg = replace(cfg,timeout_seconds=min(cfg.timeout_seconds,20.))
     evidence = [{k:v for k,v in item.items() if k!='url'} for item in verification.evidence]
     context = json.dumps(dict(headline=cluster.headline,category=cluster.kind,mentioned=cluster.subjects,
                               universe=sorted(CATALOG),evidence=evidence),ensure_ascii=False).replace('<','\\u003c').replace('>','\\u003e')

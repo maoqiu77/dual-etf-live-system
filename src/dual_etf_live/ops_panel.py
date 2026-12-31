@@ -462,7 +462,7 @@ def create_app(cfg: OpsPanelConfig | None = None):
     redactions = (broker.app_key, broker.app_secret, broker.account_hash, cfg.aud,
                   load_llm_config(cfg.env, prefer_env_file=True).api_key, *vars(settings.notifications).values())
     ai_credentials = load_ai_event_secrets(cfg.env)
-    redactions += tuple(getattr(ai_credentials, k) for k in ('finnhub_api_key', 'alpaca_api_key', 'alpaca_api_secret',
+    redactions += tuple(getattr(ai_credentials, k) for k in ('ai_event_llm_api_key','finnhub_api_key', 'alpaca_api_key', 'alpaca_api_secret',
                          'fmp_api_key', 'tavily_api_key', 'ai_event_schwab_account_hash', 'sec_edgar_user_agent'))
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=16384)
@@ -731,6 +731,7 @@ def create_app(cfg: OpsPanelConfig | None = None):
     def ai_dashboard():
         ai = load_ai_event_config(ai_config_path,state_dir=cfg.state_dir)
         result = ai_store().dashboard()
+        result['briefing_config'] = _fields(ai.web_search,'enabled premarket_time_et calls_per_hour calls_per_day reversal_policy')
         result.update(mode=ai.mode, live_enabled=read_ai_event_live_enabled(cfg.env), budget_usd=ai.risk.budget_usd,
                       settings=public_settings(ai,has_overrides=settings_override_path(cfg.state_dir).exists()),
                       max_positions=ai.risk.max_open_positions, max_daily_trades=ai.risk.max_daily_trades,
@@ -765,15 +766,23 @@ def create_app(cfg: OpsPanelConfig | None = None):
             return {'error': '无法恢复默认，请核对服务器配置'},400
         return {'settings':public_settings(ai)}
 
-    def run_ai_task(flag):
+    def run_ai_task(flag,*extra):
         if not ai_flight.acquire(blocking=False):
             return {'error': '已有 AI 短线检查在运行'}, 409
         try:
             return run_command([sys.executable, '-m', 'dual_etf_live.ai_event.cli', '--config', str(ai_config_path),
                 '--dual-config', str(cfg.config), '--env', str(cfg.env), '--state-dir', str(cfg.state_dir),
-                '--mode', 'paper', flag, '--no-notify'], 120, redactions)
+                '--mode', 'paper', flag, *extra, '--no-notify'], 150 if extra else 120, redactions)
         finally:
             ai_flight.release()
+
+    @app.post('/api/ai-event/premarket-scan')
+    def ai_premarket():
+        if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
+            return {'error':'请求来源不匹配'},403
+        if g.body:
+            return {'error':'不接受扫描参数'},400
+        return run_ai_task('--premarket-scan','--force')
 
     @app.post('/api/ai-event/scan-once')
     def ai_scan():

@@ -37,8 +37,9 @@ def main(argv=None):
     parser.add_argument('--no-notify',action='store_true')
     parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
     action=parser.add_mutually_exclusive_group(required=True)
-    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit'):
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan'):
         action.add_argument('--'+name,action='store_true')
+    parser.add_argument('--force',action='store_true',help='仅模拟盘手动扫描，仍受调用配额限制')
     parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
     parser.add_argument('--bars',type=Path,help='PIT 行情 JSONL')
     parser.add_argument('--recorded',action='store_true',help='从 SQLite 读已记录的 BUY 决策')
@@ -49,6 +50,8 @@ def main(argv=None):
     parser.add_argument('--run-sweep',action='store_true',help='导出后在同目录写入参数敏感性报告')
     parser.add_argument('--ai-research',action='store_true',help='使用同目录官方公开原文做独立 AI 研究，最多 40 次模型调用')
     args=parser.parse_args(argv)
+    if args.force and not args.premarket_scan:
+        parser.error('--force 仅用于 --premarket-scan')
     if (args.events or args.bars or args.recorded) and (not args.backtest or not args.bars or (bool(args.events)==args.recorded)):
         parser.error('PIT 回放需 --backtest --bars 并二选一 --events 或 --recorded')
     if args.verify_broker and not args.event_id:
@@ -66,6 +69,8 @@ def main(argv=None):
     try:
         cfg=load_ai_event_config(args.config,state_dir=args.state_dir)
         mode=args.mode or cfg.mode
+        if args.premarket_scan and (mode!='paper' or args.confirm_live or args.offline):
+            parser.error('联网扫描仅允许 paper 模式')
         if args.status:
             store=AiEventStore(db,create=False)
             metrics=store.dashboard(now)
@@ -160,6 +165,10 @@ def main(argv=None):
                 raise ValueError('LIVE_CONFIRMATION_REQUIRED')
         worker=EventTradingOrchestrator(store,cfg,secrets,SourceRegistry(configured_sources(secrets),store,cfg.filter),paper,
                                          market=market,executor=ex,mode=mode,env=args.env,alert=notify,config_path=args.config,state_dir=args.state_dir)
+        if args.premarket_scan:
+            report=worker.run_premarket_briefing(force=args.force)
+            _show(report)
+            return int(report['status']!='COMPLETED')
         if args.daemon:
             with store.lock('ai_event_monitor.lock'):
                 worker.run_daemon()

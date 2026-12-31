@@ -68,7 +68,9 @@ class PaperBroker:
                         why = None
                         if bid<=p['stop']:
                             p['stop_triggered'] = True
-                        if p.get('stop_triggered') and p.get('stop_order_type')=='STOP':
+                        if p.get('reversal_exit_pending'):
+                            why,price = 'THESIS_REVERSAL',bid*(1-slip)
+                        elif p.get('stop_triggered') and p.get('stop_order_type')=='STOP':
                             why,price = 'STOP',bid*(1-slip)
                         elif p.get('stop_triggered') and p['stop_limit']<=bid and bid*(1-slip)>=p['stop_limit']:
                             why,price = 'STOP_LIMIT',bid*(1-slip)
@@ -83,15 +85,61 @@ class PaperBroker:
                             p.update(state='CLOSED',closed_at=stamp(now),pnl=round(pnl,4))
                             review = TradeReviewRecord(p['event_id'],'paper',p['ticker'],why,now,round(pnl,4),round(price,4),
                                                        (now-utcstamp(p['entry_ts'])).total_seconds()/3600)
-                with self.store.connect(write=True) as db:
-                    db.execute('UPDATE positions SET state=?,payload=? WHERE id=?',(p['state'],dump(p),'paper:'+p['event_id']))
-                    if review:
-                        db.execute('INSERT INTO trade_reviews VALUES(?,?,?)',('paper:'+p['event_id'],stamp(now),dump(review)))
-                        session=f'paper-risk:{now.astimezone(TZ_ET).date()}'
-                        day=next(iter(self.store._payloads(db,'SELECT payload FROM daily_risk_state WHERE id=?',(session,))),
-                                 {'closed_trades':0,'realized_pnl':0.})
-                        day['closed_trades']+=1
-                        day['realized_pnl']=round(day['realized_pnl']+review.pnl,4)
-                        db.execute('INSERT OR REPLACE INTO daily_risk_state VALUES (?,?)',(session,dump(day)))
+                self._persist(p,review,now)
                 updates.append(p['state'])
         return updates
+
+    def _persist(self,p,review,now):
+        with self.store.connect(write=True) as db:
+            db.execute('UPDATE positions SET state=?,payload=? WHERE id=?',(p['state'],dump(p),'paper:'+p['event_id']))
+            if review:
+                db.execute('INSERT INTO trade_reviews VALUES(?,?,?)',('paper:'+p['event_id'],stamp(now),dump(review)))
+                session=f'paper-risk:{now.astimezone(TZ_ET).date()}'
+                day=next(iter(self.store._payloads(db,'SELECT payload FROM daily_risk_state WHERE id=?',(session,))),
+                         {'closed_trades':0,'realized_pnl':0.})
+                day['closed_trades']+=1
+                day['realized_pnl']=round(day['realized_pnl']+review.pnl,4)
+                db.execute('INSERT OR REPLACE INTO daily_risk_state VALUES (?,?)',(session,dump(day)))
+
+    def handle_thesis_change(self,underlying,new_direction,confidence,*,policy='close_only',min_confidence=.75,
+                             quote_fetcher=None,now=None,divergence=False):
+        now = utcstamp(now or stamp())
+        with self.store.lock():
+            with self.store.connect() as db:
+                rows = self.store._payloads(db,"SELECT payload FROM positions WHERE mode='paper' AND state IN ('WORKING','OPEN')")
+            for p in rows:
+                if p['underlying']!=underlying:
+                    continue
+                side = 'LONG' if p['leverage']>0 else 'SHORT'
+                review = None
+                p.pop('reversal_exit_pending',None)
+                p.pop('thesis_warning',None)
+                if side==new_direction:
+                    action = 'NONE'
+                elif p['state']=='WORKING':
+                    p.update(state='EXPIRED',cancel_reason='THESIS_INVALIDATED' if new_direction=='WATCH' else 'THESIS_REVERSED')
+                    action = 'CANCELED_WORKING'
+                elif new_direction=='WATCH':
+                    p['thesis_warning'] = 'DOWNGRADED_TO_WATCH'
+                    action = 'WATCH_WARNING'
+                elif divergence or confidence<min_confidence or policy=='alert_only':
+                    action = 'ALERT_ONLY' if policy=='alert_only' else 'REVERSAL_WATCH_ONLY'
+                    p['thesis_warning'] = action
+                else:
+                    try:
+                        q = quote_fetcher(p['ticker']) if rth(now) and quote_fetcher else None
+                    except Exception:
+                        q = None
+                    if not quote_is_fresh(q,now):
+                        action = 'PENDING_REVERSAL_CLOSE'
+                        p.update(reversal_exit_pending=True,thesis_warning=action)
+                    else:
+                        price = q.bid_price*(1-self.cfg.backtest.slippage_bps/10000)
+                        pnl = round((price-p['entry'])*p['qty']-2*self.cfg.backtest.fees_per_order_usd,4)
+                        p.update(state='CLOSED',closed_at=stamp(now),pnl=pnl)
+                        review = TradeReviewRecord(p['event_id'],'paper',p['ticker'],'THESIS_REVERSAL',now,pnl,round(price,4),
+                                                   (now-utcstamp(p['entry_ts'])).total_seconds()/3600)
+                        action = 'CLOSED_OPPOSITE'
+                self._persist(p,review,now)
+                return action  # RiskManager admits at most one active position per underlying.
+        return 'NONE'

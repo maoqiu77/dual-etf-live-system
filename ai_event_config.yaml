@@ -45,3 +45,18 @@ execution:
 backtest:
   slippage_bps: 8.0
   fees_per_order_usd: 0.02
+web_search:
+  enabled: true
+  model: gpt-6.3-astra
+  timeout_seconds: 90.0
+  premarket_enabled: true
+  premarket_time_et: "08:40"
+  premarket_lookback_hours: 48
+  premarket_lookahead_days: 7
+  intraday_enabled: true
+  intraday_min_score: 70
+  calls_per_hour: 4
+  calls_per_day: 12
+  ticker_cooldown_minutes: 20
+  reversal_policy: close_only
+  reversal_min_confidence: 0.75

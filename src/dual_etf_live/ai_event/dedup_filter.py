@@ -100,7 +100,8 @@ def score_event_importance(event):
     score = _TIERS.get(event.tier,0) + (30 if kind != 'other' else 0) + (20 if subjects else 0)
     if _NOISE.search(event.title):
         score -= 75
-    if event.tier == 'media' or (event.tier == 'sec' and (kind == 'other' or not subjects)):
+    if (event.tier == 'media' or (event.tier == 'sec' and (kind == 'other' or not subjects))
+            or (event.tier in ('wire','issuer') and not subjects and kind != 'macro')):
         score = min(score, 49)
     return max(0, min(score,100)), kind, subjects
 

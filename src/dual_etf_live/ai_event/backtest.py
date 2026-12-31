@@ -4,6 +4,7 @@ The demo is deliberately synthetic. External replay is a reduced execution
 experiment, not a reconstruction of LLM output or full production performance.
 """
 from bisect import bisect_right
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
@@ -110,7 +111,24 @@ def _replay_symbols(events):
     return {symbol for e in events for symbol in (CATALOG[e.underlying][0].reference,e.ticker)}
 
 
-def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
+@dataclass(frozen=True)
+class _Exposure:
+    underlying: str
+    ticker: str
+    reserved: float
+    release_at: datetime | None
+
+
+def _research_levels(cfg, atr, current, multiplier):
+    if multiplier is None:
+        return cfg.decision.underlying_take_profit_pct,cfg.decision.underlying_stop_loss_pct
+    if type(multiplier) not in (int,float) or not math.isfinite(multiplier) or multiplier<=0:
+        raise ValueError('INVALID_ATR_STOP_MULT')
+    stop=min(6.,max(1.5,multiplier*atr/current*100))
+    return round(2*stop,4),stop
+
+
+def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=None):
     if indexed is None:
         events = list(events)
         indexed = _prepare_bars(bars,_replay_symbols(events))
@@ -123,19 +141,39 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
     stats=dict(events=len(events),trades=0,priced_in=0,divergence=0,unfilled=0,watch=0,unresolved=0)
     slip=cfg.backtest.slippage_bps/10000
     fee=cfg.backtest.fees_per_order_usd
-    busy_until=None
+    active_positions=[]
+    cooldown={}
     session_underlyings={}
+    session_trades=Counter()
+    cooldown_period=timedelta(minutes=cfg.risk.cooldown_minutes_per_ticker)
+    risk_vetoes=Counter()
+
+    def veto_risk(code):
+        stats['watch']+=1
+        risk_vetoes[code]+=1
     for event in sorted(events,key=lambda e:(max(e.available_at,e.published_at+timedelta(minutes=delay)),e.id)):
         available=max(event.available_at,event.published_at+timedelta(minutes=delay))
-        if (event.id in seen or event.ticker in forbidden or not rth(available)
-                or busy_until is not None and available<=busy_until):
+        if event.id in seen or event.ticker in forbidden or not rth(available):
             stats['watch']+=1
             continue
         seen.add(event.id)
         session=available.astimezone(TZ_ET).date()
         seen_underlyings=session_underlyings.setdefault(session,set())
+        active_positions=[p for p in active_positions if p.release_at is None or p.release_at>available]
+        if len(active_positions)>=cfg.risk.max_open_positions:
+            veto_risk('POSITION_LIMIT')
+            continue
+        exposure_keys=(('underlying',event.underlying),('ticker',event.ticker))
+        if (any(p.underlying==event.underlying or p.ticker==event.ticker for p in active_positions)
+                or any(cooldown.get(key,available)<=available<cooldown.get(key,available)+cooldown_period
+                       for key in exposure_keys if key in cooldown)):
+            veto_risk('UNDERLYING_COOLDOWN')
+            continue
         if event.underlying not in seen_underlyings and len(seen_underlyings)>=cfg.risk.max_daily_underlyings:
-            stats['watch']+=1
+            veto_risk('DAILY_UNDERLYING_LIMIT')
+            continue
+        if session_trades[session]>=cfg.risk.max_daily_trades:
+            veto_risk('DAILY_TRADE_LIMIT')
             continue
         reference=CATALOG[event.underlying][0].reference
         reference_bars=frame(reference,'intraday')
@@ -158,13 +196,21 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
             continue
         limit=round(etf_current.close*(1+2*slip),2)
         leverage=next(spec.leverage for spec in CATALOG[event.underlying] if spec.ticker==event.ticker)
-        levels=compute_leveraged_etf_levels(entry=limit,underlying_price=current.close,direction=event.direction,
-                 leverage=leverage,underlying_tp_pct=cfg.decision.underlying_take_profit_pct,
-                 underlying_sl_pct=cfg.decision.underlying_stop_loss_pct,spread_bps=10.,
-                 slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
-                 stop_order_type=cfg.execution.stop_order_type)
-        if not levels or levels[3]+1e-9<cfg.decision.min_rr_ratio or qty*limit+fee>cfg.risk.budget_usd:
+        tp_pct,sl_pct=_research_levels(cfg,atr,current.close,atr_stop_mult)
+
+        def levels_for(entry):
+            return compute_leveraged_etf_levels(entry=entry,underlying_price=current.close,direction=event.direction,
+                     leverage=leverage,underlying_tp_pct=tp_pct,underlying_sl_pct=sl_pct,spread_bps=10.,
+                     slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
+                     stop_order_type=cfg.execution.stop_order_type)
+
+        levels=levels_for(limit)
+        if not levels or levels[3]+1e-9<cfg.decision.min_rr_ratio:
             stats['watch']+=1
+            continue
+        reserved=qty*limit+fee
+        if sum(p.reserved for p in active_positions)+reserved>cfg.risk.budget_usd:
+            veto_risk('AI_BUDGET_LIMIT')
             continue
         tp,stop,stop_limit=levels[:3]
         session_bars=etf_bars.rth_bars
@@ -178,11 +224,25 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
         days=min(event.hold_days,cfg.decision.max_hold_trading_days)
         exit_date=entry_date if days==1 else nth_nyse_trading_day_after(entry_date,days-1)
         deadline=get_session_close_utc(exit_date)-timedelta(minutes=15)
-        if entry_bar.start>=deadline or entry_bar.volume<=0 or entry_bar.low*(1+slip)>limit:
+        if entry_bar.start>=deadline:
             stats['unfilled']+=1
             continue
+        session_trades[session]+=1
         seen_underlyings.add(event.underlying)
-        paid=min(limit,entry_bar.open*(1+slip)) if entry_bar.open*(1+slip)<=limit else limit
+        for key in exposure_keys:
+            cooldown[key]=available
+        if entry_bar.volume<=0 or entry_bar.low*(1+slip)>limit:
+            stats['unfilled']+=1
+            active_positions.append(_Exposure(event.underlying,event.ticker,reserved,entry_bar.end))
+            continue
+        paid=min(limit,entry_bar.open*(1+slip))
+        if cfg.execution.protection_style=='post_fill_oco':
+            levels=levels_for(paid)
+            if not levels:
+                stats['unresolved']+=1
+                active_positions.append(_Exposure(event.underlying,event.ticker,reserved,None))
+                continue
+            tp,stop,stop_limit=levels[:3]
         close=None
         stop_pending=False
         for i in range(k,len(session_bars)):
@@ -197,8 +257,13 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
                 stop_pending=True
             if stop_pending:
                 if cfg.execution.stop_order_type=='STOP':
-                    close=(bar.end,min(stop,bar.open)*(1-slip),'stop_market')
+                    bound=min(stop,bar.open,paid) if i==k else min(stop,bar.open)
+                    close=(bar.end,bound*(1-slip),'stop_market')
                     break
+                # A trigger at a gap fill cannot sell on the entry bar above the
+                # actual buy. Do not fabricate a stop-limit fill below its limit.
+                if i==k and paid<=stop and min(paid,bar.open)*(1-slip)<stop_limit:
+                    continue
                 if was_triggered and bar.open>=stop_limit or bar.open>=stop_limit and bar.low>=stop_limit:
                     close=(bar.end, max(stop_limit,min(bar.open,stop)*(1-slip)), 'stop')
                     break
@@ -211,12 +276,15 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
                 break
         if close is None:
             stats['unresolved']+=1
-            busy_until=datetime.max.replace(tzinfo=timezone.utc)
+            active_positions.append(_Exposure(event.underlying,event.ticker,reserved,None))
             continue
         when,sale,_=close
-        busy_until=when
-        trades.append(((sale-paid)*qty-2*fee,paid*qty,(when-entry_bar.start).total_seconds()/3600))
-    pnl=[p for p,_,_ in trades]
+        active_positions.append(_Exposure(event.underlying,event.ticker,reserved,when))
+        cooldown.update({key:when for key in exposure_keys})
+        trades.append((when,(sale-paid)*qty-2*fee,paid*qty,(when-entry_bar.start).total_seconds()/3600))
+    trades.sort(key=lambda t:t[0])
+    pnl=[p for _,p,_,_ in trades]
+    stats['risk_vetoes']=dict(risk_vetoes)
     gains=sum(x for x in pnl if x>0)
     losses=-sum(x for x in pnl if x<0)
     capital=peak=cfg.risk.budget_usd
@@ -228,16 +296,16 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None):
     n=len(trades)
     return dict(stats,latency_minutes=delay,trades=n,win_rate_pct=round(100*sum(x>0 for x in pnl)/n,2) if n else None,
                 net_pnl_usd=round(sum(pnl),4),profit_factor=round(gains/losses,4) if losses else None,
-                avg_return_pct=round(100*sum(p/c for p,c,_ in trades)/n,3) if n else None,
-                avg_hold_hours=round(sum(h for _,_,h in trades)/n,3) if n else None,max_drawdown_pct=round(100*worst,3))
+                avg_return_pct=round(100*sum(p/c for _,p,c,_ in trades)/n,3) if n else None,
+                avg_hold_hours=round(sum(h for _,_,_,h in trades)/n,3) if n else None,max_drawdown_pct=round(100*worst,3))
 
 
 def run_historical_backtest(events,price_bars_by_symbol,cfg,*,dataset='USER_SUPPLIED_PIT_REPLAY',
-                            latency_minutes_list=(1,5,15,60),compare_without_priced_in=True,forbidden=(),_indexed=None):
+                            latency_minutes_list=(1,5,15,60),compare_without_priced_in=True,forbidden=(),_indexed=None,atr_stop_mult=None):
     events=list(events)
     index=_prepare_bars(price_bars_by_symbol,_replay_symbols(events)) if _indexed is None else _indexed
-    rows=tuple(_replay(events,price_bars_by_symbol,cfg,d,True,forbidden,indexed=index) for d in latency_minutes_list)
-    baseline=tuple(_replay(events,price_bars_by_symbol,cfg,d,False,forbidden,indexed=index)
+    rows=tuple(_replay(events,price_bars_by_symbol,cfg,d,True,forbidden,indexed=index,atr_stop_mult=atr_stop_mult) for d in latency_minutes_list)
+    baseline=tuple(_replay(events,price_bars_by_symbol,cfg,d,False,forbidden,indexed=index,atr_stop_mult=atr_stop_mult)
                    for d in latency_minutes_list) if compare_without_priced_in else ()
     return BacktestSummary(dataset,rows,tuple(dict(b,pnl_delta_with_filter=round(a['net_pnl_usd']-b['net_pnl_usd'],4))
                                              for a,b in zip(rows,baseline)))

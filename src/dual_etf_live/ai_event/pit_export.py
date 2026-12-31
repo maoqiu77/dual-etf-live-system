@@ -17,12 +17,14 @@ import tempfile
 from ..calendar_utils import (TZ_ET, get_execution_window, get_session_close_utc,
                               is_nyse_trading_day, nth_nyse_trading_day_after)
 from ..schwab_readonly import _check_http_ok
-from .backtest import ReplayEvent, _prepare_bars, _replay_symbols, run_historical_backtest
+from .analyzer import analyze_event
+from .backtest import ReplayEvent, _prepare_bars, _replay_symbols, load_jsonl, run_historical_backtest
 from .dedup_filter import rth
 from .etf_universe import CATALOG, CIK_TO_TICKER, select_etf_candidates
-from .models import utcstamp
-from .sources import _SEC_LIMITER, TokenBucketRateLimiter, get_body, parse_rss_or_atom
+from .models import EventCluster, VerificationBundle, utcstamp
+from .sources import SourceError, _SEC_LIMITER, TokenBucketRateLimiter, get_body, parse_rss_or_atom
 from .technical import Bar
+from .verifier import PRIMARY, retrieve_primary_text
 
 _FED = 'https://www.federalreserve.gov/feeds/press_monetary.xml'
 _BEA = 'https://apps.bea.gov/rss/rss.xml'
@@ -297,3 +299,146 @@ def export_pit(client, sec_user_agent, start, end, output, cfg, *, min_move_pct=
     if run_sweep:
         write_replay_report(output,events,bars,cfg,forbidden=forbidden,manifest=manifest)
     return manifest
+
+
+_AI_DATASET = 'OFFLINE_AI_TEXT_HYPOTHESIS_REPLAY'
+_AI_ORIGINAL_LIMITER = TokenBucketRateLimiter(2)
+_AI_CACHE_VERSION = 1
+
+
+def load_catalysts(path):
+    return [OfficialCatalyst(id=d['id'],source=d['source'],underlying=d['underlying'],
+                             published_at=utcstamp(d['published_at']),provenance=d['provenance'])
+            for d in (json.loads(line) for line in Path(path).read_text(encoding='utf-8').splitlines() if line.strip())]
+
+
+def _analysis_rows(catalysts, env_path, secrets, target, reuse_cache, max_calls):
+    if type(max_calls) is not int or not 0<=max_calls<=40:
+        raise ValueError('INVALID_RESEARCH_CALL_BUDGET')
+    cached={}
+    if reuse_cache and target.is_file():
+        for line in target.read_text(encoding='utf-8').splitlines():
+            row=json.loads(line)
+            if row.get('version')==_AI_CACHE_VERSION:
+                cached[(row['id'],row['published_at'],row.get('provenance'))]=row
+    rows=[]
+    calls=0
+    refused=None
+    research_secrets=replace(secrets,ai_event_llm_reasoning_effort='low')
+    for event in catalysts:
+        when=event.published_at.isoformat()
+        key=event.id,when,event.provenance
+        if key in cached:
+            rows.append(cached[key])
+            continue
+        entry=PRIMARY.get(event.source)
+        row=dict(version=_AI_CACHE_VERSION,id=event.id,source=event.source,underlying=event.underlying,
+                 published_at=when,provenance=event.provenance,verified=False,text_len=0,stance='WATCH',
+                 confidence=0.,assets=[],model=None,status='DOCUMENT_UNAVAILABLE')
+        if entry is None:
+            rows.append(row)
+            continue
+        if calls>=max_calls and refused is None:
+            rows.append(dict(row,status='CALL_BUDGET'))
+            continue
+        if refused is None:
+            try:
+                text=retrieve_primary_text(event.source,entry[0],event.provenance,'',
+                        sec_user_agent=secrets.sec_edgar_user_agent,sec_limiter=_AI_ORIGINAL_LIMITER)
+            except SourceError as exc:
+                text=None
+                if exc.code.startswith('ACCESS_BLOCKED_') or exc.code in ('HTTP_429','HTTP_503'):
+                    refused=exc.code
+                    row['status']='OFFICIAL_SOURCE_BLOCKED'
+            except (OSError,ValueError,TimeoutError):
+                text=None
+        else:
+            rows.append(dict(row,status='OFFICIAL_FETCH_HALTED'))
+            continue
+        if text:
+            title={'sec-8k':'Official SEC Form 8-K','fed':'Official Federal Reserve release',
+                   'bea':'Official BEA release'}.get(event.source,'Official release')
+            cluster=EventCluster(event.id,event.published_at,title,'macro' if event.source in ('fed','bea') else 'corporate',
+                                 (event.underlying,),0,'QUEUED',())
+            evidence=dict(id='E1',title=title,origin=entry[0],published_at=when,text=text)
+            bundle=VerificationBundle((evidence,),.88,True,'PRIMARY_DOCUMENT_RETRIEVED')
+            calls+=1
+            analysis=analyze_event(cluster,bundle,env_path,research_secrets)
+            row.update(verified=True,text_len=len(text),stance=analysis.stance,confidence=analysis.confidence,
+                       assets=[asdict(a) for a in analysis.assets],model=analysis.model,
+                       status=analysis.summary if analysis.summary in ('MODEL_UNAVAILABLE','AI_NOT_CONFIGURED','MODEL_OUTPUT_REJECTED')
+                       else 'ANALYZED')
+            if row['status']=='ANALYZED':
+                cached[key]=row
+                _write(target,cached.values(),jsonl=True)
+        rows.append(row)
+    return rows,calls,refused
+
+
+def _text_hypotheses(catalysts, rows, bars, cfg, forbidden):
+    candidates={c.id:c for c in catalysts}
+    result=[]
+    mapping=Counter()
+    for row in rows:
+        if not row['verified'] or row['stance'] not in ('LONG','SHORT') or row['confidence']<cfg.analysis.min_confidence:
+            continue
+        catalyst=candidates[row['id']]
+        direction=row['stance']
+        assets=sorted((a for a in row['assets'] if a['underlying']==catalyst.underlying and a['direction']==direction
+                       and a['confidence']>=cfg.analysis.min_confidence),key=lambda a:a['confidence']*a['strength'],reverse=True)
+        if not assets:
+            mapping['no_same_underlying_qualified_asset']+=1
+            continue
+        t=first_tradable_available_at(catalyst.published_at,confirm_minutes=5)
+        for spec in select_etf_candidates(catalyst.underlying,direction,forbidden):
+            done=[b for b in bars.get((spec.ticker,'intraday'),()) if b.end<=t]
+            daily=sum(b.end<=t for b in bars.get((spec.ticker,'daily'),()))
+            if done and daily>=15:
+                last=max(done,key=lambda b:b.end)
+                if last.volume>0 and t-last.end<=timedelta(minutes=7):
+                    result.append(ReplayEvent(catalyst.id,catalyst.published_at,t,catalyst.underlying,direction,
+                                              spec.ticker,assets[0]['hold_days']))
+                    break
+        else:
+            mapping['missing_eligible_etf_history']+=1
+    return result,dict(mapping)
+
+
+def _research_comparisons(proxy, hypotheses, bars, cfg, forbidden):
+    all_events=proxy+hypotheses
+    index=_prepare_bars(bars,_replay_symbols(all_events))
+
+    def run(events,config=cfg,*,atr=None,ablation=False):
+        return run_historical_backtest(events,bars,config,dataset=_AI_DATASET,forbidden=forbidden,
+                                       compare_without_priced_in=ablation,_indexed=index,atr_stop_mult=atr).to_dict()
+
+    groups={}
+    for name,events in (('A1_price_proxy',proxy),('A2_price_proxy_ex_mstr',[e for e in proxy if e.underlying!='MSTR']),
+                        ('B_offline_ai_text',hypotheses)):
+        base=run(events,ablation=True)
+        groups[name]=dict(baseline=base,one_slot=run(events,replace(cfg,risk=replace(cfg.risk,max_open_positions=1)))['results'],
+            fixed_6_3=run(events,replace(cfg,decision=replace(cfg.decision,underlying_take_profit_pct=6.,underlying_stop_loss_pct=3.)))['results'],
+            atr={str(x):run(events,atr=x)['results'] for x in (.75,1.)},
+            protection={f'{style}/{stop}':run(events,replace(cfg,execution=replace(cfg.execution,protection_style=style,
+                             stop_order_type=stop)))['results'] for style in ('trigger_oco','post_fill_oco') for stop in ('STOP_LIMIT','STOP')})
+    return groups
+
+
+def run_ai_text_research(catalysts, bars, base_cfg, env_path, secrets, output_dir, *, forbidden=(),
+                         reuse_cache=True, max_calls=40, proxy_events=None):
+    """Research only: modern model hypotheses from official documents, never account or OHLCV inputs."""
+    out=Path(output_dir)
+    out.mkdir(mode=0o700,parents=True,exist_ok=True)
+    catalysts=sorted(catalysts,key=lambda c:(c.published_at,c.id))
+    if proxy_events is None:
+        proxy_events=load_jsonl(out/'events.jsonl')
+    rows,calls,refused=_analysis_rows(catalysts,env_path,secrets,out/'ai_decisions.jsonl',reuse_cache,max_calls)
+    hypotheses,skips=_text_hypotheses(catalysts,rows,bars,base_cfg,forbidden)
+    _write(out/'ai_events.jsonl',(asdict(e) for e in hypotheses),jsonl=True)
+    summary=dict(dataset=_AI_DATASET,catalysts=len(catalysts),llm_calls=calls,official_fetch_halt=refused,
+                 status_counts=dict(Counter(row['status'] for row in rows)),
+                 stance_counts=dict(Counter(row['stance'] for row in rows if row['status']=='ANALYZED')),
+                 signals=len(hypotheses),signal_mapping_skips=skips)
+    _write(out/'research_report.json',dict(summary=summary,decisions=rows,
+        cohorts=_research_comparisons(list(proxy_events),hypotheses,bars,base_cfg,forbidden)))
+    return summary

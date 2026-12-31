@@ -47,6 +47,7 @@ def main(argv=None):
     parser.add_argument('--out-dir',type=Path,help='时点回放私有数据目录，默认 state-dir/pit_replay')
     parser.add_argument('--min-move-pct',type=float,default=.15,help='方向代理的最小初始价格变化百分比')
     parser.add_argument('--run-sweep',action='store_true',help='导出后在同目录写入参数敏感性报告')
+    parser.add_argument('--ai-research',action='store_true',help='使用同目录官方公开原文做独立 AI 研究，最多 40 次模型调用')
     args=parser.parse_args(argv)
     if (args.events or args.bars or args.recorded) and (not args.backtest or not args.bars or (bool(args.events)==args.recorded)):
         parser.error('PIT 回放需 --backtest --bars 并二选一 --events 或 --recorded')
@@ -58,6 +59,8 @@ def main(argv=None):
         parser.error('导出参数需要 --export-pit')
     if args.run_sweep and not (args.export_pit or args.backtest and args.events and args.bars):
         parser.error('扫描参数需要 --export-pit 或 --backtest --events --bars')
+    if args.ai_research and (not (args.backtest and args.events and args.bars) or args.run_sweep or args.offline):
+        parser.error('AI 研究需要 --backtest --events --bars，不可混用离线模式或参数扫描')
     now=datetime.now(timezone.utc)
     db=Path(args.state_dir)/'ai_event.db'
     try:
@@ -91,6 +94,16 @@ def main(argv=None):
             summary={k:manifest[k] for k in ('dataset','official_events_by_source','replay_events','skipped')}
             _show(summary)
             return 0
+        if args.ai_research:
+            from .pit_export import load_catalysts, run_ai_text_research
+
+            folder=args.events.parent
+            result=run_ai_text_research(load_catalysts(folder/'catalysts.jsonl'),load_jsonl(args.bars,bars=True),
+                                        cfg,args.env,load_ai_event_secrets(args.env),folder,
+                                        forbidden=get_forbidden_dual_etf_tickers(dual),proxy_events=load_jsonl(args.events))
+            _show(result)
+            failures=result['status_counts'].get('MODEL_UNAVAILABLE',0)+result['status_counts'].get('AI_NOT_CONFIGURED',0)
+            return int(bool(result['official_fetch_halt']) or failures>result['llm_calls']*.2)
         store=AiEventStore(db)
         if args.backtest:
             if args.bars:

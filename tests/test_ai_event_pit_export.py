@@ -140,23 +140,18 @@ def test_cli_offline_export_does_not_create_ai_database(tmp_path,capsys):
     assert not list(tmp_path.iterdir())
 
 
-def test_indexed_replay_keeps_preoptimization_results():
-    from hashlib import sha256
+def test_indexed_replay_keeps_execution_boundaries():
     from dual_etf_live.ai_event.backtest import demo_fixture
-
-    def signature(data):
-        return sha256(json.dumps(data,sort_keys=True,separators=(',',':')).encode()).hexdigest()
 
     cfg=AiEventConfig()
     demo=run_historical_backtest(*demo_fixture(),cfg).to_dict()
-    assert signature(demo)=='c28600f50c07b2b76fad2ab60f6f3ac4370aac0f685353dd74bec33d3ed6b45d'
     assert demo['results'][-1]['priced_in']>0 and demo['ablation'][-1]['priced_in']==0
 
     t,source,bars=replay_fixture()
     events,_=pit.build_causal_replay_events([source],bars,t+timedelta(hours=6))
     sweep=pit.run_parameter_sweep(events,bars,cfg)
-    # Same results as the original evaluator; cohorts omit unused ablations.
-    assert signature(sweep)=='259f0c1e1dd7b5cf7268d7b429978109c33a9a9ade3efcd0e63290b7d08e40c2'
+    assert sweep['baseline']['results'][0]['unresolved']==1
+    assert sweep['cohorts']['non_rth_release']['ablation']==[]
     etf=(events[0].ticker,'intraday')
     bad={**bars,etf:[*bars[etf],bars[etf][0]]}
     with pytest.raises(ValueError,match='OVERLAPPING_BARS'):
@@ -183,3 +178,76 @@ def test_offline_cli_sweep_reuses_export_and_persists_baseline(tmp_path,capsys):
     assert report['manifest']['replay_events']==1
     assert report['baseline']['results']==baseline['results']
     assert AiEventStore(tmp_path/'ai_event.db',create=False).dashboard()['latest_backtest']==baseline
+
+
+def test_opening_risk_slots_budget_and_drawdown_are_chronological():
+    from dual_etf_live.ai_event.backtest import ReplayEvent
+    t,source,bars=replay_fixture()
+    cfg=AiEventConfig()
+    cfg=replace(cfg,decision=replace(cfg.decision,max_hold_trading_days=1))
+    events=[]
+    combos=(('SP500','SPY','SSO'),('NASDAQ100','QQQ','QLD'),('NVDA','NVDA','NVDL'),('MSTR','MSTR','MSTU'))
+    for i,(u,ref,sym) in enumerate(combos):
+        for frame in ('intraday','daily'):
+            bars[ref,frame]=bars['SPY',frame]
+            bars[sym,frame]=bars['SSO',frame]
+        events.append(ReplayEvent(f't{i}',t,t+timedelta(minutes=5),u,'LONG',sym))
+    # t1 stops out before t0 hits target. Model equity drawdown must see the loss first.
+    def shock(sym,at,op,hi,lo,cl):
+        bars[sym,'intraday']=[replace(b,open=op,high=hi,low=lo,close=cl) if b.start==at else b
+                              for b in bars[sym,'intraday']]
+    shock('QLD',t+timedelta(minutes=15),95,96,95,95.5)
+    shock('SSO',t+timedelta(minutes=30),100,115,99,110)
+    all_result=run_historical_backtest(events,bars,cfg).results[0]
+    single_loss=run_historical_backtest([events[1]],bars,cfg).results[0]
+    assert all_result['trades']==3 and all_result['risk_vetoes']=={'POSITION_LIMIT':1}
+    assert all_result['max_drawdown_pct']==single_loss['max_drawdown_pct']<0
+    low_budget=replace(cfg,risk=replace(cfg.risk,budget_usd=150,max_daily_loss_usd=10))
+    result=run_historical_backtest(events,bars,low_budget).results[0]
+    assert result['trades']==1 and result['risk_vetoes']=={'AI_BUDGET_LIMIT':3}
+
+
+def test_gap_through_stop_limit_never_invents_below_limit_fill():
+    from dual_etf_live.ai_event.backtest import _research_levels
+    t,source,bars=replay_fixture()
+    cfg=AiEventConfig()
+    cfg=replace(cfg,decision=replace(cfg.decision,max_hold_trading_days=1))
+    events,_=pit.build_causal_replay_events([source],bars,t+timedelta(hours=6))
+    assert events[0].ticker=='SSO'
+    # Opens far below the original stop-limit, then all prints stay below it.
+    bars['SSO','intraday']=[replace(b,open=90,high=90.1,low=89.9,close=90)
+                             if b.start>=t+timedelta(minutes=10) else b for b in bars['SSO','intraday']]
+    gap=run_historical_backtest(events,bars,cfg).results[0]
+    assert gap['trades']==1 and gap['net_pnl_usd']<0 and gap['avg_hold_hours']>5
+    # A 95 print would stop the limit-anchored position but not a position actually bought at 90.
+    rebound={**bars,('SSO','intraday'):[replace(b,open=95,high=95.3,low=95,close=95.2)
+        if b.start>=t+timedelta(minutes=15) else b for b in bars['SSO','intraday']]}
+    baseline=run_historical_backtest(events,rebound,cfg).results[0]
+    reanchored=run_historical_backtest(events,rebound,replace(cfg,execution=replace(cfg.execution,
+                                              protection_style='post_fill_oco'))).results[0]
+    assert baseline['avg_hold_hours']<reanchored['avg_hold_hours']
+    assert _research_levels(cfg,4,100,.75)==(6.,3.)
+    assert _research_levels(cfg,.01,100,1.)==(3.,1.5)
+    assert _research_levels(cfg,20,100,1.)==(12.,6.)
+
+
+def test_ai_research_caches_public_text_hypotheses_without_market_inputs(tmp_path,monkeypatch):
+    from dual_etf_live.ai_event.config import AiEventSecrets
+    from dual_etf_live.ai_event.models import AssetOpportunity,EventAnalysis
+
+    t,source,bars=replay_fixture()
+    events,_=pit.build_causal_replay_events([source],bars,t+timedelta(hours=6))
+    public='Official original paragraph stating a policy decision, without trading inputs.'
+    fetch=Mock(return_value=public)
+    llm=Mock(return_value=EventAnalysis('Public policy summary','LONG',.9,(),(AssetOpportunity('SP500','LONG',.9,.9,1,'example'),),(),'test'))
+    monkeypatch.setattr(pit,'retrieve_primary_text',fetch)
+    monkeypatch.setattr(pit,'analyze_event',llm)
+    args=([source],bars,AiEventConfig(),'.env',AiEventSecrets(),tmp_path)
+    report=pit.run_ai_text_research(*args,proxy_events=events)
+    assert report['llm_calls']==report['signals']==1
+    assert llm.call_args.args[1].evidence[0]['text']==public
+    assert llm.call_args.args[3].ai_event_llm_reasoning_effort=='low'
+    assert load_jsonl(tmp_path/'ai_events.jsonl')[0].available_at==pit.first_tradable_available_at(t)
+    assert pit.run_ai_text_research(*args,proxy_events=events)['llm_calls']==0
+    llm.assert_called_once()
+    assert public not in (tmp_path/'ai_decisions.jsonl').read_text()

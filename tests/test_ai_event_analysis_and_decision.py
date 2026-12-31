@@ -149,3 +149,34 @@ def test_premarket_plan_waits_for_completed_opening_bar(clock,opening_bar,action
     assert (plan.action,plan.reason)==(action,reason)
     if action=='BUY':
         assert plan.ticker=='SSO' and plan.entry>0
+
+
+def test_edgar_index_reads_only_bounded_same_accession_documents(monkeypatch):
+    from dual_etf_live.ai_event import verifier
+
+    folder='/Archives/edgar/data/1730168/000173016826000089/'
+    host='https://www.sec.gov'
+    url=host+folder+'0001730168-26-000089-index.htm'
+    def row(link, label):
+        return f'<tr><td><a href="{link}">file</a></td><td>{label}</td><td>100</td></tr>'
+    index='<p>Official Broadcom filing index, issuer and documents listed with a source timestamp.</p><table>'+''.join((
+        row('https://other.example'+folder+'evil.htm','EX-99.1'),
+        row(folder.replace('000089','000090')+'wrong.htm','EX-99.1'),
+        row('/ix?doc='+folder+'%2e%2e/leak.htm','EX-99.1'),
+        row(folder+'R1.htm','8-K'),
+        row('/ix?doc='+folder+'main.htm','8-K'),
+        row(folder+'press.htm','EX-99.1'),
+    ))+'</table>'
+    ok={'Content-Type':'text/html; charset=UTF-8'}
+    mock=Mock(side_effect=[(200,ok,index.encode()),(200,ok,b'<p>'+b'Earnings released in the official exhibit. '*140+b'</p>'),
+                           (200,ok,b'<p>'+b'Material agreement details in attached filing. '*5+b'</p>')])
+    monkeypatch.setattr(verifier,'validate_safe_public_https_url',lambda u,*,hosts:u)
+    monkeypatch.setattr(verifier,'get_body',mock)
+    limiter=Mock()
+    txt=verifier.retrieve_primary_text('sec-8k','sec.gov',url,'Broadcom official filing',
+                                       sec_user_agent='Research example@example.test',sec_limiter=limiter)
+    assert 'Exhibit 99.1:' in txt and 'Form 8-K:' in txt and len(txt)<=6500
+    assert [c.args[0] for c in mock.call_args_list]==[url,host+folder+'press.htm',host+folder+'main.htm']
+    assert [c.kwargs['limit'] for c in mock.call_args_list]==[262144,1_048_576,1_048_576]
+    assert all('max_redirects' not in c.kwargs for c in mock.call_args_list)
+    assert limiter.acquire.call_count==3

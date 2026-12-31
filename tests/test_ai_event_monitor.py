@@ -407,3 +407,15 @@ def test_sec_out_of_universe_scoring_leaves_official_policy_unchanged():
     assert score>=55 and subjects==('NVDA',)
     policy=event(source='white-house',tier='official',title='Executive order regarding tariffs')
     assert score_event_importance(policy)==(65,'policy',())
+
+
+@pytest.mark.parametrize('tier,title,excerpt',[
+    ('wire','Petrobras Concludes Acquisition of Regional Asset',''),
+    ('wire','SABESP Reports Social Tariff Expansion',''),
+    ('issuer','European issuer reports earnings',''),
+])
+def test_non_macro_wire_and_issuer_without_subjects_are_demoted(tier,title,excerpt):
+    assert score_event_importance(event(source='alpaca',tier=tier,title=title,excerpt=excerpt))[0]==49
+    headline='United States Federal Reserve announces monetary policy decision'
+    assert score_event_importance(event(source='alpaca',tier='wire',title=headline))[0]>=55
+    assert score_event_importance(event(source='alpaca',tier='wire',title='NVDA earnings results'))[0]>=55

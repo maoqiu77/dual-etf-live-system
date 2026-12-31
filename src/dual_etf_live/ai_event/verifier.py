@@ -2,8 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 import ipaddress
+import re
 import socket
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .dedup_filter import canonical_url, normalize_title, validate_event_freshness
 from .sources import SourceError, get_body
@@ -52,27 +53,144 @@ class VisibleText(HTMLParser):
             self.parts.append(data.strip())
 
 
-def _retrieve(event,user_agent,sec_limiter):
-    origin,hosts,paths = PRIMARY[event.source]
-    if event.origin!=origin or not any(urlsplit(event.url).path.startswith(p) for p in paths):
+_SEC_INDEX = re.compile(r'(?P<folder>/Archives/edgar/data/\d{1,10}/(?P<dir>\d{18})/)(?P<accession>\d{10}-\d{2}-\d{6})-index\.html?',re.I)
+_SEC_FILE = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,149}\.(?:html?|txt)',re.I)
+_SEC_SKIP = re.compile(r'(?:^R\d+\.|financial[_-]?report|filing[_-]?summary|-index\.)',re.I)
+_SEC_EXHIBIT = re.compile(r'ex99|99[-_]1',re.I)
+
+
+class FilingLinks(HTMLParser):
+    """Read document type and links from a single EDGAR filing's table rows."""
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows=[]
+        self.row=None
+        self.cell=None
+
+    def handle_starttag(self, tag, attrs):
+        if tag=='tr':
+            self.row=([],[])
+        elif self.row is not None:
+            if tag=='td':
+                self.cell=[]
+            elif tag=='a':
+                href=dict(attrs).get('href')
+                if href:
+                    self.row[0].append(href)
+
+    def handle_endtag(self, tag):
+        if tag=='td' and self.row is not None and self.cell is not None:
+            self.row[1].append(' '.join(self.cell).strip().upper())
+            self.cell=None
+        elif tag=='tr' and self.row is not None:
+            self.rows.append(self.row)
+            self.row=self.cell=None
+
+    def handle_data(self,data):
+        if self.cell is not None and data.strip():
+            self.cell.append(data.strip())
+
+
+def _sec_document(href, folder):
+    if chr(92) in href or any(ord(c)<=32 for c in href):
         return None
-    url = validate_safe_public_https_url(event.url,hosts=hosts)
-    if event.source == 'sec-8k':
-        if not user_agent:
+    try:
+        u=urlsplit(href)
+        if u.netloc and (u.scheme!='https' or u.netloc.lower()!='www.sec.gov') or u.scheme and not u.netloc or u.fragment:
             return None
-        sec_limiter.acquire()
-    _, headers, body = get_body(url,limit=262144,headers={'User-Agent':user_agent or 'DualEtfEventMonitor/1.0'})
-    if 'html' not in headers.get('Content-Type','').casefold() and 'text/plain' not in headers.get('Content-Type','').casefold():
+        if u.path in ('/ix','/ixviewer/doc/action'):
+            q=parse_qs(u.query,max_num_fields=3)
+            if set(q)!={'doc'} or len(q['doc'])!=1:
+                return None
+            path=q['doc'][0]
+        elif u.query:
+            return None
+        else:
+            path=u.path if u.path.startswith('/') else folder+u.path
+    except ValueError:
         return None
-    parser = VisibleText()
-    parser.feed(body.decode('utf-8',errors='replace'))
-    text = ' '.join(parser.parts)
+    name=path.removeprefix(folder)
+    if not path.startswith(folder) or not _SEC_FILE.fullmatch(name) or _SEC_SKIP.search(name):
+        return None
+    return 'https://www.sec.gov'+path,name
+
+
+def _filing_documents(html, index):
+    parser=FilingLinks()
+    parser.feed(html)
+    exhibit=main=None
+    for hrefs,cells in parser.rows:
+        for href in hrefs:
+            if not (doc:=_sec_document(href,index['folder'])):
+                continue
+            url,name=doc
+            if 'EX-99.1' in cells or _SEC_EXHIBIT.search(name):
+                exhibit=exhibit or url
+            elif '8-K' in cells or '8-K/A' in cells:
+                main=main or url
+    return exhibit,main
+
+
+def _visible_text(body,headers):
+    content=headers.get('Content-Type','').casefold()
+    if 'html' not in content and 'text/plain' not in content:
+        return '', ''
+    document=body.decode('utf-8',errors='replace')
+    parser=VisibleText()
+    parser.feed(document)
+    return ' '.join(parser.parts), document
+
+
+def retrieve_primary_text(source, origin, url, title, *, sec_user_agent='', sec_limiter=None):
+    """Retrieve allowlisted original documents; never follow redirects or cross filings."""
+    entry=PRIMARY.get(source)
+    if not entry:
+        return None
+    expected,hosts,paths=entry
+    if origin!=expected or not any(urlsplit(url).path.startswith(p) for p in paths):
+        return None
+    safe=validate_safe_public_https_url(url,hosts=hosts)
+    is_sec=source=='sec-8k'
+    if is_sec:
+        if not sec_user_agent:
+            return None
+        if sec_limiter is None:
+            from .sources import _SEC_LIMITER
+            sec_limiter=_SEC_LIMITER
+        sec_limiter.acquire()
+    headers={'User-Agent':sec_user_agent if is_sec else 'DualEtfEventMonitor/1.0'}
+    _, meta, body=get_body(safe,limit=262144,headers=headers)
+    text, document=_visible_text(body,meta)
     if len(text)<80:
         return None
-    terms = {s for s in normalize_title(event.title).split() if len(s)>3}
-    if not terms or len(terms & set(normalize_title(text[:20000]).split())) < min(3,len(terms)):
+    terms={word for word in normalize_title(title).split() if len(word)>3}
+    if title and (not terms or len(terms & set(normalize_title(text[:20000]).split()))<min(3,len(terms))):
         return None
-    return text[:6500]
+    if not is_sec or not (index:=_SEC_INDEX.fullmatch(urlsplit(safe).path)):
+        return text[:6500]
+    if index['dir']!=index['accession'].replace('-',''):
+        return None
+    parts=[text[:800]]
+    for link,label,cap in zip(_filing_documents(document,index),('Exhibit 99.1','Form 8-K'),(4500,6500),strict=True):
+        if not link:
+            continue
+        file_url=validate_safe_public_https_url(link,hosts=hosts)
+        sec_limiter.acquire()
+        try:
+            _, file_meta, file_body=get_body(file_url,limit=1_048_576,headers=headers)
+        except SourceError as exc:
+            if exc.code not in ('HTTP_404','RESPONSE_LIMIT'):
+                raise
+            continue
+        contents,_=_visible_text(file_body,file_meta)
+        if len(contents)>=80:
+            parts.append(f'{label}: {contents[:cap]}')
+    return '\n\n'.join(parts)[:6500] if len(parts)>1 else None
+
+
+def _retrieve(event,user_agent,sec_limiter):
+    return retrieve_primary_text(event.source,event.origin,event.url,event.title,
+                                 sec_user_agent=user_agent,sec_limiter=sec_limiter)
 
 
 def verify_event(cluster, now, cfg, *, sec_user_agent='', sec_limiter=None, fetcher=None):

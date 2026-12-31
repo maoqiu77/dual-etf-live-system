@@ -1,0 +1,169 @@
+"""Deterministic gates; models never select prices, quantities or ETF symbols."""
+from datetime import timedelta
+import math
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+
+from ..calendar_utils import TZ_ET, get_session_close_utc, nth_nyse_trading_day_after
+from .dedup_filter import rth, validate_event_freshness
+from .etf_universe import CATALOG, select_etf_candidates, verify_etf_leverage_from_description
+from .models import TradePlan
+from .priced_in import assess_priced_in
+from .technical import calc_atr, completed, compute_technical_snapshot, quote_is_fresh, intraday_rvol
+
+
+def _cent(value,up=False):
+    return float(Decimal(str(value)).quantize(Decimal('.01'),rounding=ROUND_CEILING if up else ROUND_FLOOR))
+
+
+def make_levels(entry, atr, rr, spread_bps, slippage_bps):
+    stop_distance = max(entry*.008,atr*.35)
+    if stop_distance>entry*.04:
+        return None
+    stop = _cent(entry-stop_distance)
+    stop_limit = _cent(stop-max(.01,entry*.002))
+    roundtrip_cost = max(.01,entry*(spread_bps+2*slippage_bps)/10000)
+    target = _cent(entry+(entry-stop_limit+roundtrip_cost)*rr+roundtrip_cost,up=True)
+    ratio = (target-entry-roundtrip_cost)/(entry-stop_limit+roundtrip_cost)
+    return target,stop,stop_limit,ratio
+
+
+def compute_leveraged_etf_levels(*, entry, underlying_price, direction, leverage, underlying_tp_pct,
+                                 underlying_sl_pct, spread_bps, slippage_bps, stop_limit_buffer_pct=.5,
+                                 max_etf_sl_pct=.25, stop_order_type='STOP_LIMIT'):
+    """ETF-price proxy for the underlying move, not a cross-symbol order trigger."""
+    nums=(entry,underlying_price,underlying_tp_pct,underlying_sl_pct,spread_bps,slippage_bps,
+          stop_limit_buffer_pct,max_etf_sl_pct)
+    if (any(type(x) not in (float,int) or not math.isfinite(x) for x in nums)
+            or not 0<entry or not 0<underlying_price or not 0<underlying_sl_pct<underlying_tp_pct<100
+            or not 0<stop_limit_buffer_pct<100 or min(spread_bps,slippage_bps)<0
+            or type(leverage) is not int or abs(leverage) not in (1,2,3)
+            or direction not in ('LONG','SHORT') or (leverage>0)!=(direction=='LONG')
+            or stop_order_type not in ('STOP','STOP_LIMIT')):
+        return None
+    one=Decimal(1)
+    pct=lambda x: Decimal(str(x))/100
+    mark,base=map(lambda v:Decimal(str(v)),(entry,underlying_price))
+    tp,sl=pct(underlying_tp_pct)*abs(leverage),pct(underlying_sl_pct)*abs(leverage)
+    if sl>Decimal(str(max_etf_sl_pct)) or sl>=1:
+        return None
+    target=_cent(mark*(one+tp),up=True)
+    stop=_cent(mark*(one-sl))
+    stop_limit=_cent(Decimal(str(stop))*(one-pct(stop_limit_buffer_pct)))
+    if not 0<stop_limit<stop<entry<target:
+        return None
+    cost=max(.01,entry*(spread_bps+2*slippage_bps)/10000)
+    rr=(target-entry-cost)/(entry-(stop if stop_order_type=='STOP' else stop_limit)+cost)
+    side=1 if direction=='LONG' else -1
+    ut=float(base*(one+side*pct(underlying_tp_pct)))
+    us=float(base*(one-side*pct(underlying_sl_pct)))
+    return target,stop,stop_limit,rr,round(ut,4),round(us,4),float(tp*100),float(sl*100)
+
+
+def entry_limit(tech,quote,mode):
+    if tech.timing=='BREAKOUT_CONFIRM' and mode in ('auto','breakout_confirm'):
+        value=_cent(quote.ask_price,up=True)
+        return value if value<=quote.ask_price*1.001 else None
+    if tech.timing=='PULLBACK_LIMIT' and mode in ('auto','pullback_limit'):
+        return _cent(min(quote.ask_price,max(quote.bid_price,min(tech.vwap,tech.ema9))))
+    return None
+
+
+def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_fetcher, cfg, forbidden_tickers, now):
+    def watch(reason,**values):
+        return TradePlan(cluster.id,now,reason=reason,**values)
+    if cluster.parent_id:
+        return watch('EVENT_REVISION_REVIEW_ONLY')
+    fresh = [e for e in cluster.evidence if validate_event_freshness(e,now,cfg.filter)[0]=='FRESH']
+    if not fresh:
+        return watch('EVENT_EXPIRED_OR_UNKNOWN_TIME')
+    if not verification.verified or verification.confidence<cfg.analysis.min_confidence:
+        return watch('NOT_VERIFIED')
+    if analysis.stance=='WATCH' or analysis.confidence<cfg.analysis.min_confidence:
+        return watch('ANALYSIS_WATCH')
+    if not rth(now):
+        return watch('WAIT_FOR_RTH')
+    date = now.astimezone(TZ_ET).date()
+    entry_deadline = min(get_session_close_utc(date)-timedelta(minutes=20),now+timedelta(seconds=90))
+    if now>=entry_deadline:
+        return watch('ENTRY_WINDOW_CLOSED')
+    if not macro.directions:
+        return watch('MACRO_VETO')
+    publication = min(e.published_at for e in cluster.evidence if e.published_at is not None)
+    reason, details = 'NO_APPROVED_ASSET',{}
+    for a in sorted(analysis.assets,key=lambda x:x.strength*x.confidence,reverse=True)[:5]:
+        details = dict(underlying=a.underlying,direction=a.direction)
+        if a.direction not in macro.directions or min(a.confidence,analysis.confidence)-macro.penalty<cfg.analysis.min_confidence:
+            reason = 'DIRECTION_OR_CONFIDENCE_VETO'
+            continue
+        group = CATALOG.get(a.underlying,())
+        if not group:
+            continue
+        symbol = group[0].reference
+        q = quote_fetcher(symbol)
+        prior = bar_fetcher(symbol,now,intraday=True)
+        base = completed(prior, publication)
+        atr = calc_atr(bar_fetcher(symbol,now,intraday=False),publication)
+        if (not base or publication-base[-1].end>timedelta(hours=16) or not atr or not quote_is_fresh(q,now)):
+            reason = 'MISSING_EVENT_REFERENCE_OR_QUOTE'
+            continue
+        closed = completed(prior,now)
+        recent = [b for b in closed if b.start.astimezone(TZ_ET).date()==date and rth(b.start)]
+        v = sum(b.volume for b in recent)
+        vwap = sum((b.high+b.low+b.close)/3*b.volume for b in recent)/v if v>0 else None
+        benchmark = 0.
+        if symbol == a.underlying and symbol not in ('SPY','QQQ','IWM','TLT','GLD','XLF','XBI','XLE','SOXX','USO'):
+            benchmark_bars = bar_fetcher('SPY',now,intraday=True)
+            bp, bc = completed(benchmark_bars,publication),completed(benchmark_bars,now)
+            if not bp or not bc or abs(bp[-1].end-base[-1].end)>timedelta(minutes=5) or now-bc[-1].end>timedelta(minutes=7):
+                reason = 'NO_TIMELY_BENCHMARK'
+                continue
+            benchmark = bc[-1].close/bp[-1].close-1.
+        price = assess_priced_in(reference=base[-1].close,current=(q.bid_price+q.ask_price)/2,atr14=atr,direction=a.direction,
+                                benchmark_return=benchmark,
+                                delay_minutes=max(0,(now-publication).total_seconds()/60),rvol=intraday_rvol(closed,now),vwap=vwap,
+                                threshold=cfg.decision.priced_in_veto_threshold)
+        details['priced_in'] = price
+        if price.status in ('PRICED_IN','INSUFFICIENT_DATA') or price.divergence:
+            # Do not replace a vetoed top event thesis with a weaker correlated proxy.
+            return watch('EVENT_PRICE_DIVERGENCE' if price.divergence else price.status,**details)
+        candidates = []
+        leverage_conflict = False
+        for asset in select_etf_candidates(a.underlying,a.direction,forbidden_tickers):
+            quote = quote_fetcher(asset.ticker)
+            if quote_is_fresh(quote,now) and quote.spread_bps<=cfg.decision.max_spread_bps:
+                try:
+                    verify_etf_leverage_from_description(asset.ticker,asset.leverage,getattr(quote,'description',None))
+                except ValueError:
+                    leverage_conflict=True
+                    continue
+                candidates.append((quote.spread_bps,abs(asset.leverage),asset.ticker,asset,quote))
+        reason = 'LEVERAGE_MISMATCH' if leverage_conflict and not candidates else 'NO_LIQUID_ETF_OR_ENTRY'
+        waiting_timing = False
+        for _,_,_,asset,quote in sorted(candidates):
+            tech = compute_technical_snapshot(asset.ticker,bar_fetcher(asset.ticker,now,intraday=False),
+                        bar_fetcher(asset.ticker,now,intraday=True),quote,now,max_spread=cfg.decision.max_spread_bps)
+            entry = entry_limit(tech,quote,cfg.decision.entry_timing_mode) if tech else None
+            if tech and not entry:
+                waiting_timing = True
+            if not entry or entry<=1 or entry*cfg.risk.default_shares+cfg.backtest.fees_per_order_usd>cfg.risk.budget_usd:
+                continue
+            underlying_entry=(q.bid_price+q.ask_price)/2
+            levels=compute_leveraged_etf_levels(entry=entry,underlying_price=underlying_entry,
+                       direction=a.direction,leverage=asset.leverage,underlying_tp_pct=cfg.decision.underlying_take_profit_pct,
+                       underlying_sl_pct=cfg.decision.underlying_stop_loss_pct,spread_bps=quote.spread_bps,
+                       slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
+                       stop_order_type=cfg.execution.stop_order_type)
+            if not levels or levels[3]+1e-9<cfg.decision.min_rr_ratio:
+                reason='RISK_REWARD_OR_LEVELS_VETO'
+                continue
+            target,stop,stop_limit,rr,ut,us,et,es = levels
+            days = min(cfg.decision.max_hold_trading_days,macro.max_days,a.hold_days)
+            exit_day = nth_nyse_trading_day_after(date,days-1) if days>1 else date
+            expiry = get_session_close_utc(exit_day)-timedelta(minutes=15)
+            return TradePlan(cluster.id,now,'BUY',tech.timing,a.underlying,asset.ticker,a.direction,asset.leverage,
+                             cfg.risk.default_shares,entry,target,stop,stop_limit,rr,entry_deadline,expiry,price,
+                             entry_timing=tech.timing,underlying_entry=underlying_entry,underlying_target=ut,
+                             underlying_stop=us,etf_tp_pct=et,etf_sl_pct=es,stop_order_type=cfg.execution.stop_order_type)
+        if waiting_timing and reason=='NO_LIQUID_ETF_OR_ENTRY':
+            return watch('WAIT_FOR_ENTRY_TIMING',**details)
+    return watch(reason,**details)

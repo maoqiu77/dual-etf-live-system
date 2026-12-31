@@ -45,7 +45,7 @@ from .schwab_readonly import (
 LLM_EFFORT_KEY = 'LLM_REASONING_EFFORT'
 LLM_MODEL_KEY = 'LLM_MODEL'
 LIVE = 'SCHWAB_LIVE_TRADING_ENABLED'
-UNITS = ('dual-etf-trade.service', 'dual-etf-morning.service', 'dual-etf-ops.service')
+UNITS = ('dual-etf-trade.service', 'dual-etf-morning.service', 'dual-etf-ops.service', 'dual-etf-ai-event.service')
 COOKIE = '__Host-ops-csrf'
 
 
@@ -451,17 +451,25 @@ def build_transactions_payload(txs, *, scope, days):
 
 def create_app(cfg: OpsPanelConfig | None = None):
     from .ops_panel_ui import PAGE
+    from .ai_event.config import load_ai_event_config, load_ai_event_secrets, read_ai_event_live_enabled, update_ai_event_live_enabled
+    from .ai_event.config import public_settings, reset_ai_event_settings, save_ai_event_settings, settings_override_path
+    from .ai_event.notifier_cards import build_ai_live_switch_card
+    from .ai_event.storage import AiEventStore
     cfg = cfg or load_ops_panel_config()
     verifier = CloudflareAccessVerifier(cfg)
     broker = load_schwab_config(cfg.env)
     settings = load_config(cfg.config, env_path=cfg.env)
     redactions = (broker.app_key, broker.app_secret, broker.account_hash, cfg.aud,
                   load_llm_config(cfg.env, prefer_env_file=True).api_key, *vars(settings.notifications).values())
+    ai_credentials = load_ai_event_secrets(cfg.env)
+    redactions += tuple(getattr(ai_credentials, k) for k in ('finnhub_api_key', 'alpaca_api_key', 'alpaca_api_secret',
+                         'fmp_api_key', 'tavily_api_key', 'ai_event_schwab_account_hash', 'sec_edgar_user_agent'))
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=16384)
     secret = secrets.token_bytes(32)
     flight = threading.Lock()
     llm_flight = threading.Lock()
+    ai_flight = threading.Lock()
 
     def notify(cards):
         try:
@@ -713,6 +721,83 @@ def create_app(cfg: OpsPanelConfig | None = None):
                                 '--no-notify'], 90, redactions)
         finally:
             flight.release()
+
+    ai_config_path = cfg.config.resolve().with_name('ai_event_config.yaml')
+
+    def ai_store():
+        return AiEventStore(cfg.state_dir / 'ai_event.db', create=False)
+
+    @app.get('/api/ai-event/dashboard')
+    def ai_dashboard():
+        ai = load_ai_event_config(ai_config_path,state_dir=cfg.state_dir)
+        result = ai_store().dashboard()
+        result.update(mode=ai.mode, live_enabled=read_ai_event_live_enabled(cfg.env), budget_usd=ai.risk.budget_usd,
+                      settings=public_settings(ai,has_overrides=settings_override_path(cfg.state_dir).exists()),
+                      max_positions=ai.risk.max_open_positions, max_daily_trades=ai.risk.max_daily_trades,
+                      max_daily_loss_usd=min(ai.risk.max_daily_loss_usd, ai.risk.budget_usd*ai.risk.max_daily_loss_pct))
+        def scrub(value):
+            if isinstance(value, dict):
+                return {k: scrub(v) for k,v in value.items()}
+            if isinstance(value, list):
+                return [scrub(v) for v in value]
+            return sanitize_text(value, redactions) if isinstance(value, str) else value
+        return scrub(result)
+
+    @app.post('/api/ai-event/settings')
+    def ai_settings():
+        if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
+            return {'error': '请求来源不匹配'}, 403
+        try:
+            ai = save_ai_event_settings(ai_config_path,g.body,cfg.state_dir,state_dir=cfg.state_dir)
+        except (ValueError,OverflowError):
+            return {'error': '短线参数无效；请核对数值范围、止盈是否大于止损、日亏损上限是否超出预算'},400
+        return {'settings':public_settings(ai,has_overrides=True)}
+
+    @app.post('/api/ai-event/settings/reset')
+    def ai_reset_settings():
+        if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
+            return {'error': '请求来源不匹配'}, 403
+        if g.body:
+            return {'error': '恢复默认不接受其他参数'},400
+        try:
+            ai=reset_ai_event_settings(ai_config_path,cfg.state_dir,state_dir=cfg.state_dir)
+        except ValueError:
+            return {'error': '无法恢复默认，请核对服务器配置'},400
+        return {'settings':public_settings(ai)}
+
+    def run_ai_task(flag):
+        if not ai_flight.acquire(blocking=False):
+            return {'error': '已有 AI 短线检查在运行'}, 409
+        try:
+            return run_command([sys.executable, '-m', 'dual_etf_live.ai_event.cli', '--config', str(ai_config_path),
+                '--dual-config', str(cfg.config), '--env', str(cfg.env), '--state-dir', str(cfg.state_dir),
+                '--mode', 'paper', flag, '--no-notify'], 120, redactions)
+        finally:
+            ai_flight.release()
+
+    @app.post('/api/ai-event/scan-once')
+    def ai_scan():
+        # The daemon owns the incremental cursor when running, to avoid competing scans.
+        monitor = dotenv_values(cfg.env, interpolate=False).get('AI_EVENT_MONITOR_ENABLED') or ''
+        if monitor.strip().lower() == 'true':
+            return {'error': '请让常驻监测服务接管采集；本页可刷新进度'}, 409
+        return run_ai_task('--once')
+
+    @app.post('/api/ai-event/run-backtest')
+    def ai_backtest():
+        return run_ai_task('--backtest')
+
+    @app.post('/api/ai-event/live-switch')
+    def ai_switch():
+        enabled = g.body.get('enabled')
+        if type(enabled) is not bool or g.body.get('confirm') is not True:
+            return {'error': '请明确确认要切换的状态'}, 400
+        if enabled:
+            # Paper/PIT and account-specific protection qualification need operator
+            # verification outside this release. Do not arm from a preview response.
+            return {'error': '本版本尚未完成实盘资格验收；仅可模拟或预检'}, 409
+        update_ai_event_live_enabled(cfg.env, False, cfg.state_dir)
+        return dict(enabled=False, notified=notify(build_ai_live_switch_card(False)))
 
     @app.get('/api/logs')
     def logs():

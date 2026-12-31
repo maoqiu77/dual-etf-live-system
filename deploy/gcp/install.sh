@@ -230,3 +230,33 @@ echo "  1. 确认 $APP_DIR/.env 已填入飞书/钉钉与 Schwab App Key / Secre
 echo "  2. 首次授权（已授权可跳过）: cd $APP_DIR && uv run --no-sync schwab-check --manual-auth --show-account-hash"
 echo "  3. 验证尾盘全量行情/盘口:    cd $APP_DIR && uv run --no-sync schwab-check --check-close-quotes"
 echo "  4. 本地演练验证:             cd $APP_DIR && uv run --no-sync live-trade --mode preview"
+
+# Optional independent resident event worker. Never enable a live worker here.
+if "$UV_BIN" run --no-sync python -c 'from dotenv import dotenv_values; raise SystemExit((dotenv_values(".env", interpolate=False).get("AI_EVENT_MONITOR_ENABLED") or "").strip().lower() != "true")'; then
+  install_unit "dual-etf-ai-event.service" "[Unit]
+Description=AI event monitor (paper only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${RUN_USER}
+Group=${RUN_GROUP}
+WorkingDirectory=${APP_DIR}
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+CPUWeight=25
+Nice=5
+Restart=on-failure
+RestartSec=15
+ExecStart=${APP_DIR}/deploy/gcp/run_ai_event_monitor.sh
+
+[Install]
+WantedBy=multi-user.target"
+  sudo systemctl daemon-reload
+  sudo systemctl enable dual-etf-ai-event.service
+  sudo systemctl restart dual-etf-ai-event.service
+else
+  sudo systemctl disable --now dual-etf-ai-event.service 2>/dev/null || true
+fi

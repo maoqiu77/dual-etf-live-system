@@ -1,0 +1,161 @@
+"""Deterministic, version-aware first pass. Never calls a model."""
+from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
+import json
+import re
+import unicodedata
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, is_nyse_trading_day
+from .etf_universe import CATALOG, extract_underlyings_from_text
+from .models import EventCluster, RawEvent, utcstamp
+from .storage import dump, stamp
+
+_PREFIX = re.compile(r'^(?:(?:breaking|urgent|corrected|correction|update\s*\d*|exclusive)[:\s—–-]+)+', re.I)
+_NOISE = re.compile(r'\b(?:opinion|recap|weekly roundup|stocks to watch|form 4|10b5-1|regular quarterly dividend|preview|what to expect)\b', re.I)
+_KINDS = {
+    'earnings': r'\bguidance\b|\bearnings\b|financial results|\breports? .*quarter|item\s+2\.02',
+    'macro': r'\bfomc\b|fed(?:eral reserve)? .*rates?|consumer price index|producer price index|\bcpi\b|\bppi\b|\bpce\b|employment situation|nonfarm|\bgdp\b|personal income and outlays|monetary policy',
+    'policy': r'tariff|export controls?|executive order|sanctions?|trade ban|oil supply|opec',
+    'regulatory': r'fda .*approv|complete response letter|\brecall\b|\brestatement\b|\b(?:sec|doj)\b.{0,40}\b(?:probe|charges?|investigation)',
+    'corporate': r'acquisition|merger|resign|terminates?|material agreement|\bcontract\b|item\s+(?:1\.01|2\.05|4\.02|5\.02|7\.01|8\.01)',
+}
+_TIERS = {'official':35, 'sec':30, 'wire':25, 'issuer':20, 'aggregator':18, 'media':10}
+
+
+def canonical_url(url):
+    try:
+        p = urlsplit(url)
+        if p.scheme.lower() != 'https' or not p.hostname or p.username or p.password or p.port not in (443,None):
+            return ''
+        query = [(k,v) for k,v in parse_qsl(p.query, max_num_fields=30) if not k.lower().startswith('utm_')
+                 and k.lower() not in ('gclid','fbclid','ref','apikey','api_key','token','access_token','key','signature')]
+        return urlunsplit(('https', p.hostname.lower(), p.path or '/', urlencode(sorted(query)), ''))
+    except ValueError:
+        return ''
+
+
+def normalize_title(text):
+    t = unicodedata.normalize('NFKC', text)
+    t = _PREFIX.sub('', t)
+    t = re.sub(r'\((?:Reuters|Benzinga|AP|Bloomberg)\)', '', t, flags=re.I)
+    return ' '.join(re.findall(r'[+-]?\d+(?:\.\d+)?%?|[^\W\d_]+', t.casefold()))
+
+
+def revision_signal(title, version=''):
+    return '|'.join((version, *re.findall(
+        r'(?<!\w)[+-]?\d+(?:\.\d+)?%?|\b(?:Q[1-4]|raises?|cuts?|up|down|beats?|miss(?:es)?|approved?|rejects?|not|suspend\w*|correct\w*|withdraw\w*)\b',
+        title.lower(), flags=re.I)))
+
+
+def simhash(text):
+    weights = [0]*64
+    for token in set(text.split()):
+        bits = int.from_bytes(sha256(token.encode()).digest()[:8], 'big')
+        for i in range(64):
+            weights[i] += 1 if bits & (1 << i) else -1
+    return sum(1 << i for i,v in enumerate(weights) if v > 0)
+
+
+def rth(now):
+    now = utcstamp(now)
+    session = now.astimezone(TZ_ET).date()
+    return is_nyse_trading_day(session) and get_execution_window(session).market_open_utc <= now < get_session_close_utc(session)
+
+
+def validate_event_freshness(event, now, cfg):
+    if event.published_at is None:
+        return 'NO_TIMESTAMP', None
+    now = utcstamp(now)
+    publication = utcstamp(event.published_at)
+    ingested = (utcstamp(event.received_at)-publication).total_seconds()
+    age = (now-publication).total_seconds()
+    minutes = cfg.max_breaking_age_minutes if rth(now) else cfg.max_overnight_age_minutes
+    if ingested < -60 or age < -60:
+        return 'CLOCK_SKEW', None
+    return ('EXPIRED' if age > minutes*60 else 'FRESH'), round(max(0, ingested)*1000)
+
+
+def score_event_importance(event):
+    text = f'{event.title} {event.excerpt[:700]}'
+    subjects = tuple(dict.fromkeys(s for s in (*event.symbols, *extract_underlyings_from_text(text)) if s in CATALOG))
+    kind = next((k for k, pattern in _KINDS.items() if re.search(pattern, text, re.I)), 'other')
+    score = _TIERS.get(event.tier,0) + (30 if kind != 'other' else 0) + (20 if subjects else 0)
+    if _NOISE.search(event.title):
+        score -= 75
+    if event.tier == 'media' or (event.tier == 'sec' and kind == 'other'):
+        score = min(score, 49)
+    return max(0, min(score,100)), kind, subjects
+
+
+def event_from_dict(d):
+    return RawEvent(**{**d, 'symbols':tuple(d['symbols']), 'received_at':utcstamp(d['received_at']),
+                       'published_at':utcstamp(d['published_at']) if d['published_at'] else None,
+                       'updated_at':utcstamp(d['updated_at']) if d['updated_at'] else None})
+
+
+def cluster_from_dict(d):
+    return EventCluster(**{**d, 'first_seen':utcstamp(d['first_seen']), 'subjects':tuple(d['subjects']),
+                           'evidence':tuple(event_from_dict(e) for e in d['evidence'])})
+
+
+def ingest(db, events, now, cfg):
+    """Run in the caller's transaction, including cursor advancement."""
+    rows = list(db.execute('SELECT state,payload FROM event_clusters WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 750',
+                           (stamp(now-timedelta(hours=6)),)))
+    clusters = [replace(cluster_from_dict(json.loads(raw)), state=state) for state,raw in rows]
+    accepted = 0
+    for event in events:
+        title = normalize_title(event.title)
+        if not title:
+            continue
+        url = canonical_url(event.url)
+        event = replace(event, url=url)
+        base = f'{event.source}\n{event.external_id or url or title}'
+        revision = revision_signal(event.title, event.version)
+        # Rolling government URLs and generic titles can repeat next month.
+        issued = stamp(event.published_at) if event.published_at and event.tier in ('official','sec') else ''
+        digest = sha256(f'{base}\n{title}\n{revision}\n{issued}'.encode()).hexdigest()
+        if db.execute('SELECT 1 FROM raw_events WHERE id=?', (digest,)).fetchone():
+            continue
+        score, kind, subjects = score_event_importance(event)
+        freshness, _ = validate_event_freshness(event, now, cfg)
+        ready = score >= cfg.min_pre_score and freshness == 'FRESH' and event.tier != 'media'
+        match = parent = None
+        tokens = set(title.split())
+        h = simhash(title)
+        for c in clusters:
+            if c.kind != kind or (subjects and c.subjects and not set(subjects).intersection(c.subjects)):
+                continue
+            same_ref = any((event.external_id and (ev.source, ev.external_id) == (event.source,event.external_id))
+                           or (url and ev.url == url) for ev in c.evidence)
+            if c.revision_key != revision:
+                if same_ref:
+                    parent = c.parent_id or c.id
+                continue
+            original = normalize_title(c.headline)
+            other = set(original.split())
+            common = tokens & other
+            similarity = len(common)/len(tokens | other)
+            same_subject = bool(set(subjects) & set(c.subjects))
+            if same_ref or title == original or (len(common)>=4 and ((similarity>=.55 and (h^simhash(original)).bit_count()<=24)
+                                                  or (same_subject and similarity>=.40 and (h^simhash(original)).bit_count()<=20))):
+                match = c
+                break
+        if match:
+            state = 'QUEUED' if ready and match.state in ('LOW_SCORE','NO_TIMESTAMP','CLOCK_SKEW','EXPIRED','AWAITING_EVIDENCE') else match.state
+            evidence = match.evidence
+            if len(evidence) < 16:
+                evidence += (event,)
+            cluster = replace(match, evidence=evidence, score=max(score,match.score), state=state,
+                              subjects=tuple(dict.fromkeys((*match.subjects,*subjects))))
+            clusters.remove(match)
+        else:
+            state = 'QUEUED' if ready else freshness if freshness != 'FRESH' else 'LOW_SCORE'
+            cluster = EventCluster(digest, now, event.title, kind, subjects, score, state, (event,), revision, parent)
+        accepted += 1
+        clusters.append(cluster)
+        db.execute('INSERT INTO raw_events VALUES (?,?,?,?)', (digest,cluster.id,stamp(event.received_at),dump(event)))
+        db.execute('INSERT OR REPLACE INTO event_clusters VALUES (?,?,?,?)', (cluster.id,stamp(cluster.first_seen),cluster.state,dump(cluster)))
+    return accepted

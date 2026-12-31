@@ -1,0 +1,124 @@
+"""Independent worker CLI; default paper, no network for status or demo replay."""
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+
+from ..config import load_config
+from ..notifier import dispatch_notifications
+from ..schwab_readonly import create_readonly_client, load_schwab_config, SchwabReadOnlyError
+from .backtest import demo_fixture,load_jsonl,load_recorded_events,run_historical_backtest
+from .config import load_ai_event_config, load_ai_event_secrets, read_ai_event_live_enabled, settings_override_path
+from .etf_universe import get_forbidden_dual_etf_tickers
+from .executor import LiveExecutor
+from .monitor import EventTradingOrchestrator
+from .notifier_cards import build_event_card
+from .paper_broker import PaperBroker, plan_from_dict
+from .risk import RiskManager
+from .sources import SourceRegistry, configured_sources
+from .storage import AiEventStore
+from .technical import SchwabMarketData
+
+
+def _show(data):
+    print(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False))
+
+
+def main(argv=None):
+    parser=argparse.ArgumentParser(description='AI 短线事件监测与模拟交易')
+    parser.add_argument('--config',default='ai_event_config.yaml')
+    parser.add_argument('--dual-config',default='config.yaml')
+    parser.add_argument('--env',default='.env')
+    parser.add_argument('--state-dir',default='.schwab/state')
+    parser.add_argument('--mode',choices=('paper','preview','live'))
+    parser.add_argument('--confirm-live',action='store_true')
+    parser.add_argument('--no-notify',action='store_true')
+    parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
+    action=parser.add_mutually_exclusive_group(required=True)
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status'):
+        action.add_argument('--'+name,action='store_true')
+    parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
+    parser.add_argument('--bars',type=Path,help='PIT 行情 JSONL')
+    parser.add_argument('--recorded',action='store_true',help='从 SQLite 读已记录的 BUY 决策')
+    parser.add_argument('--event-id',help='使用已记录的计划做预检；不会认证生产保护能力')
+    args=parser.parse_args(argv)
+    if (args.events or args.bars or args.recorded) and (not args.backtest or not args.bars or (bool(args.events)==args.recorded)):
+        parser.error('PIT 回放需 --backtest --bars 并二选一 --events 或 --recorded')
+    if args.verify_broker and not args.event_id:
+        parser.error('--verify-broker 需要 --event-id')
+    now=datetime.now(timezone.utc)
+    db=Path(args.state_dir)/'ai_event.db'
+    try:
+        cfg=load_ai_event_config(args.config,state_dir=args.state_dir)
+        mode=args.mode or cfg.mode
+        if args.status:
+            store=AiEventStore(db,create=False)
+            metrics=store.dashboard(now)
+            override=settings_override_path(args.state_dir)
+            _show(dict(mode=mode,live_enabled=read_ai_event_live_enabled(args.env),
+                       state_exists=db.exists(),pending_sources=metrics['sources'],flags=metrics['flags'],
+                       has_overrides=override.exists(),settings_override_path=override.name,
+                       last_config_sync=metrics['last_config_sync']))
+            return 0
+        dual=load_config(args.dual_config,env_path=args.env)
+        store=AiEventStore(db)
+        if args.backtest:
+            if args.bars:
+                events=load_recorded_events(store) if args.recorded else load_jsonl(args.events)
+                bars=load_jsonl(args.bars,bars=True)
+                label='RECORDED_BUY_SUBSET_PIT_REPLAY' if args.recorded else 'USER_SUPPLIED_PIT_REPLAY'
+            else:
+                events,bars=demo_fixture()
+                label='SYNTHETIC_DEMO_FIXTURE'
+            result=run_historical_backtest(events,bars,cfg,dataset=label,forbidden=get_forbidden_dual_etf_tickers(dual))
+            store.save_backtest(result)
+            _show(result.to_dict())
+            return 0
+        secrets=load_ai_event_secrets(args.env)
+        client=None
+        if not args.offline:
+            try:
+                client=create_readonly_client(load_schwab_config(args.env),auth_mode='existing')
+            except (SchwabReadOnlyError,ValueError,OSError):
+                pass
+        if (mode in ('live','preview') or args.verify_broker) and client is None:
+            raise ValueError('BROKER_CLIENT_REQUIRED')
+        market=SchwabMarketData(client,dual) if client else None
+        risk=RiskManager(store,cfg,dual)
+        paper=PaperBroker(store,cfg,risk)
+        def notify(code,event_id):
+            if not args.no_notify:
+                dispatch_notifications(build_event_card(code,event_id),dual.notifications)
+        ex=LiveExecutor(client,cfg,dual,secrets,store,risk,args.env,market.quote,confirm=args.confirm_live,alert=notify) if client else None
+        if args.verify_broker:
+            with store.connect() as conn:
+                p=next(iter(store._payloads(conn,'SELECT payload FROM trade_plans WHERE id=?',(args.event_id,))),None)
+            if not p or p['action']!='BUY':
+                raise ValueError('BUY_PLAN_REQUIRED')
+            _show({'result':ex.verify_broker_capabilities(plan_from_dict(p))})
+            return 0
+        if mode=='live':
+            ex._scope()
+            if not args.confirm_live and not args.check_exits:
+                raise ValueError('LIVE_CONFIRMATION_REQUIRED')
+        worker=EventTradingOrchestrator(store,cfg,secrets,SourceRegistry(configured_sources(secrets),store,cfg.filter),paper,
+                                         market=market,executor=ex,mode=mode,env=args.env,alert=notify,config_path=args.config,state_dir=args.state_dir)
+        if args.daemon:
+            with store.lock('ai_event_monitor.lock'):
+                worker.run_daemon()
+        elif args.check_exits:
+            worker.check_exits(now)
+        else:
+            with store.lock('ai_event_monitor.lock'):
+                result=worker.run_once()
+            _show({'mode':mode,'ingested':result['ingested'],'decision_count':len(result['decisions'])})
+        return 0
+    except (Exception, KeyboardInterrupt) as exc:
+        # Credentials and URLs can appear in dependency exceptions; don't print their text.
+        print(f'AI 短线操作未完成（{type(exc).__name__}）。请核对独立配置、数据源与验收状态。',file=sys.stderr)
+        return 1
+
+
+if __name__=='__main__':
+    raise SystemExit(main())

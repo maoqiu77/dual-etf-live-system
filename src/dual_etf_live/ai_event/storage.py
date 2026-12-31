@@ -1,0 +1,161 @@
+"""Dedicated, local SQLite WAL journal; no legacy state reads/writes."""
+from contextlib import contextmanager, closing
+from datetime import datetime, timedelta, timezone
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import sqlite3
+
+from .models import utcstamp
+
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS source_cursors (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS raw_events (id TEXT PRIMARY KEY, cluster_id TEXT, received TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS raw_received ON raw_events(received);
+CREATE TABLE IF NOT EXISTS event_clusters (id TEXT PRIMARY KEY, first_seen TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS cluster_seen ON event_clusters(first_seen);
+CREATE INDEX IF NOT EXISTS cluster_queue ON event_clusters(state, first_seen);
+CREATE TABLE IF NOT EXISTS event_analyses (id TEXT PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trade_plans (id TEXT PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS positions (id TEXT PRIMARY KEY, mode TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, event_id TEXT NOT NULL, status TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trade_reviews (id TEXT PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS daily_risk_state (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS system_flags (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS audits_kind_at ON audit_logs(kind, at);
+'''
+
+
+def dump(v):
+    return json.dumps(v.to_dict() if hasattr(v, 'to_dict') else v, ensure_ascii=False, allow_nan=False)
+
+
+def stamp(t=None):
+    return utcstamp(t or datetime.now(timezone.utc)).isoformat(timespec='microseconds')
+
+
+class AiEventStore:
+    def __init__(self, db_path=Path('.schwab/state/ai_event.db'), *, create=True):
+        self.path = Path(db_path)
+        if create:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            with self.connect() as db:
+                db.execute('PRAGMA journal_mode=WAL')
+                db.executescript(SCHEMA)
+
+    @contextmanager
+    def connect(self, *, write=False, readonly=False):
+        target = self.path.absolute().as_uri() + '?mode=ro' if readonly else self.path
+        with closing(sqlite3.connect(target, timeout=5, uri=readonly)) as db, db:
+            db.execute('PRAGMA foreign_keys=ON')
+            db.execute('PRAGMA busy_timeout=5000')
+            if write:
+                db.execute('BEGIN IMMEDIATE')
+            yield db
+
+    @contextmanager
+    def lock(self, filename='ai_event.lock'):
+        fd = os.open(self.path.parent / filename, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+    def lock_analysis(self):
+        return self.lock('ai_event_analysis.lock')
+
+    @staticmethod
+    def _payloads(db, query, params=()):
+        return [json.loads(raw) for raw, in db.execute(query, params)]
+
+    def cursor(self, source):
+        with self.connect() as db:
+            rows = self._payloads(db, 'SELECT payload FROM source_cursors WHERE id=?', (source,))
+        return next(iter(rows), {})
+
+    def set_cursor(self, source, value):
+        with self.connect(write=True) as db:
+            db.execute('INSERT OR REPLACE INTO source_cursors VALUES (?,?)', (source, dump(value)))
+
+    def flag(self, key, default=None):
+        with self.connect() as db:
+            return next(iter(self._payloads(db, 'SELECT payload FROM system_flags WHERE id=?', (key,))), default)
+
+    def set_flag(self, key, value):
+        with self.connect(write=True) as db:
+            db.execute('INSERT OR REPLACE INTO system_flags VALUES (?,?)', (key, dump(value)))
+
+    def audit(self, kind, payload, at=None):
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO audit_logs(at,kind,payload) VALUES(?,?,?)', (stamp(at), kind, dump(payload)))
+
+    def recent_count(self, kind, since):
+        with self.connect() as db:
+            return db.execute('SELECT count(*) FROM audit_logs WHERE kind=? AND at>=?', (kind, stamp(since))).fetchone()[0]
+
+    def pending(self):
+        with self.connect() as db:
+            return self._payloads(db, "SELECT payload FROM event_clusters WHERE state='QUEUED' ORDER BY first_seen LIMIT 100")
+
+    def save_decision(self, cluster, verification, analysis, plan, latency, *, state='ANALYZED', market=None):
+        with self.connect(write=True) as db:
+            db.execute('UPDATE event_clusters SET state=? WHERE id=?', (state, cluster.id))
+            db.execute('INSERT OR REPLACE INTO event_analyses VALUES (?,?,?)', (cluster.id, stamp(plan.created_at), dump({
+                'event_id': cluster.id, 'verification': verification.to_dict(), 'analysis': analysis.to_dict(),
+                'latency': latency.to_dict(), 'market': market})))
+            db.execute('INSERT OR REPLACE INTO trade_plans VALUES (?,?,?)', (cluster.id, stamp(plan.created_at), dump(plan)))
+
+    def save_backtest(self, summary):
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO backtest_runs(at,payload) VALUES (?,?)', (stamp(), dump(summary)))
+
+    def dashboard(self, now=None):
+        now = now or datetime.now(timezone.utc)
+        empty = dict(events=[], analyses=[], plans=[], positions=[], reviews=[], sources=[],
+                     latest_backtest=None, latency={}, flags={}, paper_observation_days=0, paper_closed_trades=0, last_config_sync=None)
+        if not self.path.exists():
+            return empty
+        with self.connect(readonly=True) as db:
+            events = []
+            for state, raw in db.execute('SELECT state,payload FROM event_clusters WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 100',
+                                        (stamp(now-timedelta(hours=24)),)):
+                item = json.loads(raw)
+                item['state'] = state
+                # Expose headline metadata, not raw syndicated excerpts.
+                item['evidence'] = [{k: e[k] for k in ('source', 'origin', 'published_at', 'received_at')} for e in item['evidence']]
+                events.append(item)
+            analyses = self._payloads(db, 'SELECT payload FROM event_analyses ORDER BY at DESC LIMIT 50')
+            latency = {}
+            for key in ('ingest_ms', 'verification_ms', 'analysis_ms', 'end_to_end_ms'):
+                values = sorted(a['latency'][key] for a in analyses if a['latency'].get(key) is not None)
+                latency[key] = dict(n=len(values), p50=values[math.ceil(.5*len(values))-1], p95=values[math.ceil(.95*len(values))-1]) if values else None
+            for a in analyses:
+                a.pop('market', None)
+                for evidence in a['verification']['evidence']:
+                    evidence.pop('text', None)
+            positions = self._payloads(db, "SELECT payload FROM positions WHERE state NOT IN ('CLOSED','EXPIRED') LIMIT 50")
+            positions = [{k: p[k] for k in ('mode','ticker','state','qty','filled_qty','entry','protection','entry_timing',
+                          'leverage','underlying_target','underlying_stop','etf_tp_pct','etf_sl_pct','stop_order_type') if k in p}
+                         for p in positions]
+            counted = db.execute("SELECT count(*) FROM daily_risk_state WHERE id LIKE 'paper-observation:%'").fetchone()[0]
+            closed = db.execute("SELECT count(*) FROM trade_reviews WHERE id LIKE 'paper:%'").fetchone()[0]
+            sync = db.execute("SELECT at FROM audit_logs WHERE kind='CONFIG_RELOADED' ORDER BY id DESC LIMIT 1").fetchone()
+            return dict(events=events, analyses=analyses, latency=latency, paper_observation_days=counted,
+                paper_closed_trades=closed, last_config_sync=sync[0] if sync else None,
+                plans=self._payloads(db, 'SELECT payload FROM trade_plans ORDER BY at DESC LIMIT 50'),
+                positions=positions,
+                reviews=self._payloads(db, 'SELECT payload FROM trade_reviews ORDER BY at DESC LIMIT 50'),
+                sources=[dict(source=k, **{x: v for x,v in json.loads(p).items() if x in ('last_ok','last_error','seen','last_latency_ms','p50_ingest_ms','p95_ingest_ms')})
+                         for k,p in db.execute('SELECT id,payload FROM source_cursors ORDER BY id')],
+                latest_backtest=next(iter(self._payloads(db, 'SELECT payload FROM backtest_runs ORDER BY id DESC LIMIT 1')), None),
+                flags={k: bool(json.loads(v)) for k,v in db.execute("SELECT id,payload FROM system_flags WHERE id IN ('execution_frozen', 'broker_capability_verified')")})

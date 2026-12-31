@@ -25,6 +25,7 @@ live-signal = "dual_etf_live.cli:main"
 schwab-check = "dual_etf_live.schwab_cli:main"
 live-trade = "dual_etf_live.trade_cli:main"
 ops-panel = "dual_etf_live.ops_panel:main"
+ai-event-trade = "dual_etf_live.ai_event.cli:main"
 
 [build-system]
 requires = ["hatchling>=1.25"]

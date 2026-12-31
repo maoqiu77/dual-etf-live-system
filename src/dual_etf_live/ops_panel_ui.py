@@ -161,7 +161,7 @@ rect:not(.track) {fill:currentColor}
 @media(max-width:679px) {
   .identity {display:none} .brand {font-size:15px} .brand svg {width:22px}
   header .row {gap:5px; padding:8px 0} .badge {padding:3px 6px; font-size:11px}
-  nav {justify-content:space-between; gap:6px} h1 {font-size:21px}
+  nav {justify-content:space-between; flex-wrap:wrap; gap:6px} h1 {font-size:21px}
   .wrap {width:94%} section {padding:15px} .view,.stack {gap:12px}
   #header-auth {order:4} #theme {order:5}
   #search {width:100%} .statline {gap:6px} .ranks {gap:10px}
@@ -190,6 +190,7 @@ rect:not(.track) {fill:currentColor}
     <nav role="tablist" aria-label="面板导航">
       <button role="tab" id="tab-strategy" aria-controls="view-strategy" aria-selected="true">我的策略</button>
       <button role="tab" id="tab-external" aria-controls="view-external" aria-selected="false">策略外持仓</button>
+      <button role="tab" id="tab-ai-event" aria-controls="view-ai-event" aria-selected="false">AI 短线交易</button>
       <button role="tab" id="tab-ops" aria-controls="view-ops" aria-selected="false">运维与设置</button>
     </nav>
   </div>
@@ -353,6 +354,65 @@ rect:not(.track) {fill:currentColor}
       </div>
     </section>
   </div>
+  <div class="view" id="view-ai-event" role="tabpanel" aria-labelledby="tab-ai-event" hidden>
+    <section>
+      <div class="heading"><h1>AI 短线交易</h1><span class="badge" id="ai-mode">读取中</span></div>
+      <p>默认仅交易日盘前和盘中监测，常规盘评估入场。独立预算、独立账本，不修改原双策略。</p>
+      <dl class="stats" id="ai-stats"></dl>
+      <div class="actions">
+        <button id="ai-refresh">刷新状态</button><button id="ai-scan">运行一次模拟扫描</button>
+        <button id="ai-backtest">运行合成样本回放</button>
+      </div>
+      <div class="message" id="ai-status" role="status"></div>
+    </section>
+    <section>
+      <div class="heading"><h2>过去 24 小时的事件</h2><label for="ai-filter">筛选状态</label>
+        <select id="ai-filter"><option value="">全部</option><option value="ANALYZED">已分析</option><option value="AWAITING_EVIDENCE">待核实</option><option value="EXPIRED">已过期</option></select></div>
+      <div class="statline" id="ai-sources"></div><div id="ai-events"></div>
+    </section>
+    <section>
+      <h2>交易参数与止盈止损设置</h2>
+      <p>百分比按正股方向设置；ETF 委托价为估算，按 ETF 自身报价触发。保存只影响新计划，不改已有挂单和持仓。</p>
+      <div class="stats">
+        <div><label for="ai-tp-pct">正股止盈（%）</label><input id="ai-tp-pct" type="number" step="0.1" min="0.5" max="25" required></div>
+        <div><label for="ai-sl-pct">正股止损（%）</label><input id="ai-sl-pct" type="number" step="0.1" min="0.5" max="10" required></div>
+        <div><label for="ai-timing-mode">进场方式</label><select id="ai-timing-mode"><option value="auto">自动选择</option><option value="pullback_limit">回调限价</option><option value="breakout_confirm">突破确认后限价</option></select></div>
+        <div><label for="ai-stop-type">止损类型</label><select id="ai-stop-type"><option value="STOP_LIMIT">止损限价（跳空可不成交）</option><option value="STOP">止损市价（成交价不保证）</option></select></div>
+        <div><label for="ai-shares">每笔股数</label><select id="ai-shares"><option value="1">1 股</option><option value="2">2 股</option></select></div>
+        <div><label for="ai-hold-days">最长持仓（交易日）</label><select id="ai-hold-days"><option value="1">1 天</option><option value="2">2 天</option><option value="3">3 天</option></select></div>
+        <div><label for="ai-budget">独立预算（USD）</label><input id="ai-budget" type="number" step="0.01" min="0.01" max="1000000" required></div>
+        <div><label for="ai-daily-loss">单日亏损金额上限（USD）</label><input id="ai-daily-loss" type="number" step="0.01" min="0.01" max="1000000" required></div>
+      </div>
+      <p id="ai-risk-cap"></p>
+      <details id="ai-advanced-settings"><summary>更多风控与监测参数</summary>
+        <div class="stats">
+          <div><label for="ai-max-positions">最大同时持仓数</label><input id="ai-max-positions" type="number" min="1" max="20" step="1" required></div>
+          <div><label for="ai-daily-trades">每日最多入场次数</label><input id="ai-daily-trades" type="number" min="1" max="100" step="1" required></div>
+          <div><label for="ai-daily-underlyings">每日最多底层标的</label><input id="ai-daily-underlyings" type="number" min="1" max="10" step="1" required></div>
+          <div><label for="ai-cooldown">同标的冷却（分钟）</label><input id="ai-cooldown" type="number" min="1" max="1440" step="1" required></div>
+          <div><label for="ai-window-mode">监控时段</label><select id="ai-window-mode"><option value="trading_day">交易日盘前 + 盘中</option><option value="24h">全天监测</option></select></div>
+          <div><label for="ai-preopen-min">提前监测（分钟）</label><input id="ai-preopen-min" type="number" min="0" max="180" step="1" required></div>
+          <div><label for="ai-stop-buffer">止损限价缓冲（%）</label><input id="ai-stop-buffer" type="number" min="0.1" max="3" step="0.1" required></div>
+          <div><label for="ai-priced-in">定价过滤否决阈值（0–1）</label><input id="ai-priced-in" type="number" min="0.001" max="1" step="any" required></div>
+          <div><label for="ai-min-rr">最低净盈亏比</label><input id="ai-min-rr" type="number" min="1" max="10" step="any" required></div>
+          <div><label for="ai-min-conf">AI 最低置信度（0–1）</label><input id="ai-min-conf" type="number" min="0.5" max="1" step="any" required></div>
+          <div><label for="ai-max-spread">最大盘口点差（bps）</label><input id="ai-max-spread" type="number" min="0.1" max="100" step="any" required></div>
+        </div>
+      </details>
+      <p id="ai-scale-preview" aria-live="polite"></p>
+      <p id="ai-config-sync">服务器将保存并自动重读参数，不需要重启，也不改仓库默认配置。</p>
+      <div class="actions"><button type="button" class="primary" id="ai-save-settings" disabled>保存短线参数</button>
+        <button type="button" id="ai-reset-settings" disabled>恢复默认参数</button></div>
+      <div class="message" id="ai-settings-result" role="status"></div>
+    </section>
+    <section><h2>已核实事件与影响路径</h2><div id="ai-analysis"></div></section>
+    <section><h2>计划、持仓与保护</h2><div id="ai-plans"></div><div id="ai-positions"></div></section>
+    <section><h2>模拟复盘与延迟对照</h2><div id="ai-reviews"></div>
+      <p id="ai-replay-note">合成样本仅验功能，不代表历史业绩。</p><div id="ai-replay"></div></section>
+    <section class="danger"><details id="ai-danger-switch-drawer"><summary>AI 独立实盘许可</summary>
+      <p id="ai-switch-note">当前版本必须完成独立账户和保护单验收后才可开通实盘。</p>
+      <button id="ai-live-switch" disabled>暂停 AI 新入场</button></details></section>
+  </div>
   <div class="view" id="view-ops" role="tabpanel" aria-labelledby="tab-ops" hidden>
     <h1>运维与设置</h1>
   <section id="logs">
@@ -362,6 +422,7 @@ rect:not(.track) {fill:currentColor}
         <option value="dual-etf-trade.service">交易执行</option>
         <option value="dual-etf-morning.service">早间简报</option>
         <option value="dual-etf-ops.service">运维面板</option>
+        <option value="dual-etf-ai-event.service">AI 短线监测</option>
       </select>
       <button type="button" id="load-logs">读取日志</button>
     </div>
@@ -495,15 +556,16 @@ rect:not(.track) {fill:currentColor}
     root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
     try { localStorage.setItem('ops-theme', root.dataset.theme); } catch {}
   };
-  const tabs = ['strategy','external','ops'];
+  const tabs = ['strategy','external','ai-event','ops'];
   function route() {
     const hash = location.hash.slice(1);
-    const view = ['ops','reauth','logs','llm-settings','timers'].includes(hash) ? 'ops' : hash === 'external' ? hash : 'strategy';
+    const view = ['ops','reauth','logs','llm-settings','timers'].includes(hash) ? 'ops' : tabs.includes(hash) ? hash : 'strategy';
     for (const key of tabs) {
       $('view-'+key).hidden = key !== view;
       $('tab-'+key).setAttribute('aria-selected', String(key === view));
       $('tab-'+key).tabIndex = key === view ? 0 : -1;
     }
+    if (view === 'ai-event') loadAi();
     if (dialog.open) dialog.close();
     $('danger-switch-drawer').open = false;
     $('reauth-drawer').open = hash === 'reauth' || !!pending;
@@ -516,7 +578,7 @@ rect:not(.track) {fill:currentColor}
     tab.onclick = () => location.hash = name;
     tab.onkeydown = e => {
       if (!['ArrowRight','ArrowLeft'].includes(e.key)) return;
-      const target = $('tab-'+tabs[(i+(e.key==='ArrowRight'?1:2))%3]);
+      const target = $('tab-'+tabs[(i+(e.key==='ArrowRight'?1:tabs.length-1))%tabs.length]);
       target.click(); target.focus();
     };
   });
@@ -1172,6 +1234,155 @@ rect:not(.track) {fill:currentColor}
   $('load-logs').addEventListener('click', () => {
     readOutput('logs', ['load-logs','unit'], `/api/logs?unit=${encodeURIComponent($('unit').value)}`);
   });
+  let aiData = null;
+  const timingNames = {PULLBACK_LIMIT:'回调限价', BREAKOUT_CONFIRM:'突破确认'};
+  function showAiScale() {
+    const tp=$('ai-tp-pct').valueAsNumber, sl=$('ai-sl-pct').valueAsNumber;
+    if (!Number.isFinite(tp) || !Number.isFinite(sl)) { text('ai-scale-preview',''); return; }
+    const labels=['1x','2x（如 NVDL、ANTQ）','3x（如 SOXL、TQQQ）'];
+    text('ai-scale-preview',labels.map((label,i)=>`${label}：+${+(tp*(i+1)).toFixed(2)}% / −${+(sl*(i+1)).toFixed(2)}%`).join(' · ')+'（仅为日内估算）');
+  }
+  const aiFields = {
+    'ai-tp-pct':'underlying_take_profit_pct','ai-sl-pct':'underlying_stop_loss_pct',
+    'ai-timing-mode':'entry_timing_mode','ai-stop-type':'stop_order_type','ai-shares':'default_shares',
+    'ai-hold-days':'max_hold_trading_days','ai-budget':'budget_usd','ai-daily-loss':'max_daily_loss_usd',
+    'ai-max-positions':'max_open_positions','ai-daily-trades':'max_daily_trades','ai-daily-underlyings':'max_daily_underlyings',
+    'ai-cooldown':'cooldown_minutes_per_ticker','ai-window-mode':'trading_day_only','ai-preopen-min':'preopen_minutes',
+    'ai-stop-buffer':'stop_limit_buffer_pct','ai-priced-in':'priced_in_veto_threshold','ai-min-rr':'min_rr_ratio',
+    'ai-min-conf':'min_confidence','ai-max-spread':'max_spread_bps'
+  };
+  let lastAiSettings=null;
+  function showAiRiskCap() {
+    const budget=$('ai-budget').valueAsNumber, loss=$('ai-daily-loss').valueAsNumber;
+    const pct=lastAiSettings?.max_daily_loss_pct;
+    if (![budget,loss,pct].every(Number.isFinite)) { text('ai-risk-cap',''); return; }
+    text('ai-risk-cap',`有效日亏损上限：${usd(Math.min(loss,budget*pct))}（金额限制与预算的 ${+(pct*100).toFixed(2)}% 取较低者）。`);
+  }
+  function fillAiSettings(s) {
+    lastAiSettings=s;
+    for (const [id,key] of Object.entries(aiFields)) {
+      $(id).value=key==='trading_day_only' ? (s[key] ? 'trading_day' : '24h') : s[key];
+    }
+    $('ai-save-settings').disabled=false;
+    $('ai-reset-settings').disabled=!s.has_overrides;
+    showAiScale();
+    showAiRiskCap();
+  }
+  for (const id of ['ai-tp-pct','ai-sl-pct']) $(id).oninput=showAiScale;
+  for (const id of ['ai-budget','ai-daily-loss']) $(id).oninput=showAiRiskCap;
+  async function sendAiSettings(updates, reset=false) {
+    disable(['ai-save-settings','ai-reset-settings'],true);
+    try {
+      const {settings}=await api('/api/ai-event/settings'+(reset ? '/reset' : ''),updates);
+      fillAiSettings(settings);
+      message('ai-settings-result',reset ? '已清除服务器覆盖，恢复仓库默认值。' : '已保存到服务器，服务将自动重读。','good');
+      await loadAi();
+    } catch (e) { message('ai-settings-result',e.message,'bad'); }
+    finally {
+      $('ai-save-settings').disabled=!lastAiSettings;
+      $('ai-reset-settings').disabled=!lastAiSettings?.has_overrides;
+    }
+  }
+  $('ai-save-settings').onclick=()=>{
+    const updates={};
+    for (const [id,key] of Object.entries(aiFields)) {
+      const input=$(id);
+      if (!input.checkValidity()) {
+        const details=input.closest('details');
+        if (details) details.open=true;
+        input.reportValidity();
+        return;
+      }
+      const value=key==='trading_day_only' ? input.value==='trading_day' :
+        typeof lastAiSettings[key]==='number' ? Number(input.value) : input.value;
+      if (value!==lastAiSettings[key]) updates[key]=value;
+    }
+    if ($('ai-tp-pct').valueAsNumber<=$('ai-sl-pct').valueAsNumber) { message('ai-settings-result','止盈必须大于止损。','bad'); return; }
+    if ($('ai-daily-loss').valueAsNumber>$('ai-budget').valueAsNumber) { message('ai-settings-result','日亏损金额上限不能大于独立预算。','bad'); return; }
+    if (!Object.keys(updates).length) { message('ai-settings-result','没有需要保存的修改。'); return; }
+    return sendAiSettings(updates);
+  };
+  $('ai-reset-settings').onclick=()=>{
+    if (window.confirm('清除 AI 短线的服务器覆盖，恢复当前版本的默认参数？不影响已有挂单或持仓。')) return sendAiSettings({},true);
+  };
+  function renderAiEvents() {
+    if (!aiData) return;
+    const status = $('ai-filter').value;
+    const plans = new Map(aiData.plans.map(p => [p.event_id,p]));
+    table('ai-events',['首次收到（北京）','事件','来源','分数','报道数','状态 / 定价'],
+      aiData.events.filter(e => !status || e.state === status).map(e => {
+        const first = e.evidence[0];
+        return [timeLabel(e.first_seen),el('span',e.headline,'name'),first?.source,e.score,e.evidence.length,
+                pair(e.state,plans.get(e.id)?.priced_in?.status)];
+      }),[3,4],'暂无事件；请确认独立服务与来源状态');
+  }
+  function renderAi(d) {
+    aiData = d;
+    fillAiSettings(d.settings);
+    text('ai-config-sync',`${d.settings.has_overrides ? '使用服务器覆盖参数' : '使用仓库默认参数'} · 最近一次热加载：${d.last_config_sync ? timeLabel(d.last_config_sync) : '尚无记录'}。保存不改仓库文件，无需重启。`);
+    message('ai-mode', d.mode === 'paper' ? '模拟 · 不下单' : d.mode === 'preview' ? '预检 · 不下单' : '实盘配置 · 需验收', 'warn');
+    const ms = x => Number.isFinite(x) ? `${x} ms` : '—';
+    stats('ai-stats',[
+      ['独立预算',usd(d.budget_usd),`持仓上限 ${d.max_positions} · 日入场上限 ${d.max_daily_trades}`],
+      ['日亏损上限',usd(d.max_daily_loss_usd),d.flags.execution_frozen ? '已冻结入场，需对账' : '只限制新入场'],
+      ['采集 p95',ms(d.latency.ingest_ms?.p95),`采集 p50 ${ms(d.latency.ingest_ms?.p50)}`],
+      ['分析 p95',ms(d.latency.analysis_ms?.p95),`端到端 p95 ${ms(d.latency.end_to_end_ms?.p95)}`],
+      ['模拟进度',`${d.paper_observation_days} / ${d.settings.min_paper_days_before_live} 个观测日`,`平仓 ${d.paper_closed_trades} / ${d.settings.min_paper_trades_before_live} 笔 · ${d.settings.trading_day_only ? `开盘前 ${d.settings.preopen_minutes} 分钟起` : '全天监测'}`]
+    ]);
+    tags('ai-sources',d.sources.map(s=>`${s.source} · ${s.last_error || (s.last_ok ? timeLabel(s.last_ok) : '未收到')} · ${s.seen ?? 0} 条 · p95 ${ms(s.p95_ingest_ms)}`));
+    renderAiEvents();
+    table('ai-analysis',['事实与证据','影响链','多空底层','风险与定价假设'],d.analyses.map(x=>[
+      pair(x.analysis.summary,x.verification.reason + ' · ' + x.verification.evidence.map(e=>e.origin).join('、'),'name'),
+      el('span',x.analysis.paths.map(p=>p.chain).join('；'),'name'),
+      el('span',x.analysis.assets.map(a=>`${a.underlying} ${a.direction} ${Math.round(a.confidence*100)}% · ${a.hold_days} 日`).join('；'),'name'),
+      el('span',[x.analysis.pricing_hypothesis,...x.analysis.risks].filter(Boolean).join('；'),'name')
+    ]));
+    table('ai-plans',['时间','结论 / 进场方式','标的','买入限价','正股参考止盈 / 止损','ETF 止盈 / 止损','最晚离场'],d.plans.map(p=>[
+      timeLabel(p.created_at),pair(p.action,timingNames[p.entry_timing] || p.reason),p.ticker ? `${p.ticker} · ${p.leverage}x · ${p.qty} 股` : p.underlying,
+      usd(p.entry || null),p.underlying_target ? pair(usd(p.underlying_target),usd(p.underlying_stop)) : '—',
+      p.target ? pair(`${usd(p.target)} / ${usd(p.stop)}`,p.stop_order_type==='STOP' ? '止损市价' : '止损限价') : '—',timeLabel(p.exit_deadline)
+    ]),[3,4,5]);
+    table('ai-positions',['类别','ETF','股数','成交 / 限价','状态','保护'],d.positions.map(p=>[
+      p.mode,p.ticker,p.filled_qty ?? p.qty,usd(p.entry),p.state,p.protection
+    ]),[2,3]);
+    table('ai-reviews',['结束时间','ETF','类别','离场原因','净结果'],d.reviews.map(r=>[
+      timeLabel(r.closed_at),r.ticker,r.mode,r.exit_reason,usd(r.pnl)
+    ]),[4]);
+    const replay=d.latest_backtest;
+    text('ai-replay-note',replay ? `${replay.dataset} · 合成样本不构成收益证据` : '尚无回放；合成样本仅用于验功能。');
+    table('ai-replay',['延迟（分）','成交','定价否决','未成交','样本净结果','过滤前净结果'],(replay?.results || []).map((r,i)=>[
+      r.latency_minutes,r.trades,r.priced_in,r.unfilled,usd(r.net_pnl_usd),usd(replay.ablation[i]?.net_pnl_usd)
+    ]),[0,1,2,3,4,5]);
+    $('ai-live-switch').disabled = !d.live_enabled;
+    text('ai-switch-note',d.live_enabled ? 'AI 实盘许可标志目前为开启；关闭只停止新入场，不撤已有保护。' :
+      'AI 实盘许可已关闭。当前版本仅开放模拟与预检；预检通过不等于保护单已验收。');
+  }
+  async function loadAi() {
+    try { renderAi(await api('/api/ai-event/dashboard')); }
+    catch (e) { message('ai-status',e.message,'bad'); }
+  }
+  $('ai-filter').onchange = renderAiEvents;
+  $('ai-refresh').onclick = loadAi;
+  for (const [id,endpoint] of [['ai-scan','scan-once'],['ai-backtest','run-backtest']]) {
+    $(id).onclick = async () => {
+      disable(['ai-scan','ai-backtest'],true);
+      message('ai-status','运行中…');
+      try {
+        const result = await api(`/api/ai-event/${endpoint}`,{});
+        message('ai-status',result.ok ? '运行完成，已刷新结果。' : '运行未完成，请检查服务日志。',result.ok ? 'good' : 'warn');
+        await loadAi();
+      } catch (e) { message('ai-status',e.message,'bad'); }
+      finally { disable(['ai-scan','ai-backtest'],false); }
+    };
+  }
+  $('ai-live-switch').onclick = async () => {
+    if (!window.confirm('关闭 AI 实盘新入场？不会取消已有保护订单。')) return;
+    try {
+      await api('/api/ai-event/live-switch',{enabled:false,confirm:true});
+      message('ai-status','已关闭 AI 实盘新入场。','good');
+      await loadAi();
+    } catch (e) { message('ai-status',e.message,'bad'); }
+  };
   $('refresh').addEventListener('click', refresh);
   route();
   setInterval(tick, 1000);

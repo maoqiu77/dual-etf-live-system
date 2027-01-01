@@ -94,3 +94,59 @@ def test_no_network(tmp_path,monkeypatch):
     assert len(report['strict_pit_cohorts'])==4 and not report['non_strict_cached_references']['B_official_ai_cached']['strict_pit']
     row=report['strict_pit_cohorts']['A_official_causal_proxy']['baseline']['results'][0]
     assert row['active_days']>0 and row['max_daily_trades']<=3
+
+
+def review_data(move=0,breakout=False,side='LONG',now=None):
+    at=NOW
+    row=sc.make_watchlist_outcome(dict(ASSET,direction=side,hold_days=1),trigger_kind='INTRADAY',
+                                  trigger_event_id='r',recorded_at=at,from_direction='SHORT')
+    prices=[bar(at,100)]
+    for i in range(1,61):
+        px=100+move if i<=6 else 100
+        if breakout and i==7: px=102
+        prices.append(bar(at+i*sc.STEP,px,100 if i==1 else px))
+    tomorrow=NOW+timedelta(days=1)
+    opening=sc.get_execution_window(tomorrow.date()).market_open_utc
+    prices.extend(bar(opening+i*sc.STEP,100) for i in range(1,79))
+    daily=[Bar(NOW-timedelta(days=i,hours=1),NOW-timedelta(days=i),100,101,99,100,10) for i in range(20,0,-1)]
+    def lookup(sym,intra):
+        if sym not in ('SPY','NVDA'): return {}
+        return {b.end:b for b in (prices if intra else daily)}
+    sc.score_row(row,lookup,now or tomorrow+timedelta(hours=6),cfg=CFG)
+    return row
+
+
+@pytest.mark.parametrize('move,expected',[(2,'EXHAUSTION'),(-1,'DIVERGENCE'),(.1,'WAIT_AND_SEE'),(.8,'DRIFT_CONFIRMED')])
+def test_reaction_modes(move,expected):
+    p=review_data(move)['postmortem']
+    assert p['reaction_regime']==expected and p['atr14']==2 and p['window_minutes']==30
+    assert review_data(-move,side='SHORT')['postmortem']['reaction_regime']==expected
+
+
+def test_stop_before_recovery():
+    path=[bar(NOW,97),bar(NOW+sc.STEP,106)]
+    assert sc._path(path,100,1,2.5,5)==dict(mfe_pct=6,mae_pct=-3,stopped_before_working=True)
+    assert not sc._path(path[::-1],100,1,2.5,5)['stopped_before_working']
+    assert not sc._path(path[:1],100,1,2.5,5,[(NOW-sc.STEP,2)])['stopped_before_working']
+
+
+def test_breakout_causality():
+    partial=review_data(breakout=True,now=NOW+7*sc.STEP)['postmortem']
+    assert not partial['variants']['D_RANGE_BREAK']['triggered'] and partial['best_timing'] is None
+    p=review_data(breakout=True)['postmortem']
+    a,b,c,d=[p['variants'][k] for k in sc.TIMINGS]
+    assert sc.utcstamp(a['entry_at'])==NOW and sc.utcstamp(b['entry_at'])==NOW+3*sc.STEP
+    assert sc.utcstamp(c['entry_at'])==PRE+timedelta(days=1,minutes=55)
+    assert sc.utcstamp(d['entry_at'])==NOW+7*sc.STEP and d['entry_price']==100.08
+    assert all(x['status']=='CLOSED' and x['pnl_usd']<0 for x in (a,b,c,d))
+    assert p['best_timing']=='NO_TRADE'
+
+
+def test_review_summary_and_unbroken_range():
+    row=review_data()
+    assert row['postmortem']['variants']['D_RANGE_BREAK']['status']=='NOT_TRIGGERED'
+    board=sc.build_scoreboard_summary([row,dict(row,kind='PLAN_VETO')])
+    assert len(board['reviews'])==2 and board['summary']['no_trade_best_count']==1
+    assert sum(x['count'] for x in board['by_regime'])==1
+    assert [x['closed_count'] for x in board['by_timing']]==[1,1,1,0]
+    assert board['by_timing'][-1]['win_rate_pct'] is None

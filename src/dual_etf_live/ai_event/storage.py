@@ -236,7 +236,8 @@ class AiEventStore:
         from .scoreboard import make_watchlist_outcome
         for x in self.current_watchlist_map().values():
             self.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=x['trigger_kind'],
-                trigger_event_id=x['trigger_event_id'],recorded_at=x['updated_at']))
+                trigger_event_id=x['trigger_event_id'],recorded_at=x['updated_at'],
+                from_direction=x.get('previous_direction') or 'NONE',event_kind=x.get('kind') or 'other'))
 
     def _research_dashboard(self,db,now):
         from .scoreboard import build_scoreboard_summary

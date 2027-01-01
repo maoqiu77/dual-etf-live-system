@@ -142,3 +142,10 @@ def test_ai_reference_tickers(panel):
             assert f"{name}:'{specs[0].reference}'" in page
     assert 'pair(aiSymNode(x.underlying),x.in_catalog' in page
     assert 'timeNode(x.at),aiSymNode(x.underlying),move' in page
+
+
+def test_postmortem_panel(panel):
+    board=panel.c.get('/api/ai-event/dashboard',headers=panel.h).json['scoreboard']
+    assert len(board['by_regime'])==len(board['by_timing'])==4 and board['reviews']==[]
+    for name in ('ai-regime-summary','ai-timing-summary','ai-postmortem-cards'):
+        assert f'id="{name}"' in panel.home.text

@@ -479,6 +479,12 @@ rect:not(.track) {fill:currentColor}
       <dl class="stats" id="ai-scoreboard-stats"></dl>
       <h3>分组对照统计</h3><div id="ai-scoreboard-cohorts"></div>
       <p>联网补证是盘中信号的子集。拦截有效指原方向底层亏损，不等同于避免的成交损失。反转贡献为模拟平仓盈亏减按原保护条件持有的估算盈亏。</p>
+      <h3 class="ai-subhead">四种市场反应模式统计</h3><div id="ai-regime-summary"></div>
+      <p>按入池后的首个可评估时点分类，最多观察 30 分钟。MFE / MAE 为截至 T+3 的最大有利 / 不利波动，仅汇总已结算路径。</p>
+      <h3 class="ai-subhead">四种进场时机对照（含不交易基准）</h3>
+      <p class="ai-meta" id="ai-timing-note"></p><div id="ai-timing-summary"></div>
+      <div class="row ai-subhead"><h3>自动事件复盘卡</h3><span class="note" id="ai-postmortem-count"></span></div>
+      <div id="ai-postmortem-cards" class="ai-cards" role="region" aria-label="自动事件复盘卡列表" tabindex="0"></div>
       <h3 class="ai-subhead">最近 50 条跟踪明细</h3><div class="statline" id="ai-scoreboard-filters" role="group" aria-label="筛选计分明细"></div>
       <div id="ai-scoreboard-outcomes"></div>
     </section>
@@ -1646,7 +1652,37 @@ rect:not(.track) {fill:currentColor}
       pair(x.title,x.summary,'ai-reason'),aiLink(x)]),[]);
   }
   let scoreFilter='all';
+  const regimes={EXHAUSTION:['即时透支','warn'],DIVERGENCE:['消息背离','bad'],WAIT_AND_SEE:['犹豫等待确认',''],DRIFT_CONFIRMED:['顺向延续','good'],WATCH_NEUTRAL:['观望中性','']};
+  const timings={A_IMMEDIATE:'A 立即进场',B_DELAY_15M:'B 延迟 15 分钟',C_NEXT_OPEN:'C 次日 09:35 ET',D_RANGE_BREAK:'D 区间突破',NO_TRADE:'不交易最优'};
+  function renderPostmortems({by_regime:modes,by_timing:times,reviews,summary:s}) {
+    table('ai-regime-summary',['反应模式','样本','T+1 胜率 / 均分','T+3 胜率 / 均分','平均 MFE / MAE','先止损后兑现'],modes.map(x=>[
+      aiPill(...regimes[x.key]),x.count,pair(aiPercent(x.t1_hit),aiPercent(x.t1_avg)),pair(aiPercent(x.t3_hit),aiPercent(x.t3_avg)),
+      pair(aiPercent(x.avg_mfe_pct),aiPercent(x.avg_mae_pct)),x.stopped_before_working_count]));
+    text('ai-timing-note',`不交易最优 ${s.no_trade_best_count} 次 · 仅汇总方向入池信号，拦截卡不重复计数。每次假设 1 股，含滑点和手续费；缺 ETF 行情用底层 1 倍模拟。不同工具的金额不直接可比，不代表实际成交。`);
+    table('ai-timing-summary',['进场方式','已触发 / 已结束','胜率','平均收益','模拟净盈亏','平均 MAE','先止损后兑现'],times.map(x=>[
+      timings[x.key],`${x.triggered_count} / ${x.closed_count}`,aiPercent(x.win_rate_pct),aiPercent(x.avg_ret_pct),aiUsd(x.total_pnl_usd),aiPercent(x.avg_mae_pct),x.stopped_before_working_count]));
+    text('ai-postmortem-count',`最近 ${reviews.length} 条 · 事后对照，不下单`);
+    if (!reviews.length) { aiEmpty('ai-postmortem-cards','等待方向信号及首根完整行情线。'); return; }
+    $('ai-postmortem-cards').replaceChildren(...reviews.map(x=>{
+      const p=x.postmortem, card=el('article',null,'ai-card'), head=el('div',aiSymNode(x.underlying),'ai-card-head');
+      const from=mappedAi(aiStances,x.from_direction,['未入池'])[0];
+      head.append(aiPill(x.kind==='PLAN_VETO'?'拦截 · '+aiStances[x.direction][0]:from+' → '+aiStances[x.direction][0]),
+        aiPill(...mappedAi(regimes,p.reaction_regime,['待确认',''])),aiPill(x.missing_data?'行情缺失':x.settled_t3?'T+3 已结算':'跟踪中'),timeNode(x.recorded_at));
+      if(p.stopped_before_working) head.append(aiPill('先止损后兑现','warn'));
+      const detail=el('details',el('summary','查看进场对照 · '+(timings[p.best_timing]||'尚无完整结论')),'ai-card-details');
+      for(const [k,v] of Object.entries(p.variants)) {
+        const status=mappedAi({CLOSED:'已结束',PENDING:v.triggered?'持有中':'等待中',NOT_TRIGGERED:'未触发',MISSING_DATA:'行情不足'},v.status,'未知');
+        const entry=v.triggered?` · ${v.ticker} ${v.is_etf?'ETF':'底层模拟'} · ${timeLabel(v.entry_at)} 入场 ${aiUsd(v.entry_price)}`:'';
+        const exit=v.status==='CLOSED'?` · ${timeLabel(v.exit_at)} ${aiExitReasons[v.exit_reason]||v.exit_reason} ${aiUsd(v.exit_price)} · ${aiPercent(v.ret_pct)} / ${aiUsd(v.pnl_usd)} · MAE ${aiPercent(v.mae_pct)}`:'';
+        detail.append(el('p',`${timings[k]}：${status}${entry}${exit}`));
+      }
+      card.append(head,el('h3',x.event_title,'ai-card-title'),el('p',`首发 ${timeLabel(x.event_time)} · 评估起点 ${timeLabel(x.anchor_at)} · ${mappedAi(aiKinds,x.event_kind,'其他')} · ${aiPlanReasons[x.veto_reason]||''}`),
+        el('p',`首发前至评估 ${aiPercent(p.pre_move_pct)} · 随后 ${p.window_minutes??30} 分钟 ${aiPercent(p.move_30m_pct)} · 相对量 ${p.rvol_30m??'—'} · MFE / MAE ${aiPercent(p.mfe_pct)} / ${aiPercent(p.mae_pct)}`),detail);
+      return card;
+    }));
+  }
   function renderScores({summary:s,cohorts,outcomes}) {
+    renderPostmortems(aiData.scoreboard);
     const names={PREMARKET:'盘前',INTRADAY:'盘中',LEGACY_RESCUED:'其中：联网补证',WATCH_CONTROL:'观望',PLAN_VETO:'拦截',REVERSAL_EXIT:'反转平仓'};
     stats('ai-scoreboard-stats',[
       ['T+1 / T+3 方向胜率',`${aiPercent(s.t1_hit)} / ${aiPercent(s.t3_hit)}`,`已计分 ${s.t1_n} / ${s.t3_n} 条`],

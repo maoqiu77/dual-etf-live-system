@@ -176,9 +176,11 @@ class EventTradingOrchestrator:
                 now=now,divergence=divergence)
         changes = self.store.apply_watchlist_updates(items,trigger_kind=kind,trigger_event_id=event_id,now=now,position_actions=actions)
 
+        prev_map = {c['underlying']:c['from_direction'] for c in changes}
         for x in items:
             self.store.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=kind,trigger_event_id=event_id,
-                recorded_at=now,legacy_would_stall=legacy_would_stall))
+                recorded_at=now,legacy_would_stall=legacy_would_stall,from_direction=prev_map.get(x['underlying'],x['direction']),
+                event_kind=x.get('kind') or 'other'))
         return changes
 
     def score_signals(self,clock=utcnow):
@@ -186,7 +188,7 @@ class EventTradingOrchestrator:
             return {}
         with self.store.lock('ai_event_score.lock'):
             self.store.backfill_watchlist_outcomes()
-            n = settle_signal_outcomes(self.store,self.market,clock(),cfg=self.cfg) if self.market else 0
+            n = settle_signal_outcomes(self.store,self.market,clock(),cfg=self.cfg,forbidden=self.paper.risk_forbidden if self.paper else ()) if self.market else 0
             return dict(settled=n,summary=build_scoreboard_summary(self.store.all_signal_outcomes(-1))['summary'])
 
     def _track_plan(self,c,p):
@@ -242,7 +244,9 @@ class EventTradingOrchestrator:
                 for bucket,items in [('RECENT',r.recent_events),('UPCOMING',r.upcoming_events)]:
                     self.store.upsert_catalysts(items,bucket=bucket,session_date=day,now=now)
                 self.remote = tuple(dict.fromkeys((*self.remote,*self.store.upcoming_scheduled_releases(now))))
-                changes = self._sync_watchlist(r.watchlist,'PREMARKET',key,now)
+                kinds = {(e['title'],e['event_time']):e['kind'] for e in r.recent_events}
+                items = [dict(x,kind=kinds.get((x['event_title'],x['event_time']),'other')) for x in r.watchlist]
+                changes = self._sync_watchlist(items,'PREMARKET',key,now)
                 if scheduled:
                     for x in r.watchlist:
                         self._defer_pool(x,day,now,r.model,key)
@@ -286,7 +290,7 @@ class EventTradingOrchestrator:
                     return p
                 verified,result = web.verification,web.analysis
                 self.store.upsert_catalysts([web.catalyst_event],bucket='INTRADAY',session_date=day,now=now)
-                items = [dict(x,confidence=min(x['confidence'],result.confidence)) for x in web.all_assets]
+                items = [dict(x,kind=cluster.kind,confidence=min(x['confidence'],result.confidence)) for x in web.all_assets]
                 self._sync_watchlist(items,'INTRADAY',cluster.id,now,legacy_would_stall=not initial_verified)
             elif not verified.verified or web.error=='WEB_SEARCH_UNVERIFIED':
                 verified = VerificationBundle((),0.,False,web.error or 'WEB_SEARCH_NO_EVIDENCE')

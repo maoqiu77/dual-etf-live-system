@@ -46,6 +46,8 @@ class EventCluster(Record):
     evidence: tuple[RawEvent, ...]
     revision_key: str = ''
     parent_id: str | None = None
+    first_published_at: datetime | None = None
+    version: int = 0
 
 
 @dataclass(frozen=True)

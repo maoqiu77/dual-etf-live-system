@@ -179,8 +179,9 @@ def main(argv=None):
         worker=EventTradingOrchestrator(store,cfg,secrets,SourceRegistry(configured_sources(secrets),store,cfg.filter),paper,
                                          market=market,executor=ex,mode=mode,env=args.env,alert=notify,config_path=args.config,state_dir=args.state_dir)
         if args.score_signals:
-            _show(worker.score_signals())
-            return 0
+            report=worker.score_signals()
+            _show(report)
+            return 0 if report.get('ok',True) else 1
         if args.premarket_scan:
             report=worker.run_premarket_briefing(force=args.force)
             _show(report)

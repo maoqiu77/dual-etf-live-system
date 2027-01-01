@@ -61,6 +61,10 @@ def parse_analysis(text, verification, model):
             assets.append(AssetOpportunity(a['underlying'],a['direction'],_number(a['strength']),_number(a['confidence']),
                                            a['hold_days'],_text(a['rationale'])))
         stance = data['stance'] if data['verified'] is True and paths and assets else 'WATCH'
+        if stance=='WATCH':
+            assets = []
+        elif any(a.direction!=stance for a in assets):
+            raise ValueError('STANCE_ASSET_MISMATCH')
         confidence = _number(data['confidence'])
         return EventAnalysis(_text(data['summary']),stance,confidence,tuple(paths),tuple(assets),
                              tuple(_text(r,240) for r in data['risks']),model,_text(data['pricing_hypothesis']))

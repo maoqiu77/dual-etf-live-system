@@ -127,30 +127,52 @@ class AiEventSecrets:
     ai_event_llm_api_key: str = field(default='', repr=False)
     ai_event_llm_model: str = ''
     ai_event_llm_reasoning_effort: str = ''
+    ai_event_llm_use_shared: str = ''
     ai_event_allow_shared_account: str = ''
 
 
-def resolve_ai_llm_config(env_path, secrets, *, default_model=None, timeout_override=None):
-    cfg = load_llm_config(env_path)
-    base = (secrets.ai_event_llm_base_url or cfg.base_url).rstrip('/')
+def _read_env_sources(env_path):
+    def clean(source):
+        return {k:(v or '').strip() for k,v in source.items()}
+    return clean(os.environ),clean(dotenv_values(env_path,interpolate=False))
+
+
+def _pick_pair(process,file,base_key,secret_key):
+    source = process if process.get(base_key) or process.get(secret_key) else file
+    return source.get(base_key,''),source.get(secret_key,'')
+
+
+def _valid_https_base(raw):
+    base = raw.strip().rstrip('/')
     try:
         u = urlsplit(base)
-        if (u.scheme != 'https' or not u.hostname or u.username is not None or u.password is not None
-                or u.query or u.fragment or chr(92) in base or any(ord(c)<=32 for c in base) or u.port == 0):
-            raise ValueError
+        if (u.scheme=='https' and u.hostname and u.username is None and u.password is None
+                and '?' not in base and '#' not in base and chr(92) not in base
+                and not any(ord(c)<=32 or ord(c)==127 for c in base) and u.port!=0):
+            return base
     except ValueError:
-        return replace(cfg, api_key='')
-    key = secrets.ai_event_llm_api_key or (cfg.api_key if base == cfg.base_url.rstrip('/') else '')
-    model = secrets.ai_event_llm_model
-    effort = secrets.ai_event_llm_reasoning_effort
-    return replace(cfg, base_url=base, api_key=key, model=model if is_valid_model_id(model) else default_model or cfg.model,
+        pass
+    return ''
+
+
+def resolve_ai_llm_config(env_path,secrets,*,default_model=None,timeout_override=None):
+    cfg = load_llm_config(env_path)
+    base,key = secrets.ai_event_llm_base_url,secrets.ai_event_llm_api_key
+    if not (base or key) and secrets.ai_event_llm_use_shared.casefold()=='true':
+        base,key = _pick_pair(*_read_env_sources(env_path),'LLM_BASE_URL','LLM_API_KEY')
+    base,key = _valid_https_base(base),key.strip()
+    model,effort = secrets.ai_event_llm_model,secrets.ai_event_llm_reasoning_effort
+    return replace(cfg,base_url=base if key else '',api_key=key if base else '',
+                   model=model if is_valid_model_id(model) else default_model or cfg.model,
                    reasoning_effort=effort if effort in LLM_REASONING_EFFORTS else cfg.reasoning_effort,
                    timeout_seconds=timeout_override or cfg.timeout_seconds)
 
 
 def load_ai_event_secrets(env_path='.env'):
-    env = {**os.environ, **dotenv_values(env_path, interpolate=False)}
-    return AiEventSecrets(**{f.name: (env.get(f.name.upper()) or '').strip() for f in fields(AiEventSecrets)})
+    process,file = _read_env_sources(env_path)
+    env = {**file,**process}
+    env['AI_EVENT_LLM_BASE_URL'],env['AI_EVENT_LLM_API_KEY'] = _pick_pair(process,file,'AI_EVENT_LLM_BASE_URL','AI_EVENT_LLM_API_KEY')
+    return AiEventSecrets(**{f.name:env.get(f.name.upper(),'') for f in fields(AiEventSecrets)})
 
 
 def read_ai_event_live_enabled(env_path='.env'):
@@ -189,7 +211,7 @@ def _validate_config_dict(raw):
             and 1 <= w.premarket_lookback_hours <= 168 and 1 <= w.premarket_lookahead_days <= 14
             and 55 <= w.intraday_min_score <= 100 and 1 <= w.calls_per_hour <= min(w.calls_per_day,30)
             and w.calls_per_day <= 60 and 1 <= w.ticker_cooldown_minutes <= 240
-            and w.reversal_policy in ('close_only','alert_only','close_and_flip') and .5 <= w.reversal_min_confidence <= 1):
+            and w.reversal_policy in ('close_only','alert_only') and .5 <= w.reversal_min_confidence <= 1):
         raise ValueError('联网配置超出允许范围')
     if not (c.mode in ('paper', 'preview', 'live')
             and 3 <= m.burst_seconds <= m.active_seconds <= m.idle_seconds <= 900

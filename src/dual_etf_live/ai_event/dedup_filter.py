@@ -29,14 +29,17 @@ _KINDS = {
 _TIERS = {'official':35, 'sec':30, 'wire':25, 'issuer':20, 'aggregator':18, 'media':10}
 
 
-def canonical_url(url):
+def canonical_url(url, *, evidence_identity=False):
     try:
         p = urlsplit(url)
         if p.scheme.lower() != 'https' or not p.hostname or p.username or p.password or p.port not in (443,None):
             return ''
-        query = [(k,v) for k,v in parse_qsl(p.query, max_num_fields=30) if not k.lower().startswith('utm_')
-                 and k.lower() not in ('gclid','fbclid','ref','apikey','api_key','token','access_token','key','signature')]
-        return urlunsplit(('https', p.hostname.lower(), p.path or '/', urlencode(sorted(query)), ''))
+        tracking = {'gclid','fbclid','mc_cid','mc_eid','msclkid','yclid'}
+        secrets = {'apikey','api_key','token','access_token','signature'}
+        query = [(k,v) for k,v in parse_qsl(p.query,keep_blank_values=True,max_num_fields=30)
+                 if not k.lower().startswith('utm_') and k.lower() not in tracking
+                 and (evidence_identity or k.lower() not in secrets)]
+        return urlunsplit(('https',p.hostname.lower(),p.path or '/',urlencode(query),''))
     except ValueError:
         return ''
 
@@ -76,21 +79,32 @@ def rth(now):
     return bounds is not None and bounds[0] <= now < bounds[1]
 
 
-def validate_event_freshness(event, now, cfg):
-    if event.published_at is None:
+def cluster_first_published_at(cluster):
+    if cluster.first_published_at:
+        return utcstamp(cluster.first_published_at)
+    return min((utcstamp(e.published_at) for e in cluster.evidence if e.published_at),default=None)
+
+
+def validate_publication_freshness(published_at, now, cfg, *, received_at=None, max_future_seconds=0):
+    if published_at is None:
         return 'NO_TIMESTAMP', None
     now = utcstamp(now)
-    publication = utcstamp(event.published_at)
-    ingested = (utcstamp(event.received_at)-publication).total_seconds()
+    publication = utcstamp(published_at)
+    ingested = (utcstamp(received_at)-publication).total_seconds() if received_at is not None else 0
     age = (now-publication).total_seconds()
     minutes = cfg.max_overnight_age_minutes
     if rth(now):
         opening = get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc
         if not (publication < opening and now < opening + timedelta(minutes=30)):
             minutes = cfg.max_breaking_age_minutes
-    if ingested < -60 or age < -60:
+    if ingested < -max_future_seconds or age < -max_future_seconds:
         return 'CLOCK_SKEW', None
     return ('EXPIRED' if age > minutes*60 else 'FRESH'), round(max(0, ingested)*1000)
+
+
+def validate_event_freshness(event,now,cfg,*,max_future_seconds=60):
+    return validate_publication_freshness(event.published_at,now,cfg,received_at=event.received_at,
+                                          max_future_seconds=max_future_seconds)
 
 
 def score_event_importance(event):
@@ -114,6 +128,7 @@ def event_from_dict(d):
 
 def cluster_from_dict(d):
     return EventCluster(**{**d, 'first_seen':utcstamp(d['first_seen']), 'subjects':tuple(d['subjects']),
+                           'first_published_at':utcstamp(d['first_published_at']) if d.get('first_published_at') else None,
                            'evidence':tuple(event_from_dict(e) for e in d['evidence'])})
 
 
@@ -162,16 +177,20 @@ def ingest(db, events, now, cfg, *, return_new=False):
                 match = c
                 break
         if match:
-            state = 'QUEUED' if ready and match.state in ('LOW_SCORE','NO_TIMESTAMP','CLOCK_SKEW','EXPIRED','AWAITING_EVIDENCE') else match.state
+            first_pub = cluster_first_published_at(match) or event.published_at
+            if event.published_at and event.tier in ('official','sec') and first_pub:
+                first_pub = min(first_pub,event.published_at)
+            can_queue = ready and validate_publication_freshness(first_pub,now,cfg)[0]=='FRESH'
+            state = 'QUEUED' if can_queue and match.state in ('LOW_SCORE','NO_TIMESTAMP','CLOCK_SKEW','EXPIRED','AWAITING_EVIDENCE') else match.state
             evidence = match.evidence
             if len(evidence) < 16:
                 evidence += (event,)
-            cluster = replace(match, evidence=evidence, score=max(score,match.score), state=state,
+            cluster = replace(match, evidence=evidence, first_published_at=first_pub, score=max(score,match.score), state=state,
                               subjects=tuple(dict.fromkeys((*match.subjects,*subjects))))
             clusters.remove(match)
         else:
             state = 'QUEUED' if ready else freshness if freshness != 'FRESH' else 'LOW_SCORE'
-            cluster = EventCluster(digest, now, event.title, kind, subjects, score, state, (event,), revision, parent)
+            cluster = EventCluster(digest, now, event.title, kind, subjects, score, state, (event,), revision, parent, event.published_at)
         accepted += 1
         clusters.append(cluster)
         db.execute('INSERT INTO raw_events VALUES (?,?,?,?)', (digest,cluster.id,stamp(event.received_at),dump(event)))

@@ -36,6 +36,13 @@ _INSTRUMENTS = frozenset(spec.ticker for group in CATALOG.values() for spec in g
 _FORBIDDEN = frozenset('SPY QQQ GLD TLT SHY SGOV SPYM QQQM GLDM'.split())
 
 
+REFERENCE_TO_CANONICAL = {group[0].reference:name for name,group in CATALOG.items()}
+
+
+def normalize_underlying(symbol):
+    return REFERENCE_TO_CANONICAL.get(symbol,symbol)
+
+
 def extract_underlyings_from_text(text):
     return tuple(name for name, (_, _, aliases, _) in _REGISTRY.items()
                  if re.search(rf'(?<!\w)(?:{aliases})(?!\w)', text, re.I)

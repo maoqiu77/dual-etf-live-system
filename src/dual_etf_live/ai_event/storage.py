@@ -9,6 +9,8 @@ import math
 import os
 from pathlib import Path
 import sqlite3
+import time
+import re
 
 from .models import utcstamp
 
@@ -16,6 +18,7 @@ SCHEMA = '''
 CREATE TABLE IF NOT EXISTS signal_outcomes(id TEXT PRIMARY KEY,kind TEXT NOT NULL,underlying TEXT NOT NULL,direction TEXT NOT NULL,source_kind TEXT NOT NULL,recorded_at TEXT NOT NULL,settled_t3 INTEGER NOT NULL DEFAULT 0,payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS outcome_pending ON signal_outcomes(settled_t3,recorded_at);
 CREATE INDEX IF NOT EXISTS outcome_kind ON signal_outcomes(kind,recorded_at DESC);
+CREATE TABLE IF NOT EXISTS pending_web_results(event_id TEXT PRIMARY KEY,updated_at TEXT NOT NULL,status TEXT NOT NULL,payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS briefing_runs(id TEXT PRIMARY KEY,kind TEXT,session_date TEXT,at TEXT,status TEXT,payload TEXT);
 CREATE INDEX IF NOT EXISTS briefing_date ON briefing_runs(session_date,kind,at);
 CREATE TABLE IF NOT EXISTS catalyst_events(id TEXT PRIMARY KEY,bucket TEXT,event_time TEXT,session_date TEXT,updated_at TEXT,payload TEXT);
@@ -64,6 +67,10 @@ class AiEventStore:
             with self.connect() as db:
                 db.execute('PRAGMA journal_mode=WAL')
                 db.executescript(SCHEMA)
+            with self.connect(write=True) as db:
+                if 'next_eval_at' not in {row[1] for row in db.execute('PRAGMA table_info(signal_outcomes)')}:
+                    db.execute("ALTER TABLE signal_outcomes ADD COLUMN next_eval_at TEXT NOT NULL DEFAULT ''")
+                db.execute('CREATE INDEX IF NOT EXISTS outcome_next_eval ON signal_outcomes(settled_t3,next_eval_at,recorded_at)')
 
     @contextmanager
     def connect(self, *, write=False, readonly=False):
@@ -76,10 +83,19 @@ class AiEventStore:
             yield db
 
     @contextmanager
-    def lock(self, filename='ai_event.lock'):
+    def lock(self, filename='ai_event.lock', *, timeout=0.0):
         fd = os.open(self.path.parent / filename, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(.02, remaining))
             yield
         finally:
             os.close(fd)
@@ -112,6 +128,41 @@ class AiEventStore:
         with self.connect(write=True) as db:
             db.execute('INSERT INTO audit_logs(at,kind,payload) VALUES(?,?,?)', (stamp(at), kind, dump(payload)))
 
+    def safe_audit(self, kind, payload, at=None):
+        try:
+            self.audit(kind, payload, at)
+        except Exception as exc:
+            try:
+                clean = {k: v for k, v in payload.items() if k in ('type', 'code', 'reason', 'status')
+                         and isinstance(v,str) and re.fullmatch(r'[A-Za-z0-9_]{1,80}',v)}
+                line = dump(dict(at=stamp(at),kind=kind,error_type=type(exc).__name__,**clean)) + '\n'
+                fd = os.open(self.path.parent/'ai_event_fallback.log',
+                             os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,0o600)
+                try:
+                    os.fchmod(fd,0o600)
+                    os.write(fd,line.encode())
+                finally:
+                    os.close(fd)
+            except Exception:
+                pass
+
+    def save_pending_web_result(self,event_id,payload,*,status='PENDING',at=None):
+        with self.connect(write=True) as db:
+            self.write_pending_web_result(db,event_id,payload,status=status,at=at)
+
+    @staticmethod
+    def write_pending_web_result(db,event_id,payload,*,status='PENDING',at=None):
+        db.execute('INSERT OR REPLACE INTO pending_web_results VALUES(?,?,?,?)',
+                   (event_id,stamp(at),status,dump(payload)))
+
+    def get_pending_web_result(self,event_id):
+        with self.connect() as db:
+            return next(iter(self._payloads(db,"SELECT payload FROM pending_web_results WHERE event_id=? AND status='PENDING'",(event_id,))),None)
+
+    def mark_pending_web_result(self,event_id,status,at=None):
+        with self.connect(write=True) as db:
+            db.execute('UPDATE pending_web_results SET status=?,updated_at=? WHERE event_id=?',(status,stamp(at),event_id))
+
     def recent_count(self, kind, since):
         with self.connect() as db:
             return db.execute('SELECT count(*) FROM audit_logs WHERE kind=? AND at>=?', (kind, stamp(since))).fetchone()[0]
@@ -123,7 +174,21 @@ class AiEventStore:
     def save_decision(self, cluster, verification, analysis, plan, latency, *, state='ANALYZED', market=None, upsert_cluster=False):
         with self.connect(write=True) as db:
             if upsert_cluster:
-                db.execute('INSERT OR REPLACE INTO event_clusters VALUES (?,?,?,?)',(cluster.id,stamp(cluster.first_seen),state,dump(cluster)))
+                row = cluster.to_dict()
+                old = next(iter(self._payloads(db,'SELECT payload FROM event_clusters WHERE id=?',(cluster.id,))),{})
+                if old:
+                    key = lambda e: (e['source'],e['external_id'],e['url'],e['received_at'])
+                    evidence = {key(e):e for e in old['evidence']}
+                    for e in row['evidence']:
+                        evidence.setdefault(key(e),e)
+                    publications = [utcstamp(p) for p in (old.get('first_published_at'),row.get('first_published_at')) if p]
+                    row.update(evidence=list(evidence.values())[:16],score=max(old['score'],row['score']),
+                               subjects=list(dict.fromkeys(old['subjects']+row['subjects'])),
+                               first_published_at=min(publications).isoformat() if publications else None,
+                               first_seen=old['first_seen'])
+                row.update(state=state,version=int(old.get('version',0))+1)
+                db.execute('INSERT OR REPLACE INTO event_clusters VALUES (?,?,?,?)',
+                           (cluster.id,stamp(row['first_seen']),state,dump(row)))
             else:
                 db.execute('UPDATE event_clusters SET state=? WHERE id=?', (state, cluster.id))
             db.execute('INSERT OR REPLACE INTO event_analyses VALUES (?,?,?)', (cluster.id, stamp(plan.created_at), dump({
@@ -135,9 +200,11 @@ class AiEventStore:
         with self.connect(write=True) as db:
             db.execute('INSERT INTO backtest_runs(at,payload) VALUES (?,?)', (stamp(), dump(summary)))
 
-    def record_briefing_run(self,run_id,kind,session_date,status,payload,at=None):
-        with self.connect(write=True) as db:
-            db.execute('INSERT OR REPLACE INTO briefing_runs VALUES(?,?,?,?,?,?)',
+    def record_briefing_run(self,run_id,kind,session_date,status,payload,at=None,*,db=None):
+        if db is None:
+            with self.connect(write=True) as conn:
+                return self.record_briefing_run(run_id,kind,session_date,status,payload,at,db=conn)
+        db.execute('INSERT OR REPLACE INTO briefing_runs VALUES(?,?,?,?,?,?)',
                        (run_id,kind,session_date,stamp(at),status,dump(dict(payload,status=status,at=stamp(at),session_date=session_date))))
 
     def briefing_attempts(self,kind,session_date):
@@ -179,54 +246,85 @@ class AiEventStore:
         with self.connect() as db:
             return {k:json.loads(v) for k,v in db.execute('SELECT underlying,payload FROM watchlist_pool')}
 
-    def apply_watchlist_updates(self,items,*,trigger_kind,trigger_event_id,now,position_actions=None):
+    def apply_watchlist_updates(self,items,*,trigger_kind,trigger_event_id,now,position_actions=None,db=None,outcomes=None):
         from .etf_universe import CATALOG
         changes = []
         at = stamp(now)
-        with self.connect(write=True) as db:
-            for item in items:
-                sym,new = item['underlying'],item['direction']
-                old = next(iter(self._payloads(db,'SELECT payload FROM watchlist_pool WHERE underlying=?',(sym,))),{})
-                prev = old.get('direction','NONE')
-                action = (position_actions or {}).get(sym,'NONE')
-                row = dict(item,in_catalog=sym in CATALOG,trigger_kind=trigger_kind,trigger_event_id=trigger_event_id,
-                           updated_at=at,previous_direction=prev if prev!=new else old.get('previous_direction'),
-                           last_transition_at=at if prev!=new else old.get('last_transition_at'))
-                db.execute('INSERT OR REPLACE INTO watchlist_pool VALUES(?,?,?,?,?)',(sym,new,int(sym in CATALOG),at,dump(row)))
-                if prev!=new or action!='NONE':
-                    change = dict(row,from_direction=prev,to_direction=new,at=at,previous_confidence=old.get('confidence'),
-                                  previous_rationale=old.get('rationale'),position_action=action)
-                    db.execute('INSERT INTO watchlist_transitions VALUES(NULL,?,?,?,?,?)',(at,sym,prev,new,dump(change)))
-                    changes.append(change)
+        if db is None:
+            with self.connect(write=True) as conn:
+                return self.apply_watchlist_updates(items,trigger_kind=trigger_kind,trigger_event_id=trigger_event_id,
+                                                    now=now,position_actions=position_actions,db=conn,outcomes=outcomes)
+        for item in items:
+            sym,new = item['underlying'],item['direction']
+            old = next(iter(self._payloads(db,'SELECT payload FROM watchlist_pool WHERE underlying=?',(sym,))),{})
+            if old.get('updated_at') and utcstamp(now)<utcstamp(old['updated_at']):
+                continue
+            prev = old.get('direction','NONE')
+            version = int(old.get('version',0))+1
+            action = (position_actions(item,version) if callable(position_actions)
+                      else (position_actions or {}).get(sym,'NONE'))
+            row = dict(item,in_catalog=sym in CATALOG,trigger_kind=trigger_kind,trigger_event_id=trigger_event_id,
+                       updated_at=at,version=version,previous_direction=prev if prev!=new else old.get('previous_direction'),
+                       last_transition_at=at if prev!=new else old.get('last_transition_at'))
+            db.execute('INSERT OR REPLACE INTO watchlist_pool VALUES(?,?,?,?,?)',(sym,new,int(sym in CATALOG),at,dump(row)))
+            if prev!=new or action!='NONE':
+                change = dict(row,from_direction=prev,to_direction=new,at=at,previous_confidence=old.get('confidence'),
+                              previous_rationale=old.get('rationale'),position_action=action)
+                db.execute('INSERT INTO watchlist_transitions VALUES(NULL,?,?,?,?,?)',(at,sym,prev,new,dump(change)))
+                changes.append(change)
+        for outcome in outcomes or ():
+            self.upsert_outcome(db,outcome)
         return changes
 
     @staticmethod
-    def insert_outcome(db,row):
-        db.execute('INSERT OR IGNORE INTO signal_outcomes VALUES(?,?,?,?,?,?,0,?)',
-                   (row['id'],row['kind'],row['underlying'],row['direction'],row['source_kind'],stamp(row['recorded_at']),dump(row)))
+    def insert_outcome(db,row,*,next_eval_at=''):
+        db.execute('INSERT OR IGNORE INTO signal_outcomes(id,kind,underlying,direction,source_kind,recorded_at,settled_t3,payload,next_eval_at) VALUES(?,?,?,?,?,?,0,?,?)',
+                   (row['id'],row['kind'],row['underlying'],row['direction'],row['source_kind'],stamp(row['recorded_at']),dump(row),next_eval_at))
+
+    @classmethod
+    def upsert_outcome(cls,db,row):
+        raw = db.execute('SELECT payload FROM signal_outcomes WHERE id=?',(row['id'],)).fetchone()
+        if not raw:
+            cls.insert_outcome(db,row)
+            return
+        old = json.loads(raw[0])
+        patch = {k:row[k] for k in ('plan_action','veto_reason') if row.get(k)}
+        if row.get('legacy_would_stall'):
+            patch['legacy_would_stall'] = True
+        if old.get('backfilled') and not row.get('backfilled'):
+            patch.update({k:row[k] for k in ('from_direction','event_kind','direction','confidence','hold_days',
+                         'event_title','event_time','source_org','source_url','sim_params') if row.get(k) is not None and not (k=='sim_params' and old.get(k))})
+            patch['backfilled'] = False
+        if patch:
+            db.execute('UPDATE signal_outcomes SET direction=?,payload=? WHERE id=?',
+                       (patch.get('direction',old['direction']),dump(old|patch),row['id']))
 
     def record_signal_outcome(self,row):
         with self.connect(write=True) as db:
-            self.insert_outcome(db,row)
-            meta = {k:row[k] for k in ('plan_action','veto_reason') if row.get(k)}
-            if meta:
-                self.mark_outcome(db,row['id'],meta)
+            self.upsert_outcome(db,row)
 
     @staticmethod
     def mark_outcome(db,key,meta):
         db.execute('UPDATE signal_outcomes SET payload=json_patch(payload,?) WHERE id=? AND settled_t3=0',(dump(meta),key))
 
-    def update_signal_outcome(self,key,payload,*,settled_t3=0):
+    def update_signal_outcome(self,key,payload,*,settled_t3=0,next_eval_at=None):
         with self.connect(write=True) as db:
-            existing = db.execute('SELECT payload FROM signal_outcomes WHERE id=? AND settled_t3=0',(key,)).fetchone()
+            existing = db.execute('SELECT payload,next_eval_at FROM signal_outcomes WHERE id=? AND settled_t3=0',(key,)).fetchone()
             if existing:
                 old = json.loads(existing[0])
-                old.update({k:v for k,v in payload.items() if k not in ('plan_action','veto_reason')})
-                db.execute('UPDATE signal_outcomes SET payload=?,settled_t3=? WHERE id=?',(dump(old),settled_t3,key))
+                old.update({k:v for k,v in payload.items() if k not in ('plan_action','veto_reason')
+                            and not (k=='legacy_would_stall' and old.get(k))})
+                db.execute('UPDATE signal_outcomes SET payload=?,settled_t3=?,next_eval_at=? WHERE id=?',
+                           (dump(old),settled_t3,existing[1] if next_eval_at is None else next_eval_at,key))
 
-    def pending_signal_outcomes(self,limit=50):
+    def pending_signal_outcomes(self,limit=50,*,now=None):
+        sql = 'SELECT payload FROM signal_outcomes WHERE settled_t3=0'
+        args = ()
+        if now is not None:
+            sql += ' AND next_eval_at<=?'
+            args = (stamp(now),)
         with self.connect() as db:
-            return self._payloads(db,'SELECT payload FROM signal_outcomes WHERE settled_t3=0 ORDER BY recorded_at LIMIT ?',(limit,))
+            return self._payloads(db,sql+' ORDER BY next_eval_at,recorded_at LIMIT ?',(*args,limit))
 
     def all_signal_outcomes(self,limit=300):
         with self.connect() as db:
@@ -237,17 +335,24 @@ class AiEventStore:
         for x in self.current_watchlist_map().values():
             self.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=x['trigger_kind'],
                 trigger_event_id=x['trigger_event_id'],recorded_at=x['updated_at'],
-                from_direction=x.get('previous_direction') or 'NONE',event_kind=x.get('kind') or 'other'))
+                from_direction=x.get('previous_direction') or 'NONE',event_kind=x.get('kind') or 'other')|{'backfilled':True})
 
     def _research_dashboard(self,db,now):
         from .scoreboard import build_scoreboard_summary
         exists = db and db.execute("SELECT 1 FROM sqlite_master WHERE name='signal_outcomes'").fetchone()
-        board = build_scoreboard_summary(self._payloads(db,'SELECT payload FROM signal_outcomes') if exists else [])
+        rows = []
+        if exists:
+            for raw, in db.execute('SELECT payload FROM signal_outcomes'):
+                try:
+                    rows.append(json.loads(raw))
+                except (ValueError,TypeError):
+                    rows.append(None)
+        board = build_scoreboard_summary(rows)
         empty = dict(scoreboard=board,watchlist=[],watchlist_transitions=[],recent_catalysts=[],upcoming_catalysts=[],briefing={})
         if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='briefing_runs'").fetchone():
             return empty
         usage = self.web_search_quota_usage(now)
-        latest = next(iter(self._payloads(db,"SELECT payload FROM briefing_runs WHERE kind='premarket' ORDER BY at DESC LIMIT 1")),{})
+        latest = next(iter(self._payloads(db,"SELECT payload FROM briefing_runs WHERE kind IN ('premarket','premarket_manual') ORDER BY at DESC LIMIT 1")),{})
         return dict(scoreboard=board,briefing=dict(latest,hour_used=usage['hour_count'],day_used=usage['day_count']),
             watchlist=self._payloads(db,"SELECT payload FROM watchlist_pool WHERE updated_at>=? ORDER BY in_catalog DESC,direction='WATCH',updated_at DESC LIMIT 50",(stamp(now-timedelta(days=5)),)),
             watchlist_transitions=self._payloads(db,'SELECT payload FROM watchlist_transitions ORDER BY id DESC LIMIT 50'),
@@ -295,4 +400,4 @@ class AiEventStore:
                                                                                       'bootstrap_seen','backlog_seen','realtime_seen','primed_at')})
                          for k,p in db.execute('SELECT id,payload FROM source_cursors ORDER BY id')],
                 latest_backtest=next(iter(self._payloads(db, 'SELECT payload FROM backtest_runs ORDER BY id DESC LIMIT 1')), None),
-                flags={k: bool(json.loads(v)) for k,v in db.execute("SELECT id,payload FROM system_flags WHERE id IN ('execution_frozen', 'broker_capability_verified')")})
+                flags={k: bool(json.loads(v)) for k,v in db.execute("SELECT id,payload FROM system_flags WHERE id IN ('execution_frozen', 'broker_capability_verified', 'watchdog_frozen')")})

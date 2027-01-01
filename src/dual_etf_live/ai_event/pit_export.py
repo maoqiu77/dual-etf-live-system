@@ -7,6 +7,7 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 import math
 import os
@@ -231,6 +232,43 @@ def _write(path, data, *, jsonl=False):
         Path(tmp).unlink(missing_ok=True)
 
 
+_BASE_FILES = ('catalysts.jsonl','events.jsonl','bars.jsonl')
+_WIRE_FILES = ('alpaca_extra_bars.jsonl','alpaca_catalysts.jsonl','alpaca_events.jsonl','manifest.json')
+_SNAPSHOT_DISCLOSURE = ('Current historical snapshot only. Excluding edited stories uses information that may postdate the window; '
+                        'provider publication time is not the observed first receipt time.')
+
+
+def _file_sha256(path):
+    with path.open('rb') as file:
+        digest = sha256()
+        for block in iter(lambda:file.read(1024*1024),b''):
+            digest.update(block)
+        return digest.hexdigest()
+
+
+def _validate_files(out,manifest,files):
+    digests = manifest.get('file_sha256')
+    if not isinstance(digests,dict) or any(not isinstance(digests.get(name),str) for name in files):
+        raise ValueError('MISSING_INTEGRITY_MANIFEST')
+    if any(_file_sha256(out/name)!=digests[name] for name in files):
+        raise ValueError('INTEGRITY_MISMATCH')
+
+
+def _window(manifest,max_days=60):
+    start,end = (utcstamp(manifest[k]) for k in ('start_utc','end_utc'))
+    if not timedelta(0)<end-start<=timedelta(days=min(60,max_days)):
+        raise ValueError('WINDOW_EXCEEDS_LIMIT')
+    return start,end
+
+
+def write_alpaca_pit_manifest(out_dir,manifest):
+    out = Path(out_dir)
+    frozen = dict(manifest,file_sha256={name:_file_sha256(out/name) for name in _WIRE_FILES},
+                  exported_at_utc=datetime.now(timezone.utc).isoformat(),selection_bias_disclosure=_SNAPSHOT_DISCLOSURE)
+    _write(out/'alpaca_manifest.json',frozen)
+    return frozen
+
+
 def write_pit_export(out, catalysts, events, bars, skips, start, end, min_move_pct):
     out = Path(out)
     out.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -250,6 +288,7 @@ def write_pit_export(out, catalysts, events, bars, skips, start, end, min_move_p
     _write(out/'catalysts.jsonl',(asdict(c) for c in catalysts),jsonl=True)
     _write(out/'events.jsonl',(asdict(e) for e in events),jsonl=True)
     _write(out/'bars.jsonl',(dict(symbol=s,frame=f,**asdict(b)) for (s,f),rows in sorted(bars.items()) for b in rows),jsonl=True)
+    manifest['file_sha256'] = {name:_file_sha256(out/name) for name in _BASE_FILES}
     _write(out/'manifest.json',manifest)
     return manifest
 
@@ -451,12 +490,28 @@ class AlpacaCatalyst(OfficialCatalyst):
     summary: str
     kind: str
     score: int
+    created_at_raw: str = ''
+    updated_at_raw: str = ''
+    exported_at: str = ''
+    version: int = 1
+
+
+_ISO_NS = re.compile(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})')
+
+
+def _parse_precise_iso_ns(raw):
+    m = _ISO_NS.fullmatch(raw) if isinstance(raw,str) else None
+    if m is None:
+        raise ValueError('INVALID_PROVIDER_TIMESTAMP')
+    whole = utcstamp(m[1]+m[3])
+    epoch = whole-datetime(1970,1,1,tzinfo=timezone.utc)
+    ns = int((m[2] or '').ljust(9,'0'))
+    return whole+timedelta(microseconds=ns//1000),(epoch.days*86400+epoch.seconds)*10**9+ns
 
 
 def fetch_alpaca_historical_news(api_key,api_secret,start_utc,end_utc,*,symbols=None,fetcher=None,limiter=None,max_pages=200):
     from .dedup_filter import canonical_url,normalize_title,score_event_importance,simhash
     from .models import RawEvent
-    from .sources import parse_time
     if not api_key or not api_secret:
         raise ValueError('ALPACA_NOT_CONFIGURED')
     limiter = limiter or TokenBucketRateLimiter(3)
@@ -465,17 +520,26 @@ def fetch_alpaca_historical_news(api_key,api_secret,start_utc,end_utc,*,symbols=
     headers = {'APCA-API-KEY-ID':api_key,'APCA-API-SECRET-KEY':api_secret}
     stats = Counter(raw_fetched=0,skipped_missing_time=0,skipped_edited=0,skipped_low_score=0,skipped_dedup=0)
     candidates = []
+    exported_at = datetime.now(timezone.utc).isoformat()
     for _ in range(max_pages):
         limiter.acquire()
         _,_,body = (fetcher or get_body)('https://data.alpaca.markets/v1beta1/news',headers=headers,params=dict(params),limit=2000000)
         page = json.loads(body)
         for row in page['news']:
             stats['raw_fetched'] += 1
-            t = parse_time(row.get('created_at'))
-            if not t or not start_utc<=t<=end_utc:
+            try:
+                t,created_ns = _parse_precise_iso_ns(row.get('created_at'))
+            except (ValueError,OverflowError):
                 stats['skipped_missing_time'] += 1
                 continue
-            if parse_time(row.get('updated_at'))!=t:
+            if not start_utc<=t<=end_utc:
+                stats['skipped_missing_time'] += 1
+                continue
+            try:
+                _,updated_ns = _parse_precise_iso_ns(row.get('updated_at'))
+            except (ValueError,OverflowError):
+                updated_ns = None
+            if updated_ns!=created_ns:
                 stats['skipped_edited'] += 1
                 continue
             event = RawEvent('alpaca','benzinga','wire','wire-'+str(row['id']),row['headline'],canonical_url(row.get('url') or ''),
@@ -484,7 +548,8 @@ def fetch_alpaca_historical_news(api_key,api_secret,start_utc,end_utc,*,symbols=
             if score<70 or not subjects:
                 stats['skipped_low_score'] += 1
                 continue
-            candidates.append(AlpacaCatalyst(event.external_id,'alpaca',subjects[0],t,event.url,event.title,event.excerpt,kind,score))
+            candidates.append(AlpacaCatalyst(event.external_id,'alpaca',subjects[0],t,event.url,event.title,event.excerpt,kind,score,
+                                               row['created_at'],row['updated_at'],exported_at))
         if not page.get('next_page_token'):
             break
         params['page_token'] = page['next_page_token']
@@ -508,7 +573,8 @@ def fetch_alpaca_historical_news(api_key,api_secret,start_utc,end_utc,*,symbols=
 def export_alpaca_pit(out_dir,secrets,client,*,forbidden=()):
     out = Path(out_dir)
     baseline = json.loads((out/'manifest.json').read_text())
-    start,end = (utcstamp(baseline[k]) for k in ('start_utc','end_utc'))
+    start,end = _window(baseline)
+    _validate_files(out,baseline,_BASE_FILES)
     wire,counts = fetch_alpaca_historical_news(secrets.alpaca_api_key,secrets.alpaca_api_secret,start,end)
     bars = load_jsonl(out/'bars.jsonl',bars=True)
     needed = {'SPY'}
@@ -522,12 +588,11 @@ def export_alpaca_pit(out_dir,secrets,client,*,forbidden=()):
     bars.update(extra)
     proxy,skips = build_causal_replay_events(wire,bars,end,forbidden=forbidden)
     manifest = dict(counts,start_utc=start.isoformat(),end_utc=end.isoformat(),extra_symbols=len(missing),
-                    replay_events=len(proxy),proxy_skips=skips,score_floor=70,min_move_pct=.15)
+                    replay_events=len(proxy),proxy_skips=skips,score_floor=70,min_move_pct=.15,forbidden=sorted(set(forbidden)))
     _write(out/'alpaca_extra_bars.jsonl',(dict(symbol=s,frame=f,**asdict(b)) for (s,f),values in extra.items() for b in values),jsonl=True)
     _write(out/'alpaca_catalysts.jsonl',(asdict(x) for x in wire),jsonl=True)
     _write(out/'alpaca_events.jsonl',(asdict(x) for x in proxy),jsonl=True)
-    _write(out/'alpaca_manifest.json',manifest)
-    return manifest
+    return write_alpaca_pit_manifest(out,manifest)
 
 
 def classify_wire_text_rule(headline,summary):
@@ -549,19 +614,24 @@ def _combine_events(events):
         yield e
 
 
-def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=()):
+def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60):
     """Pure file replay. Only pre-existing model output is shown separately, never as PIT."""
     from .scoreboard import make_watchlist_outcome,score_row,metrics
     out = Path(out_dir)
     manifest = json.loads((out/'alpaca_manifest.json').read_text())
     base = json.loads((out/'manifest.json').read_text())
-    start,end = (utcstamp(manifest[k]) for k in ('start_utc','end_utc'))
-    if (start,end)!=tuple(utcstamp(base[k]) for k in ('start_utc','end_utc')):
+    start,end = _window(manifest,max_window_days)
+    if (start,end)!=_window(base,max_window_days):
         raise ValueError('WINDOW_MISMATCH')
+    _validate_files(out,manifest,_WIRE_FILES)
+    _validate_files(out,base,_BASE_FILES)
     first,last = (t.astimezone(TZ_ET).date() for t in (start,end))
     days = sum(is_nyse_trading_day(first+timedelta(days=i)) for i in range((last-first).days+1))
     bars = load_jsonl(out/'bars.jsonl',bars=True)
-    bars.update(load_jsonl(out/'alpaca_extra_bars.jsonl',bars=True))
+    extra = load_jsonl(out/'alpaca_extra_bars.jsonl',bars=True)
+    if any(bars.get(key) for key in extra):
+        raise ValueError('OVERLAPPING_EXPORT_FRAMES')
+    bars.update(extra)
     bars = {k:[b for b in values if b.end<=end] for k,values in bars.items()}
     index = _prepare_bars(bars,{s for s,f in bars})
     prices = {k:{b.end:b for b in values} for k,values in bars.items()}
@@ -572,6 +642,31 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=()):
     official = load_jsonl(out/'events.jsonl')
     wire = load_jsonl(out/'alpaca_events.jsonl')
     news = [AlpacaCatalyst(**dict(x,published_at=utcstamp(x['published_at']))) for x in read('alpaca_catalysts.jsonl')]
+    if days<=0:
+        raise ValueError('NO_TRADING_DAYS')
+    official_catalysts = load_catalysts(out/'catalysts.jsonl')
+    if (len(news)!=manifest.get('kept_catalysts') or len(wire)!=manifest.get('replay_events') or
+            len(official)!=base.get('replay_events') or len(official_catalysts)!=base.get('events_official')):
+        raise ValueError('COUNT_MISMATCH')
+
+    def verify_links(catalysts,events):
+        linked = {(c.id,c.underlying,c.published_at) for c in catalysts}
+        if (len({c.id for c in catalysts})!=len(catalysts) or len({e.id for e in events})!=len(events)
+                or any(not start<=c.published_at<=end for c in catalysts)
+                or any((e.id,e.underlying,e.published_at) not in linked or e.available_at>end for e in events)):
+            raise ValueError('UNLINKED_PROXY_EVENT')
+
+    verify_links(official_catalysts,official)
+    verify_links(news,wire)
+    for x in news:
+        pub,created = _parse_precise_iso_ns(x.created_at_raw)
+        _,updated = _parse_precise_iso_ns(x.updated_at_raw)
+        if x.version!=1 or x.source!='alpaca' or pub!=x.published_at or created!=updated or not x.exported_at:
+            raise ValueError('INVALID_SNAPSHOT_VINTAGE')
+    rebuilt,_ = build_causal_replay_events(news,bars,end,min_move_pct=manifest.get('min_move_pct',.15),
+                                           forbidden=manifest.get('forbidden',()))
+    if rebuilt!=wire:
+        raise ValueError('UNLINKED_PROXY_EVENT')
     rules = []
     for x in news:
         side = classify_wire_text_rule(x.headline,x.summary)
@@ -604,6 +699,8 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=()):
         eligible,unused = _text_hypotheses(load_catalysts(out/'catalysts.jsonl'),cached,bars,cfg,forbidden)
         refs['B_official_ai_cached'] = dict(group(eligible),strict_pit=False)
     report = dict(manifest=manifest,trading_days=days,rule_counts=dict(Counter(r['stance'] for r in rules)),rule_skips=skips,
-                  strict_pit_cohorts=groups,non_strict_cached_references=refs)
+                  unedited_snapshot_proxy_cohorts=groups,non_strict_cached_references=refs,strict_pit=False,
+                  snapshot_unedited_proxy=True,selection_bias_disclosure=_SNAPSHOT_DISCLOSURE,
+                  integrity_note='Digests verify against the supplied frozen manifests, not historical first-version arrival or manifest authenticity.')
     _write(out/'alpaca_pit_report.json',report)
     return report

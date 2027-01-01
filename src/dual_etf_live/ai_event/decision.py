@@ -3,10 +3,10 @@ from datetime import timedelta
 import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
-from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, nth_nyse_trading_day_after
-from .dedup_filter import rth, validate_event_freshness
+from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, nth_nyse_trading_day_after, is_nyse_trading_day, prev_nyse_session_before
+from .dedup_filter import rth, cluster_first_published_at, validate_publication_freshness
 from .etf_universe import CATALOG, select_etf_candidates, verify_etf_leverage_from_description
-from .models import TradePlan
+from .models import TradePlan, utcstamp
 from .priced_in import assess_priced_in
 from .technical import calc_atr, completed, compute_technical_snapshot, quote_is_fresh, intraday_rvol
 
@@ -68,15 +68,39 @@ def entry_limit(tech,quote,mode):
     return None
 
 
+def _minimum_baseline(publication):
+    day = publication.astimezone(TZ_ET).date()
+    if is_nyse_trading_day(day):
+        opening = get_execution_window(day).market_open_utc
+        close = get_session_close_utc(day)
+        if publication>=opening+timedelta(minutes=5):
+            return min(publication,close)-timedelta(minutes=15)
+    return get_session_close_utc(prev_nyse_session_before(day))-timedelta(minutes=15)
+
+
+def publication_is_fresh(cluster,now,cfg):
+    pub = cluster_first_published_at(cluster)
+    if cluster.kind=='premarket_pool' or any(e.source=='web-search-premarket' for e in cluster.evidence):
+        day = now.astimezone(TZ_ET).date()
+        return (pub is not None and rth(now) and cluster.first_seen.astimezone(TZ_ET).date()==day
+                and timedelta(minutes=5)<=now-get_execution_window(day).market_open_utc<timedelta(minutes=45)
+                and timedelta(0)<=now-pub<=timedelta(hours=cfg.web_search.premarket_lookback_hours))
+    return validate_publication_freshness(pub,now,cfg.filter)[0]=='FRESH'
+
+
 def assess_asset_price(underlying,direction,publication,quote_fetcher,bar_fetcher,cfg,now,*,premarket=False):
+    publication,now = utcstamp(publication),utcstamp(now)
+    if publication>now:
+        return None,None,'FUTURE_PUBLICATION_TIME'
     date = now.astimezone(TZ_ET).date()
     group = CATALOG[underlying]
     symbol = group[0].reference
     q = quote_fetcher(symbol)
     prior = bar_fetcher(symbol,now,intraday=True)
-    base = completed(prior, publication)
+    base = [b for b in completed(prior,publication) if b.volume>0]
+    minimum_end = _minimum_baseline(publication)
     atr = calc_atr(bar_fetcher(symbol,now,intraday=False),publication)
-    if (not base or publication-base[-1].end>(timedelta(days=5) if premarket else timedelta(hours=16)) or not atr or not quote_is_fresh(q,now)):
+    if (not base or base[-1].end<minimum_end or not atr or not quote_is_fresh(q,now)):
         return None,q,'MISSING_EVENT_REFERENCE_OR_QUOTE'
     closed = completed(prior,now)
     recent = [b for b in closed if b.start.astimezone(TZ_ET).date()==date and rth(b.start)]
@@ -85,13 +109,13 @@ def assess_asset_price(underlying,direction,publication,quote_fetcher,bar_fetche
     benchmark = 0.
     if symbol == underlying and symbol not in ('SPY','QQQ','IWM','TLT','GLD','XLF','XBI','XLE','SOXX','USO'):
         benchmark_bars = bar_fetcher('SPY',now,intraday=True)
-        bp, bc = completed(benchmark_bars,publication),completed(benchmark_bars,now)
-        if not bp or not bc or abs(bp[-1].end-base[-1].end)>timedelta(minutes=5) or now-bc[-1].end>timedelta(minutes=7):
+        bp,bc = ([b for b in completed(benchmark_bars,t) if b.volume>0] for t in (publication,now))
+        if not bp or not bc or bp[-1].end<minimum_end or abs(bp[-1].end-base[-1].end)>timedelta(minutes=5) or now-bc[-1].end>timedelta(minutes=7):
             return None,q,'NO_TIMELY_BENCHMARK'
         benchmark = bc[-1].close/bp[-1].close-1.
     price = assess_priced_in(reference=base[-1].close,current=(q.bid_price+q.ask_price)/2,atr14=atr,direction=direction,
                             benchmark_return=benchmark,
-                            delay_minutes=max(0,(now-publication).total_seconds()/60),rvol=intraday_rvol(closed,now),vwap=vwap,
+                            delay_minutes=(now-publication).total_seconds()/60,rvol=intraday_rvol(closed,now),vwap=vwap,
                             threshold=cfg.decision.priced_in_veto_threshold)
     return price,q,''
 
@@ -101,7 +125,6 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         return TradePlan(cluster.id,now,reason=reason,**values)
     if cluster.parent_id:
         return watch('EVENT_REVISION_REVIEW_ONLY')
-    fresh = [e for e in cluster.evidence if validate_event_freshness(e,now,cfg.filter)[0]=='FRESH']
     pool = cluster.kind=='premarket_pool' or any(e.source=='web-search-premarket' for e in cluster.evidence)
     if pool:
         day = now.astimezone(TZ_ET).date()
@@ -110,9 +133,7 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         elapsed = now-get_execution_window(day).market_open_utc
         if elapsed<timedelta(minutes=5):
             return watch('WAIT_FOR_ENTRY_TIMING')
-        fresh = elapsed<timedelta(minutes=45) and all(e.published_at and
-            timedelta(0)<=now-e.published_at<=timedelta(hours=cfg.web_search.premarket_lookback_hours) for e in cluster.evidence)
-    if not fresh:
+    if not publication_is_fresh(cluster,now,cfg):
         return watch('EVENT_EXPIRED_OR_UNKNOWN_TIME')
     if not verification.verified or verification.confidence<cfg.analysis.min_confidence:
         return watch('NOT_VERIFIED')
@@ -127,10 +148,13 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         return watch('ENTRY_WINDOW_CLOSED')
     if not macro.directions:
         return watch('MACRO_VETO')
-    publication = min(e.published_at for e in cluster.evidence if e.published_at is not None)
+    publication = cluster_first_published_at(cluster)
     reason, details = 'NO_APPROVED_ASSET',{}
     for a in sorted(analysis.assets,key=lambda x:x.strength*x.confidence,reverse=True)[:5]:
         details = dict(underlying=a.underlying,direction=a.direction)
+        if a.direction!=analysis.stance:
+            reason = 'STANCE_ASSET_MISMATCH'
+            continue
         if a.direction not in macro.directions or min(a.confidence,analysis.confidence)-macro.penalty<cfg.analysis.min_confidence:
             reason = 'DIRECTION_OR_CONFIDENCE_VETO'
             continue

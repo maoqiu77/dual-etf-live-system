@@ -11,7 +11,7 @@ import requests
 from .analyzer import _number, _text
 from .config import resolve_ai_llm_config
 from .dedup_filter import canonical_url
-from .etf_universe import CATALOG
+from .etf_universe import CATALOG, normalize_underlying
 from .models import AssetOpportunity, EventAnalysis, ImpactPath, VerificationBundle, utcstamp
 
 
@@ -46,12 +46,17 @@ def responses_endpoint(base_url):
     return base + ('/responses' if base.endswith('/v1') else '/v1/responses')
 
 
-def _url(value):
-    if not isinstance(value,str) or len(value)>2048 or '\\' in value or any(ord(c)<=32 for c in value):
+_BLOCKED_HOST_SUFFIXES = ('.local','.localhost','.internal','.localdomain','.lan','.home',
+                          '.home.arpa','.corp','.intranet','.private','.arpa')
+
+
+def _url(value, *, identity=True):
+    if not isinstance(value,str) or len(value)>2048 or chr(92) in value or any(ord(c)<=32 or ord(c)==127 for c in value):
         return ''
-    url = canonical_url(value)
+    url = canonical_url(value,evidence_identity=identity)
     u = urlsplit(url)
-    if not re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,63}',u.hostname or ''):
+    host = u.hostname or ''
+    if not re.fullmatch(r'(?:[a-z0-9-]+\.)+[a-z]{2,63}',host) or host.endswith(_BLOCKED_HOST_SUFFIXES):
         return ''
     return u._replace(path=u.path.rstrip('/') or '/').geturl()
 
@@ -103,7 +108,7 @@ def call_web_search(prompt_input,env_path,secrets,ws_cfg,*,post=None):
             raise ValueError
         blocks = re.findall(r'```json\s*(.*?)```',text,re.S|re.I)
         obj = json.loads(blocks[-1] if blocks else text,object_pairs_hook=_unique)
-        return replace(result,summary=_text(obj['summary'])),obj,info['sources']
+        return replace(result,summary=_text(obj['summary'])),obj,set(info['matched_citations'])
     except requests.RequestException:
         return replace(result,error='WEB_SEARCH_UNAVAILABLE',latency_ms=round((time.monotonic()-start)*1000)),{},set()
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
@@ -132,21 +137,26 @@ def _symbol(value):
 def _event(row,sources):
     url = _url(row['source_url'])
     return dict(title=_text(row['title'],240),event_time=_timestamp(row['event_time']),source_org=_text(row['source_org'],100),
-                source_url=url if url in sources else '',summary=_text(row['summary']),kind=_text(row['kind'],32),
+                source_url=_url(url,identity=False) if url in sources else '',verified_citation=url in sources,summary=_text(row['summary']),kind=_text(row['kind'],32),
                 symbols=[_symbol(x) for x in row['symbols'][:12]])
 
 
-def _assets(rows,events):
+def _assets(rows,events,*,require_event_index=False):
     seen = set()
     for row in rows[:12]:
-        sym = _symbol(row['underlying'])
-        days,index = row['hold_days'],row.get('event_index',0)
+        raw = _symbol(row['underlying'])
+        sym = normalize_underlying(raw)
+        days,index = row['hold_days'],row.get('event_index',None if require_event_index else 0)
         if (type(days)!=int or not 1<=days<=3 or type(index)!=int or not 0<=index<len(events)
-                or row['direction'] not in ('LONG','SHORT','WATCH') or sym in seen or not isinstance(row['risks'],list)):
+                or row['direction'] not in ('LONG','SHORT','WATCH') or not isinstance(row['risks'],list)):
             raise ValueError
-        seen.add(sym)
         e = events[index]
-        yield dict(underlying=sym,in_catalog=sym in CATALOG,direction=row['direction'],strength=_number(row['strength']),
+        if sym in seen:
+            continue
+        if e.get('verified_citation'):
+            seen.add(sym)
+        yield dict(underlying=sym,raw_underlying=raw,reference_symbol=CATALOG[sym][0].reference if sym in CATALOG else sym,
+                   verified_citation=bool(e.get('verified_citation')),in_catalog=sym in CATALOG,direction=row['direction'],strength=_number(row['strength']),
                    confidence=_number(row['confidence']),hold_days=days,rationale=_text(row['rationale']),
                    pricing_hypothesis=_text(row['pricing_hypothesis']),risks=[_text(x,240) for x in row['risks'][:5]],
                    event_title=e['title'],event_time=e['event_time'],source_org=e['source_org'],source_url=e['source_url'])
@@ -168,7 +178,7 @@ def run_premarket_web_search(now_utc,env_path,secrets,ws_cfg,*,post=None):
     try:
         recent = [_event(x,sources) for x in obj['recent_events'][:8]]
         upcoming = [_event(x,sources) for x in obj['upcoming_events'][:10]]
-        assets = tuple(x for x in _assets(obj['watchlist'],recent) if x['source_url'] and x['event_time']
+        assets = tuple(x for x in _assets(obj['watchlist'],recent,require_event_index=True) if x['verified_citation'] and x['source_url'] and x['event_time']
                        and start<=utcstamp(x['event_time'])<=now)
         return replace(r,ok=True,status='COMPLETED',watchlist=assets,
             recent_events=tuple(e for e in recent if e['event_time'] and start<=utcstamp(e['event_time'])<=now),
@@ -193,14 +203,18 @@ def run_intraday_web_search(cluster,primary_evidence,now_utc,env_path,secrets,ws
         confidence = _number(obj['confidence'])
         if obj['stance'] not in ('LONG','SHORT','WATCH') or not isinstance(obj['paths'],list) or not isinstance(obj['risks'],list):
             raise ValueError
-        e = dict(title=cluster.headline,event_time=pub,source_org=_text(obj['source_org'],100),source_url=url,
+        url = _url(url,identity=False)
+        e = dict(title=cluster.headline,event_time=pub,source_org=_text(obj['source_org'],100),source_url=url,verified_citation=True,
                  summary=r.summary,kind=cluster.kind,symbols=list(cluster.subjects))
         items = tuple(_assets(obj['assets'],[e]))
+        stance = obj['stance'] if obj['paths'] else 'WATCH'
         assets = tuple(AssetOpportunity(*(x[k] for k in ('underlying','direction','strength','confidence','hold_days','rationale')))
-                       for x in items if x['in_catalog'] and x['direction']!='WATCH')
+                       for x in items if x['in_catalog'] and x['direction']==stance and stance in ('LONG','SHORT'))
         paths = tuple(ImpactPath(_text(c),('W1',)) for c in obj['paths'][:8])
         bundle = VerificationBundle((dict(id='W1',title=e['title'],origin=e['source_org'],url=url,published_at=pub),),confidence,True,'WEB_SEARCH_VERIFIED')
-        analysis = EventAnalysis(r.summary,obj['stance'] if assets and paths else 'WATCH',confidence,paths,assets,
+        stance = stance if assets and paths else 'WATCH'
+        items = tuple(x if x['direction']==stance and stance!='WATCH' else dict(x,direction='WATCH',actionable=False) for x in items)
+        analysis = EventAnalysis(r.summary,stance,confidence,paths,assets,
                                  tuple(_text(x,240) for x in obj['risks'][:8]),r.model,_text(obj['pricing_hypothesis']))
         return replace(r,ok=True,status='COMPLETED',first_published_at=utcstamp(pub),verification=bundle,
                        analysis=analysis,all_assets=items,catalyst_event=e)

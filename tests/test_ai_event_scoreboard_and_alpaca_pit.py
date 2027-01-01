@@ -45,13 +45,13 @@ def test_anchor_and_settlement(fixture,sym,at,expected):
 
 def test_wire_and_veto(fixture):
     w=worker(fixture)
-    w._sync_watchlist([ASSET],'INTRADAY','event',NOW,legacy_would_stall=True)
+    w._sync_watchlist([dict(ASSET,event_time=(NOW-timedelta(minutes=1)).isoformat())],'INTRADAY','event',NOW,legacy_would_stall=True)
     c=SimpleNamespace(id='event',headline='test',kind='corporate')
     w._track_plan(c,replace(plan(),action='WATCH',reason='PRICED_IN'))
     assert w.store.dashboard(NOW)['scoreboard']['summary']['legacy_rescued_count']==1
     assert all(x['veto_reason']=='PRICED_IN' for x in w.store.all_signal_outcomes())
     t=get_session_close_utc(NOW.date()+timedelta(days=3))
-    m=SimpleNamespace(bars=lambda *a,**kw:[bar(NOW+sc.STEP,100),bar(t,95)])
+    m=SimpleNamespace(bars=lambda *a,**kw:[bar(NOW+2*sc.STEP,100),bar(t,95)])
     sc.settle_signal_outcomes(w.store,m,t)
     assert w.store.dashboard(t)['scoreboard']['summary']['veto_saved_rate_pct']==100
 
@@ -64,7 +64,7 @@ def test_hold(fixture,px,saved):
     b.handle_thesis_change('NVDA','SHORT',.9,now=t,quote_fetcher=lambda _:quote(t,100,101))
     row,=fixture.store.pending_signal_outcomes()
     assert row['kind']=='REVERSAL_EXIT'
-    sc.replay_hold(row,[bar(NOW+sc.STEP,110),bar(NOW+2*sc.STEP,px)],CFG,NOW+timedelta(hours=2))
+    sc.replay_hold(row,[bar(NOW+sc.STEP,100),bar(NOW+2*sc.STEP,px)],CFG,NOW+timedelta(hours=2))
     assert (row['saved_pnl_usd']>0)==saved
 
 
@@ -87,20 +87,21 @@ def test_no_network(tmp_path,monkeypatch):
     end=NOW+timedelta(days=12)
     cats=[pit.OfficialCatalyst(e.id,"fixture",e.underlying,e.published_at,"") for e in events]
     pit.write_pit_export(tmp_path,cats,events,bars,{},PRE,end,.15)
-    (tmp_path/'alpaca_manifest.json').write_bytes((tmp_path/'manifest.json').read_bytes())
     for k in ['ai_decisions','alpaca_extra_bars','alpaca_catalysts','alpaca_events']:
         (tmp_path/(k+'.jsonl')).touch()
+    pit.write_alpaca_pit_manifest(tmp_path,dict(start_utc=PRE,end_utc=end,kept_catalysts=0,replay_events=0))
     report=pit.run_alpaca_offline_pit_replay(tmp_path,CFG)
-    assert len(report['strict_pit_cohorts'])==4 and not report['non_strict_cached_references']['B_official_ai_cached']['strict_pit']
-    row=report['strict_pit_cohorts']['A_official_causal_proxy']['baseline']['results'][0]
+    assert not report['strict_pit']
+    assert len(report['unedited_snapshot_proxy_cohorts'])==4 and not report['non_strict_cached_references']['B_official_ai_cached']['strict_pit']
+    row=report['unedited_snapshot_proxy_cohorts']['A_official_causal_proxy']['baseline']['results'][0]
     assert row['active_days']>0 and row['max_daily_trades']<=3
 
 
 def review_data(move=0,breakout=False,side='LONG',now=None):
     at=NOW
     row=sc.make_watchlist_outcome(dict(ASSET,direction=side,hold_days=1),trigger_kind='INTRADAY',
-                                  trigger_event_id='r',recorded_at=at,from_direction='SHORT')
-    prices=[bar(at,100)]
+                                  trigger_event_id='r',recorded_at=at-timedelta(seconds=1),from_direction='SHORT')
+    prices=[bar(at-sc.STEP,100),bar(at,100)]
     for i in range(1,61):
         px=100+move if i<=6 else 100
         if breakout and i==7: px=102

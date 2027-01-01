@@ -1,6 +1,7 @@
 """Independent admission checks. An exit must never depend on entry budget."""
 from datetime import timedelta
 import math
+import json
 
 from ..calendar_utils import TZ_ET
 from ..schwab_executor import compute_strict_own_cash, ExecutionGuardError
@@ -13,7 +14,7 @@ class RiskManager:
     def __init__(self,store,cfg,dual_cfg):
         self.store,self.cfg,self.dual_cfg=store,cfg,dual_cfg
 
-    def evaluate_pre_trade(self,plan,now,*,mode='paper',account=None,inspection=None,shared=False):
+    def evaluate_pre_trade(self,plan,now,*,mode='paper',account=None,inspection=None,shared=False,db=None):
         cfg = self.cfg.risk
         if (plan.action!='BUY' or not rth(now) or not plan.entry_deadline or not plan.exit_deadline
                 or not plan.created_at<=now<plan.entry_deadline<plan.exit_deadline):
@@ -29,11 +30,16 @@ class RiskManager:
             return 'ETF_NOT_ALLOWED'
         if not 0<plan.stop_limit<plan.stop<plan.entry<plan.target or not math.isfinite(plan.target):
             return 'INVALID_LEVELS'
-        if mode=='live' and self.store.flag('execution_frozen',False):
+        if db is None:
+            with self.store.connect() as conn:
+                return self.evaluate_pre_trade(plan,now,mode=mode,account=account,inspection=inspection,shared=shared,db=conn)
+        flags = {key:value for key,value in db.execute("SELECT id,payload FROM system_flags WHERE id IN ('watchdog_frozen','execution_frozen')")}
+        if json.loads(flags.get('watchdog_frozen','false')):
+            return 'WATCHDOG_FROZEN'
+        if mode=='live' and json.loads(flags.get('execution_frozen','false')):
             return 'EXECUTION_FROZEN'
         day = now.astimezone(TZ_ET).date()
-        with self.store.connect() as db:
-            all_positions = self.store._payloads(db,'SELECT payload FROM positions WHERE mode=?',(mode,))
+        all_positions = self.store._payloads(db,'SELECT payload FROM positions WHERE mode=?',(mode,))
         active = [p for p in all_positions if p['state'] not in ('CLOSED','EXPIRED','REJECTED')]
         if len(active)>=cfg.max_open_positions:
             return 'POSITION_LIMIT'
@@ -53,7 +59,8 @@ class RiskManager:
             if p.get('closed_at') and utcstamp(p['closed_at']).astimezone(TZ_ET).date()==day:
                 realized_losses += max(0.,-(p.get('pnl') or 0.))
             if p['ticker']==plan.ticker or p['underlying']==plan.underlying:
-                anchor = utcstamp(p['closed_at']) if p.get('closed_at') else opened
+                anchor_raw = p.get('closed_at') or p.get('canceled_at') or p.get('expired_at')
+                anchor = utcstamp(anchor_raw) if anchor_raw else opened
                 if p in active or now-anchor<timedelta(minutes=cfg.cooldown_minutes_per_ticker):
                     return 'UNDERLYING_COOLDOWN'
         if plan.underlying not in opened_underlyings_today and len(opened_underlyings_today)>=cfg.max_daily_underlyings:

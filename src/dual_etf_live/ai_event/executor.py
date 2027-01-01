@@ -232,7 +232,7 @@ class LiveExecutor:
             return 'PREVIEW_OK_ONLY'
         if mode!='live':
             raise ExecutionGuardError('INVALID_MODE')
-        with self.store.lock():
+        with self.store.lock('ai_event_live.lock', timeout=1.0):
             account,shared=self.readiness(now)
             if self._has_intent(plan.event_id):
                 return 'INTENT_EXISTS'
@@ -387,7 +387,7 @@ class LiveExecutor:
 
     def reconcile_live_positions(self,now):
         # Existing protection and exits are not gated by the new-entry switch.
-        with self.store.lock():
+        with self.store.lock('ai_event_live.lock', timeout=1.0):
             with self.store.connect() as db:
                 rows=self.store._payloads(db,"SELECT payload FROM positions WHERE mode='live' AND state NOT IN ('CLOSED','EXPIRED')")
             if not rows:

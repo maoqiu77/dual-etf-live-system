@@ -3,7 +3,7 @@
 The demo is deliberately synthetic. External replay is a reduced execution
 experiment, not a reconstruction of LLM output or full production performance.
 """
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -11,7 +11,8 @@ import json
 import math
 from pathlib import Path
 
-from ..calendar_utils import TZ_ET, get_session_close_utc, nth_nyse_trading_day_after
+from ..calendar_utils import TZ_ET, get_session_close_utc, get_execution_window, nth_nyse_trading_day_after
+from .bar_sim import step_position_bar
 from .decision import compute_leveraged_etf_levels
 from .dedup_filter import rth
 from .etf_universe import CATALOG, select_etf_candidates
@@ -29,6 +30,7 @@ class ReplayEvent:
     direction: str
     ticker: str
     hold_days: int = 1
+    exit_deadline: datetime | None = None
 
     def __post_init__(self):
         if self.published_at>self.available_at or type(self.hold_days) is not int or not 1<=self.hold_days<=3:
@@ -54,7 +56,8 @@ def load_jsonl(path, *, bars=False):
                 bar=Bar(**{**row,'start':utcstamp(row['start']),'end':utcstamp(row['end'])})
                 result.setdefault((s,frame),[]).append(bar)
             else:
-                result.append(ReplayEvent(**{**row,'published_at':utcstamp(row['published_at']),'available_at':utcstamp(row['available_at'])}))
+                result.append(ReplayEvent(**{**row,'published_at':utcstamp(row['published_at']),'available_at':utcstamp(row['available_at']),
+                                             'exit_deadline':utcstamp(row['exit_deadline']) if row.get('exit_deadline') else None}))
     return result
 
 
@@ -68,10 +71,16 @@ def load_recorded_events(store):
         if p['action']!='BUY':
             continue
         timestamps=[utcstamp(e['published_at']) for e in c['evidence'] if e['published_at'] is not None]
-        if timestamps:
-            result.append(ReplayEvent(c['id'],min(timestamps),utcstamp(p['created_at']),p['underlying'],p['direction'],p['ticker'],
-                    min(3,max(1,1+sum((utcstamp(p['created_at'])+timedelta(days=i)).astimezone(TZ_ET).date()<utcstamp(p['exit_deadline']).astimezone(TZ_ET).date() for i in (1,2))))))
+        publication=utcstamp(c['first_published_at']) if c.get('first_published_at') else min(timestamps,default=None)
+        at,deadline = utcstamp(p['created_at']),utcstamp(p['exit_deadline'])
+        if publication is not None and publication<=at<deadline:
+            days = _inclusive_trading_days(at.astimezone(TZ_ET).date(),deadline.astimezone(TZ_ET).date())
+            result.append(ReplayEvent(c['id'],publication,at,p['underlying'],p['direction'],p['ticker'],days,deadline))
     return result
+
+
+def _inclusive_trading_days(start,end):
+    return 1+sum(nth_nyse_trading_day_after(start,n)<=end for n in (1,2))
 
 
 @dataclass(frozen=True)
@@ -148,6 +157,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
     session_trades=Counter()
     cooldown_period=timedelta(minutes=cfg.risk.cooldown_minutes_per_ticker)
     risk_vetoes=Counter()
+    realized_closes=[]
 
     def veto_risk(code):
         stats['watch']+=1
@@ -175,6 +185,10 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             continue
         if session_trades[session]>=cfg.risk.max_daily_trades:
             veto_risk('DAILY_TRADE_LIMIT')
+            continue
+        if sum(max(0.,-pnl) for at,day,pnl in realized_closes if day==session and at<=available)>=min(
+                cfg.risk.max_daily_loss_usd,cfg.risk.max_daily_loss_pct*cfg.risk.budget_usd):
+            veto_risk('DAILY_LOSS_LIMIT')
             continue
         reference=CATALOG[event.underlying][0].reference
         reference_bars=frame(reference,'intraday')
@@ -215,26 +229,27 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             continue
         tp,stop,stop_limit=levels[:3]
         session_bars=etf_bars.rth_bars
-        k=bisect_right(etf_bars.rth_starts,available)
-        # Place limit for one full bar only. No fills at the event/decision bar.
-        if k==len(session_bars) or session_bars[k].start-available>timedelta(minutes=7):
-            stats['unfilled']+=1
-            continue
-        entry_bar=session_bars[k]
-        entry_date=entry_bar.start.astimezone(TZ_ET).date()
+        step = timedelta(minutes=5)
+        opening = get_execution_window(session).market_open_utc
+        entry_start = opening + ((available-opening)//step+1)*step
+        entry_date = session
         days=min(event.hold_days,cfg.decision.max_hold_trading_days)
         exit_date=entry_date if days==1 else nth_nyse_trading_day_after(entry_date,days-1)
-        deadline=get_session_close_utc(exit_date)-timedelta(minutes=15)
-        if entry_bar.start>=deadline:
+        deadline=event.exit_deadline or (get_session_close_utc(exit_date)-timedelta(minutes=15))
+        if entry_start>=min(deadline,get_session_close_utc(session)):
             stats['unfilled']+=1
             continue
         session_trades[session]+=1
         seen_underlyings.add(event.underlying)
         for key in exposure_keys:
             cooldown[key]=available
-        if entry_bar.volume<=0 or entry_bar.low*(1+slip)>limit:
+        expiry=entry_start+step
+        k=bisect_left(etf_bars.rth_starts,entry_start)
+        entry_bar = session_bars[k] if k<len(session_bars) and session_bars[k].start==entry_start else None
+        if not entry_bar or entry_bar.volume<=0 or entry_bar.low*(1+slip)>limit:
             stats['unfilled']+=1
-            active_positions.append(_Exposure(event.underlying,event.ticker,reserved,entry_bar.end))
+            active_positions.append(_Exposure(event.underlying,event.ticker,reserved,expiry))
+            cooldown.update({key:expiry for key in exposure_keys})
             continue
         filled_days[entry_date]+=1
         paid=min(limit,entry_bar.open*(1+slip))
@@ -251,39 +266,26 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             bar=session_bars[i]
             if bar.volume<=0:
                 continue
-            if bar.start>=deadline:
-                close=(bar.start,bar.open*(1-slip),'time')
-                break
-            was_triggered=stop_pending
-            if bar.low<=stop:
-                stop_pending=True
-            if stop_pending:
-                if cfg.execution.stop_order_type=='STOP':
-                    bound=min(stop,bar.open,paid) if i==k else min(stop,bar.open)
-                    close=(bar.end,bound*(1-slip),'stop_market')
-                    break
-                # A trigger at a gap fill cannot sell on the entry bar above the
-                # actual buy. Do not fabricate a stop-limit fill below its limit.
-                if i==k and paid<=stop and min(paid,bar.open)*(1-slip)<stop_limit:
-                    continue
-                if was_triggered and bar.open>=stop_limit or bar.open>=stop_limit and bar.low>=stop_limit:
-                    close=(bar.end, max(stop_limit,min(bar.open,stop)*(1-slip)), 'stop')
-                    break
-                # If the path gapped through the limit, do not assume recovery within the same bar.
-                if bar.start!=entry_bar.start and bar.open>=stop_limit and bar.open<=stop:
-                    close=(bar.end, max(stop_limit,bar.open*(1-slip)), 'stop')
-                    break
-            elif bar.start!=entry_bar.start and bar.high>=tp:
-                close=(bar.end,tp,'target')
+            entry_mode = ('BAR_OPEN' if bar.open*(1+slip)<=limit else 'INTRABAR_LIMIT') if i==k else 'PRIOR_OPEN'
+            mark = step_position_bar(bar,side=1,entry_price=paid,target=tp,stop=stop,stop_limit=stop_limit,
+                                     stop_order_type=cfg.execution.stop_order_type,slip=slip,deadline=deadline,
+                                     stop_pending=stop_pending,entry_mode=entry_mode)
+            stop_pending = mark.stop_pending
+            if mark.exited:
+                # A fill uses completed OHLCV (including the volume check), so its
+                # risk impact cannot be known before this bar is observable.
+                close=(mark.when,mark.price,bar.end)
                 break
         if close is None:
             stats['unresolved']+=1
             active_positions.append(_Exposure(event.underlying,event.ticker,reserved,None))
             continue
-        when,sale,_=close
-        active_positions.append(_Exposure(event.underlying,event.ticker,reserved,when))
-        cooldown.update({key:when for key in exposure_keys})
-        trades.append((when,(sale-paid)*qty-2*fee,paid*qty,(when-entry_bar.start).total_seconds()/3600))
+        when,sale,observable_at=close
+        pnl=(sale-paid)*qty-2*fee
+        active_positions.append(_Exposure(event.underlying,event.ticker,reserved,observable_at))
+        cooldown.update({key:observable_at for key in exposure_keys})
+        realized_closes.append((observable_at,when.astimezone(TZ_ET).date(),pnl))
+        trades.append((when,pnl,paid*qty,(when-entry_bar.start).total_seconds()/3600))
     trades.sort(key=lambda t:t[0])
     pnl=[p for _,p,_,_ in trades]
     stats['risk_vetoes']=dict(risk_vetoes)

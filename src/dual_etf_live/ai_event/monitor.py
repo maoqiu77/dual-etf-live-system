@@ -1,5 +1,8 @@
 """Continuously ingest independently from model/market and execution work."""
 from dataclasses import replace
+import json
+import logging
+from queue import Queue, Full
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import signal
@@ -11,6 +14,7 @@ from .analyzer import analyze_event, watch
 from .calendar_watcher import compute_polling_mode, in_monitor_window, load_schedule, refresh_release_calendar
 from .config import load_ai_event_config, settings_override_path
 from .storage import dump, stamp
+from .paper_broker import PAPER_LOCK
 from .scoreboard import make_watchlist_outcome,make_plan_veto_outcome,settle_signal_outcomes,build_scoreboard_summary
 from .decision import build_trade_plan, assess_asset_price
 from .config import resolve_ai_llm_config
@@ -26,6 +30,11 @@ from .verifier import verify_event
 
 def utcnow():
     return datetime.now(timezone.utc)
+
+
+def _analysis_from_dict(data):
+    return EventAnalysis(**{**data,'paths':tuple(ImpactPath(**p) for p in data['paths']),
+                            'assets':tuple(AssetOpportunity(**x) for x in data['assets'])})
 
 
 class EventTradingOrchestrator:
@@ -45,6 +54,13 @@ class EventTradingOrchestrator:
         self.calendar_due=float('-inf')
         self.sec_limiter=_SEC_LIMITER
         self.wake,self.stop=threading.Event(),threading.Event()
+        self._health_lock = threading.Lock()
+        self._worker_health = {}
+        self._entry_frozen_reason = None
+        self._watchdog_stale_seconds = 30.0
+        self._notified_keys = set()
+        self._notice_queue = Queue(maxsize=128)
+        self._daemon_running = False
 
     def _load_schedule(self,cfg):
         filename=cfg.monitor.schedule_file
@@ -130,11 +146,70 @@ class EventTradingOrchestrator:
             finally:
                 self.calendar_due=time.monotonic()+3600
 
+    def _entries_frozen(self):
+        with self._health_lock:
+            last = self._worker_health.get('EXIT_WATCHDOG',{}).get('last_ok_mono')
+            return bool(self._entry_frozen_reason or (self._daemon_running and
+                        (last is None or time.monotonic()-last>self._watchdog_stale_seconds)))
+
+    def _freeze_entries(self,reason):
+        with self._health_lock:
+            changed = self._entry_frozen_reason!=reason
+            self._entry_frozen_reason = reason
+        if changed:
+            logging.getLogger(__name__).error('%s',reason)
+            self._notify_once(reason,'watchdog')
+
+    def _notify_once(self,code,event_id):
+        if self._daemon_running:
+            try:
+                self._notice_queue.put_nowait((code,event_id))
+            except Full:
+                logging.getLogger(__name__).warning('AI_NOTICE_QUEUE_FULL')
+            return
+        self._deliver_notice(code,event_id)
+
+    def _deliver_notice(self,code,event_id):
+        key = code,event_id
+        with self._health_lock:
+            if key in self._notified_keys:
+                return
+            self._notified_keys.add(key)
+        notice = dict(code=code,event_id=event_id)
+        try:
+            if not code.startswith('EXIT_WATCHDOG_'):
+                with self.store.connect() as db:
+                    if db.execute("SELECT 1 FROM audit_logs WHERE kind='NOTIFICATION_SENT' AND json_extract(payload,'$.code')=? AND json_extract(payload,'$.event_id')=? LIMIT 1",key).fetchone():
+                        return
+            self.notify(code,event_id)
+        except Exception as exc:
+            self.store.safe_audit('NOTIFY_FAILED',dict(notice,type=type(exc).__name__))
+        else:
+            self.store.safe_audit('NOTIFICATION_SENT',notice)
+
     def check_exits(self,now):
-        if self.market and (self._monitoring(now) or rth(now)):
-            self.paper.reconcile_open_positions(self.market.quote,now)
+        live_error = paper_error = None
         if self.mode=='live' and self.executor:
-            self.executor.reconcile_live_positions(now)
+            try:
+                self.executor.reconcile_live_positions(now)
+            except Exception as exc:
+                live_error = exc
+        notes = []
+        try:
+            if self.market and self.paper and (self._monitoring(now) or rth(now)):
+                self.paper.reconcile_open_positions(self.market.quote,now,
+                    clock=utcnow if self._daemon_running else None,notifications_out=notes)
+        except Exception as exc:
+            paper_error = exc
+        finally:
+            for note in notes:
+                self._notify_once(*note)
+        if live_error:
+            logging.getLogger(__name__).error('LIVE_RECONCILE_ERROR %s',type(live_error).__name__)
+        if paper_error:
+            logging.getLogger(__name__).error('PAPER_RECONCILE_ERROR %s',type(paper_error).__name__)
+        if live_error or paper_error:
+            raise live_error or paper_error
 
     def _reserve(self,now,run_id,kind,symbols=()):
         ws = self.cfg.web_search
@@ -153,34 +228,66 @@ class EventTradingOrchestrator:
         return dict(status=r.status,session_date=day,http=r.http,model=r.model,search_evidence=r.search_evidence,
                     latency_ms=r.latency_ms,matched_citations=len(r.matched_citations),usage=r.usage,error=r.error)
 
-    def _sync_watchlist(self,items,kind,event_id,now,*,legacy_would_stall=False):
-        actions = {}
+    def _sync_watchlist(self,items,kind,event_id,now,*,legacy_would_stall=False,allow_position_actions=True,clock=None):
+        from contextlib import nullcontext
         ws = self.cfg.web_search
         with self.store.connect() as db:
-            positions = self.store._payloads(db,"SELECT payload FROM positions WHERE mode='paper' AND state IN ('OPEN','WORKING')")
+            positions = self.store._payloads(db,"SELECT payload FROM positions WHERE mode='paper' AND state='OPEN'")
         active = {x['underlying']:x for x in positions}
-        for item in items:
-            sym,side = item['underlying'],item['direction']
-            if sym not in active or sym not in CATALOG:
-                continue
-            divergence = False
-            if active[sym]['state']=='OPEN' and side!='WATCH' and rth(now):
-                try:
-                    price,_,failure = assess_asset_price(sym,side,utcstamp(item['event_time']),self.market.quote,
-                        self.market.bars,self.cfg,now,premarket=kind=='PREMARKET')
-                    divergence = bool(failure or not price or price.divergence or price.status=='INSUFFICIENT_DATA')
-                except Exception:
-                    divergence = True
-            actions[sym] = self.paper.handle_thesis_change(sym,side,item['confidence'],policy=ws.reversal_policy,
-                min_confidence=ws.reversal_min_confidence,quote_fetcher=self.market.quote if self.market else None,
-                now=now,divergence=divergence)
-        changes = self.store.apply_watchlist_updates(items,trigger_kind=kind,trigger_event_id=event_id,now=now,position_actions=actions)
+        items = [x for x in items if x.get('event_time') and utcstamp(x['event_time'])<=now]
+        market_inputs,notes = {},[]
+        evaluated_at = max(now,clock()) if clock else now
+        if allow_position_actions and self.paper and rth(evaluated_at):
+            for item in items:
+                sym,side = item['underlying'],item['direction']
+                p = active.get(sym)
+                if sym not in CATALOG or side=='WATCH':
+                    continue
+                needs_price = p and (('LONG' if p['leverage']>0 else 'SHORT')!=side or p.get('reversal_exit_pending'))
+                if not needs_price:
+                    continue
+                divergence,quote = True,None
+                if self.market:
+                    try:
+                        price,_,failure = assess_asset_price(sym,side,utcstamp(item['event_time']),self.market.quote,
+                            self.market.bars,self.cfg,evaluated_at,premarket=kind=='PREMARKET')
+                        divergence = bool(failure or not price or price.divergence or price.status=='INSUFFICIENT_DATA')
+                        if not divergence and ws.reversal_policy=='close_only' and item['confidence']>=ws.reversal_min_confidence:
+                            q = self.paper._fetch_quotes({p['ticker']},self.market.quote,2).get(p['ticker'])
+                            quote = (p['event_id'],p['ticker'],q)
+                    except Exception:
+                        divergence = True
+                market_inputs[sym] = divergence,quote
+        with (self.store.lock(PAPER_LOCK,timeout=1) if self.paper else nullcontext()), self.store.connect(write=True) as db:
+            current = max(now,clock()) if clock else now
+            if kind=='INTRADAY':
+                from .dedup_filter import validate_publication_freshness
+                items = [x for x in items if rth(current) and
+                         validate_publication_freshness(utcstamp(x['event_time']),current,self.cfg.filter)[0]=='FRESH']
+            def on_update(item,version):
+                sym = item['underlying']
+                if not allow_position_actions or not self.paper or sym not in CATALOG:
+                    return 'NONE'
+                divergence,quote = market_inputs.get(sym,(rth(current),None))
+                # An order can have filled during market I/O; don't arm a newly opened
+                # position using a different position's inputs. Working orders need no quote.
+                if sym not in market_inputs:
+                    opened = db.execute("SELECT 1 FROM positions WHERE mode='paper' AND state='OPEN' AND json_extract(payload,'$.underlying')=?",(sym,)).fetchone()
+                    divergence = bool(opened and rth(current))
+                return self.paper.handle_thesis_change(sym,item['direction'],item['confidence'],policy=ws.reversal_policy,
+                    min_confidence=ws.reversal_min_confidence,now=current,divergence=divergence,trigger_version=version,
+                    db=db,prefetched_quote=quote,use_prefetched=True,notifications_out=notes)
 
-        prev_map = {c['underlying']:c['from_direction'] for c in changes}
-        for x in items:
-            self.store.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=kind,trigger_event_id=event_id,
-                recorded_at=now,legacy_would_stall=legacy_would_stall,from_direction=prev_map.get(x['underlying'],x['direction']),
-                event_kind=x.get('kind') or 'other'))
+            prior = {k:json.loads(v) for k,v in db.execute('SELECT underlying,payload FROM watchlist_pool')}
+            items = [x for x in items if not prior.get(x['underlying'],{}).get('updated_at') or
+                     now>=utcstamp(prior[x['underlying']]['updated_at'])]
+            outcomes = [make_watchlist_outcome(x,trigger_kind=kind,trigger_event_id=event_id,recorded_at=current,
+                        legacy_would_stall=legacy_would_stall,from_direction=prior.get(x['underlying'],{}).get('direction','NONE'),
+                        event_kind=x.get('kind') or 'other',cfg=self.cfg) for x in items]
+            changes = self.store.apply_watchlist_updates(items,trigger_kind=kind,trigger_event_id=event_id,
+                        now=now,position_actions=on_update,db=db,outcomes=outcomes)
+        for note in notes:
+            self._notify_once(*note)
         return changes
 
     def score_signals(self,clock=utcnow):
@@ -188,8 +295,18 @@ class EventTradingOrchestrator:
             return {}
         with self.store.lock('ai_event_score.lock'):
             self.store.backfill_watchlist_outcomes()
-            n = settle_signal_outcomes(self.store,self.market,clock(),cfg=self.cfg,forbidden=self.paper.risk_forbidden if self.paper else ()) if self.market else 0
-            return dict(settled=n,summary=build_scoreboard_summary(self.store.all_signal_outcomes(-1))['summary'])
+            with self.store.connect() as db:
+                pending = db.execute('SELECT count(*) FROM signal_outcomes WHERE settled_t3=0').fetchone()[0]
+            stats = {}
+            if not self.market:
+                status,settled,scanned,skipped,reason = 'NO_MARKET_DATA',0,0,pending,'MARKET_CLIENT_UNAVAILABLE'
+            else:
+                settled = settle_signal_outcomes(self.store,self.market,clock(),cfg=self.cfg,
+                    forbidden=self.paper.risk_forbidden if self.paper else (),stats_out=stats)
+                scanned,skipped = stats['scanned'],stats['skipped_missing_data']
+                status,reason = ('COMPLETED' if scanned else 'NO_DUE_SAMPLES'),('MISSING_MARKET_BARS' if skipped else '')
+            return dict(status=status,ok=bool(self.market),settled=settled,pending=pending,scanned=scanned,skipped=skipped,
+                        skip_reason=reason,summary=build_scoreboard_summary(self.store.all_signal_outcomes(-1))['summary'])
 
     def _track_plan(self,c,p):
         if self.mode!='paper' or not p.underlying or p.direction not in ('LONG','SHORT'):
@@ -207,12 +324,14 @@ class EventTradingOrchestrator:
 
     def _defer_pool(self,x,day,now,model,run_id):
         sym = x['underlying']
-        if sym not in CATALOG or x['direction']=='WATCH' or x['confidence']<self.cfg.analysis.min_confidence:
+        if (sym not in CATALOG or x['direction']=='WATCH' or x['confidence']<self.cfg.analysis.min_confidence
+                or not x.get('source_url') or not x.get('verified_citation')
+                or not x.get('event_time') or utcstamp(x['event_time'])>now):
             return
         key = f'premarket:{day}:{sym}'
         e = RawEvent('web-search-premarket',x['source_org'],'research',run_id,x['event_title'],x['source_url'],
                      utcstamp(x['event_time']),now,symbols=(sym,))
-        c = EventCluster(key,now,e.title,'premarket_pool',(sym,),90,'DEFERRED',(e,))
+        c = EventCluster(key,now,e.title,'premarket_pool',(sym,),90,'DEFERRED',(e,),first_published_at=e.published_at)
         v = VerificationBundle((dict(id='W1',title=e.title,origin=e.origin,url=e.url,published_at=x['event_time']),),
                                x['confidence'],True,'WEB_SEARCH_VERIFIED')
         asset = AssetOpportunity(sym,x['direction'],x['strength'],x['confidence'],x['hold_days'],x['rationale'])
@@ -220,7 +339,7 @@ class EventTradingOrchestrator:
                           (asset,),tuple(x['risks']),model,x['pricing_hypothesis'])
         self.store.save_decision(c,v,a,TradePlan(key,now,reason='WAIT_FOR_RTH'),LatencyMetrics(),state='DEFERRED',upsert_cluster=True)
 
-    def run_premarket_briefing(self,clock=utcnow,*,force=False):
+    def run_premarket_briefing(self,clock=utcnow,*,force=False,apply_actions=False):
         self._refresh_config()
         ws = self.cfg.web_search
         start = clock()
@@ -229,30 +348,38 @@ class EventTradingOrchestrator:
         scheduled = ws.premarket_enabled and is_nyse_trading_day(et.date()) and ws.premarket_time_et<=et.strftime('%H:%M')<='09:20'
         if self.mode!='paper' or not ws.enabled or not (scheduled or force):
             return dict(status='SKIPPED')
+        scheduled = scheduled and not force
+        kind = 'premarket' if scheduled else 'premarket_manual'
         with self.store.lock('ai_event_briefing.lock'):
-            runs = self.store.briefing_attempts('premarket',day)
+            runs = self.store.briefing_attempts(kind,day)
             if not force and (len(runs)>=2 or any(r['status']=='COMPLETED' for r in runs) or
                               runs and start-utcstamp(runs[0]['at'])<timedelta(minutes=5)):
                 return dict(status='SKIPPED')
-            key = f'premarket:{day}:{len(runs)+1}'
-            if not self._reserve(start,key,'premarket'):
+            key = f'{kind}:{day}:{len(runs)+1}'
+            if not self._reserve(start,key,kind):
                 return dict(status='QUOTA')
             r = run_premarket_web_search(start,self.env,self.secrets,ws)
             report = self._report(r,day)
             now = clock()
             if r.ok and r.search_evidence:
-                for bucket,items in [('RECENT',r.recent_events),('UPCOMING',r.upcoming_events)]:
-                    self.store.upsert_catalysts(items,bucket=bucket,session_date=day,now=now)
-                self.remote = tuple(dict.fromkeys((*self.remote,*self.store.upcoming_scheduled_releases(now))))
+                if scheduled:
+                    for bucket,items in [('RECENT',r.recent_events),('UPCOMING',r.upcoming_events)]:
+                        self.store.upsert_catalysts(items,bucket=bucket,session_date=day,now=now)
+                    self.remote = tuple(dict.fromkeys((*self.remote,*self.store.upcoming_scheduled_releases(now))))
                 kinds = {(e['title'],e['event_time']):e['kind'] for e in r.recent_events}
                 items = [dict(x,kind=kinds.get((x['event_title'],x['event_time']),'other')) for x in r.watchlist]
-                changes = self._sync_watchlist(items,'PREMARKET',key,now)
-                if scheduled:
-                    for x in r.watchlist:
+                changes = []
+                if (scheduled and now.astimezone(TZ_ET).date()==et.date() and now<get_execution_window(et.date()).market_open_utc):
+                    changes = self._sync_watchlist(items,'PREMARKET',key,now,clock=clock)
+                    for x in items:
                         self._defer_pool(x,day,now,r.model,key)
+                elif force and apply_actions and rth(now):
+                    changes = self._sync_watchlist(items,'MANUAL_SCAN',key,now,clock=clock)
+                elif force:
+                    report.update(research_watchlist=items,research_recent=list(r.recent_events),research_upcoming=list(r.upcoming_events))
                 report.update(recent_count=len(r.recent_events),upcoming_count=len(r.upcoming_events),
                               watchlist_count=len(r.watchlist),transitions_count=len(changes))
-            self.store.record_briefing_run(key,'premarket',day,r.status,report,start)
+            self.store.record_briefing_run(key,kind,day,r.status,report,start)
             return report
 
     def _can_intraday_web_search(self,cluster,now):
@@ -264,36 +391,53 @@ class EventTradingOrchestrator:
     def _process(self,cluster,clock):
         started=time.monotonic()
         now=clock()
+        from .dedup_filter import cluster_first_published_at,validate_publication_freshness
+        pending = self.store.get_pending_web_result(cluster.id)
         fresh=[(e,ms) for e in cluster.evidence if (res:=validate_event_freshness(e,now,self.cfg.filter))[0]=='FRESH' for ms in [res[1]]]
-        if not fresh:
+        publication = cluster_first_published_at(cluster)
+        if not pending and (not fresh or validate_publication_freshness(publication,now,self.cfg.filter)[0]!='FRESH'):
             p=TradePlan(cluster.id,now,reason='EVENT_EXPIRED_OR_UNKNOWN_TIME')
             self.store.save_decision(cluster,VerificationBundle((),0.,False,'EXPIRED'),watch('EXPIRED'),p,LatencyMetrics(),state='EXPIRED')
             return p
-        verified=verify_event(cluster,now,self.cfg.filter,sec_user_agent=self.secrets.sec_edgar_user_agent,sec_limiter=self.sec_limiter)
-        initial_verified = verified.verified
-        after_verify=time.monotonic()
-        now=clock()
         result = None
-        if self._can_intraday_web_search(cluster,now):
-            day = now.astimezone(TZ_ET).date().isoformat()
-            web = run_intraday_web_search(cluster,verified.evidence,now,self.env,self.secrets,self.cfg.web_search)
-            self.store.record_briefing_run('intraday:'+cluster.id,'intraday_web_search',day,web.status,self._report(web,day),now)
-            now = clock()
-            if web.ok and web.search_evidence and web.first_published_at and web.verification.verified:
-                corrected = tuple(replace(e,published_at=web.first_published_at) for e in cluster.evidence)
-                cluster = replace(cluster,evidence=corrected)
-                if not rth(now) or validate_event_freshness(corrected[0],now,self.cfg.filter)[0]!='FRESH':
-                    p = TradePlan(cluster.id,now,reason='WEB_SEARCH_STALE_EVENT')
-                    for asset in web.analysis.assets:
-                        self._track_plan(cluster,replace(p,underlying=asset.underlying,direction=asset.direction))
-                    self.store.save_decision(cluster,web.verification,watch(p.reason),p,LatencyMetrics(),state='EXPIRED',upsert_cluster=True)
-                    return p
-                verified,result = web.verification,web.analysis
-                self.store.upsert_catalysts([web.catalyst_event],bucket='INTRADAY',session_date=day,now=now)
-                items = [dict(x,kind=cluster.kind,confidence=min(x['confidence'],result.confidence)) for x in web.all_assets]
-                self._sync_watchlist(items,'INTRADAY',cluster.id,now,legacy_would_stall=not initial_verified)
-            elif not verified.verified or web.error=='WEB_SEARCH_UNVERIFIED':
-                verified = VerificationBundle((),0.,False,web.error or 'WEB_SEARCH_NO_EVIDENCE')
+        after_verify = time.monotonic()
+        if not pending:
+            verified=verify_event(cluster,now,self.cfg.filter,sec_user_agent=self.secrets.sec_edgar_user_agent,sec_limiter=self.sec_limiter)
+            after_verify=time.monotonic()
+            now=clock()
+            if self._can_intraday_web_search(cluster,now):
+                day = now.astimezone(TZ_ET).date().isoformat()
+                web = run_intraday_web_search(cluster,verified.evidence,now,self.env,self.secrets,self.cfg.web_search)
+                now=clock()
+                with self.store.connect(write=True) as db:
+                    if web.ok and web.search_evidence and web.first_published_at and web.verification.verified:
+                        pending = dict(published_at=web.first_published_at.isoformat(),verification=web.verification.to_dict(),
+                                       analysis=web.analysis.to_dict(),items=web.all_assets,catalyst=web.catalyst_event,
+                                       initial_verified=verified.verified,completed_at=stamp(now),day=day,
+                                       future_at_completion=web.first_published_at>now)
+                        self.store.write_pending_web_result(db,cluster.id,pending,at=now)
+                    elif not verified.verified or web.error=='WEB_SEARCH_UNVERIFIED':
+                        verified = VerificationBundle((),0.,False,web.error or 'WEB_SEARCH_NO_EVIDENCE')
+                    self.store.record_briefing_run('intraday:'+cluster.id,'intraday_web_search',day,web.status,self._report(web,day),now,db=db)
+        if pending:
+            verified = VerificationBundle(**pending['verification'])
+            result = _analysis_from_dict(pending['analysis'])
+            pub = utcstamp(pending['published_at'])
+            # A later claimed release cannot extend a window already fixed by the feed.
+            first = min(pub,publication) if publication else pub
+            if (pending.get('future_at_completion') or pub>now or not rth(now) or
+                    validate_publication_freshness(first,now,self.cfg.filter)[0]!='FRESH'):
+                p = TradePlan(cluster.id,now,reason='WEB_SEARCH_STALE_EVENT')
+                self.store.save_decision(cluster,verified,watch(p.reason),p,LatencyMetrics(),state='EXPIRED')
+                self.store.mark_pending_web_result(cluster.id,'EXPIRED',now)
+                return p
+            cluster = replace(cluster,first_published_at=first)
+            self.store.upsert_catalysts([pending['catalyst']],bucket='INTRADAY',session_date=pending['day'],now=now)
+            if result.stance in ('LONG','SHORT') and result.paths and min(result.confidence,verified.confidence)>=self.cfg.analysis.min_confidence:
+                items = [dict(x,kind=cluster.kind,event_time=first.isoformat(),confidence=min(x['confidence'],result.confidence))
+                         for x in pending['items'] if x['direction']==result.stance and x['confidence']>=self.cfg.analysis.min_confidence]
+                self._sync_watchlist(items,'INTRADAY',cluster.id,utcstamp(pending['completed_at']),
+                                     legacy_would_stall=not pending['initial_verified'],clock=clock)
         if not verified.verified:
             p=TradePlan(cluster.id,clock(),reason=verified.reason)
             self.store.save_decision(cluster,verified,watch(verified.reason),p,
@@ -308,6 +452,7 @@ class EventTradingOrchestrator:
             result=analyze_event(cluster,verified,self.env,self.secrets)
         after_ai=time.monotonic()
         now=clock()
+        current = self.store.current_watchlist_map()
         if self.market and rth(now) and result.stance!='WATCH':
             try:
                 macro=self.market.macro_filter(now)
@@ -322,23 +467,44 @@ class EventTradingOrchestrator:
             p=TradePlan(cluster.id,now,reason=why)
         realtime_fresh=[(e,ms) for e,ms in fresh if e.ingest_kind not in ('bootstrap','backlog')]
         sample_fresh=realtime_fresh or fresh
-        publication=min(e.published_at for e,_ in sample_fresh)
-        elapsed=round(max(0,(clock()-publication).total_seconds())*1000)
-        latency=LatencyMetrics(min(ms for _,ms in sample_fresh),round((after_verify-started)*1000),
+        publication=cluster_first_published_at(cluster)
+        elapsed=round(max(0,(clock()-publication).total_seconds())*1000) if publication else None
+        latency=LatencyMetrics(min((ms for _,ms in sample_fresh),default=None),round((after_verify-started)*1000),
                                round((after_ai-after_verify)*1000),elapsed,backlog=not realtime_fresh)
-        self.store.save_decision(cluster,verified,result,p,latency,upsert_cluster=verified.reason=='WEB_SEARCH_VERIFIED',state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
-        self._dispatch(p,clock())
+        p=self._submit_current(p,cluster,current,clock())
+        self.store.save_decision(cluster,verified,result,p,latency,upsert_cluster=bool(pending),state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
         self._track_plan(cluster,p)
+        if pending:
+            self.store.mark_pending_web_result(cluster.id,'APPLIED',clock())
         return p
 
-    def _dispatch(self,p,now):
+    def _submit_current(self,p,cluster,current,now):
+        from .decision import publication_is_fresh
+        if p.action!='BUY':
+            return p
+        if not publication_is_fresh(cluster,now,self.cfg):
+            return replace(p,action='WATCH',reason='EVENT_EXPIRED_OR_UNKNOWN_TIME')
+        prior = current.get(p.underlying)
+        expected = int(prior.get('version',0)) if prior else -1
+        code = self._dispatch(p,now,expected_watchlist_version=expected)
+        if code in ('THESIS_SUPERSEDED','WATCHDOG_FROZEN'):
+            return replace(p,action='WATCH',reason=code)
+        return p
+
+    def _dispatch(self,p,now,*,expected_watchlist_version=None):
         if p.action=='BUY':
             try:
-                code=self.paper.submit(p,now) if self.mode=='paper' else self.executor.execute_trade_plan(p,now,mode=self.mode)
+                if self._entries_frozen():
+                    code='WATCHDOG_FROZEN'
+                elif self.mode=='paper':
+                    code=self.paper.submit(p,now,expected_watchlist_version=expected_watchlist_version)
+                else:
+                    code=self.executor.execute_trade_plan(p,now,mode=self.mode)
             except Exception as exc:
                 code='ENTRY_GUARDED_OR_UNAVAILABLE'
-                self.store.audit('ENTRY_EXCEPTION',{'type':type(exc).__name__,'event_id':p.event_id})
-            self.store.audit('ENTRY_DECISION',{'event_id':p.event_id,'reason':code},now)
+                self.store.safe_audit('ENTRY_EXCEPTION',{'type':type(exc).__name__,'event_id':p.event_id})
+            self.store.safe_audit('ENTRY_DECISION',{'event_id':p.event_id,'reason':code},now)
+            return code
 
     def analyze_pending(self,clock=utcnow,limit=8):
         # Source batches can keep arriving while this worker owns the analysis lock.
@@ -370,37 +536,38 @@ class EventTradingOrchestrator:
         if not rth(now) or (self._next_timing_check and now<self._next_timing_check):
             return
         self._next_timing_check=now+timedelta(seconds=15)
-        from .models import AssetOpportunity, EventAnalysis, ImpactPath
         with self.store.connect() as db:
             rows=db.execute("SELECT c.payload,a.payload FROM event_clusters c JOIN event_analyses a USING(id) WHERE c.state='DEFERRED' LIMIT 30").fetchall()
-        import json
+        from .decision import publication_is_fresh
         for raw,info in rows:
             c=cluster_from_dict(json.loads(raw))
             d=json.loads(info)
             v=VerificationBundle(**d['verification'])
-            a=d['analysis']
-            a=EventAnalysis(**{**a,'paths':tuple(ImpactPath(**p) for p in a['paths']),'assets':tuple(AssetOpportunity(**x) for x in a['assets'])})
+            a=_analysis_from_dict(d['analysis'])
             pool = c.kind=='premarket_pool'
             if pool and now<get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc+timedelta(minutes=5):
                 continue
             if v.reason=='WEB_SEARCH_VERIFIED' and self.mode!='paper':
                 continue
             current = self.store.current_watchlist_map()
-            if any(x.underlying in current and current[x.underlying]['direction']!=x.direction
-                   and utcstamp(current[x.underlying]['updated_at'])>=c.first_seen for x in a.assets):
+            origin_id = c.evidence[0].external_id if pool else c.id
+            if any(x.underlying in current and utcstamp(current[x.underlying]['updated_at'])>=c.first_seen
+                   and (current[x.underlying]['direction']!=x.direction or
+                        (v.reason=='WEB_SEARCH_VERIFIED' and current[x.underlying].get('trigger_event_id')!=origin_id))
+                   for x in a.assets):
                 p=TradePlan(c.id,now,reason='THESIS_SUPERSEDED')
             elif not self.market:
                 p=TradePlan(c.id,now,reason='MARKET_DATA_NOT_CONFIGURED')
             else:
                 try:
-                    still_fresh=pool or any(validate_event_freshness(e,now,self.cfg.filter)[0]=='FRESH' for e in c.evidence)
+                    still_fresh=publication_is_fresh(c,now,self.cfg)
                     macro=self.market.macro_filter(now) if still_fresh else MacroFilterResult('DATA_UNAVAILABLE')
                     p=build_trade_plan(c,a,v,macro,self.market.quote,self.market.bars,self.cfg,self.paper.risk_forbidden,clock())
                 except Exception:
                     p=TradePlan(c.id,clock(),reason='MARKET_INPUT_UNAVAILABLE')
             latency=LatencyMetrics(**d['latency'])
+            p=self._submit_current(p,c,current,clock())
             self.store.save_decision(c,v,a,p,latency,state='DEFERRED' if p.reason=='WAIT_FOR_ENTRY_TIMING' else 'ANALYZED')
-            self._dispatch(p,clock())
             self._track_plan(c,p)
 
     def run_once(self,now=None):
@@ -411,16 +578,55 @@ class EventTradingOrchestrator:
         return dict(ingested=n,decisions=[p.to_dict() for p in self.analyze_pending(clock)])
 
     def run_daemon(self):
-        def guarded(label, fn):
-            try:
-                fn()
-            except Exception as exc:
-                self.store.audit(label,{'type':type(exc).__name__})
-        def task(label, fn, interval):
+        self._daemon_running = True
+        self._entry_frozen_reason = 'EXIT_WATCHDOG_STARTING'
+        started = time.monotonic()
+
+        def task(label,fn,interval):
             while not self.stop.is_set():
-                guarded(label,fn)
+                with self._health_lock:
+                    health = self._worker_health.setdefault(label,{})
+                    health['last_started_mono'] = time.monotonic()
+                try:
+                    fn()
+                    if label=='EXIT_WATCHDOG':
+                        with self._health_lock:
+                            reason = self._entry_frozen_reason
+                        if reason and self.store.flag('watchdog_frozen',False):
+                            self.store.set_flag('watchdog_frozen',False)
+                    with self._health_lock:
+                        health.update(last_ok_mono=time.monotonic(),consecutive_errors=0)
+                        recovered = label=='EXIT_WATCHDOG' and self._entry_frozen_reason
+                        if recovered:
+                            self._entry_frozen_reason = None
+                            self._notified_keys = {k for k in self._notified_keys if k[1]!='watchdog'}
+                    if recovered:
+                        self.store.safe_audit('EXIT_WATCHDOG_RECOVERED',{})
+                except Exception as exc:
+                    with self._health_lock:
+                        health['consecutive_errors'] = health.get('consecutive_errors',0)+1
+                    if label=='EXIT_WATCHDOG':
+                        self._freeze_entries('EXIT_WATCHDOG_UNHEALTHY')
+                    self.store.safe_audit(label,{'type':type(exc).__name__})
+                    if label=='EXIT_WATCHDOG':
+                        try:
+                            self.store.set_flag('watchdog_frozen',True)
+                        except Exception:
+                            pass
                 (self.wake.wait if label=='ANALYSIS_WORKER' else self.stop.wait)(interval)
+
+        def notifications():
+            from queue import Empty
+            while not self.stop.is_set():
+                try:
+                    note = self._notice_queue.get(timeout=.5)
+                except Empty:
+                    continue
+                self._deliver_notice(*note)
+
         threads=[]
+        watched={}
+        restarts=[]
         workers=[('SCOREBOARD_WORKER',self.score_signals,1800),('BRIEFING_WORKER',self.run_premarket_briefing,30),('PLAN_EVAL_WORKER',lambda:self._review_open(utcnow),15),
                  ('ANALYSIS_WORKER',self.analyze_pending,5),('EXIT_WATCHDOG',lambda:self.check_exits(utcnow()),5),
                  ('CALENDAR_WORKER',lambda:self.update_calendar(utcnow()),30)]
@@ -429,7 +635,10 @@ class EventTradingOrchestrator:
             registry=type(self.registry)((source,),self.store,self.cfg.filter)
             workers.append(('SOURCE_WORKER',lambda r=registry:self.collect(utcnow(),r),1))
         for label,fn,interval in workers:
-            threads.append(threading.Thread(target=task,args=(label,fn,interval),daemon=True))
+            thread = threading.Thread(target=task,args=(label,fn,interval),name=label,daemon=True)
+            threads.append(thread)
+            watched[thread] = (label,fn,interval)
+        threads.append(threading.Thread(target=notifications,name='AI_NOTIFICATIONS',daemon=True))
         for source in self.registry.sources:
             if isinstance(source,AlpacaNewsStreamSource):
                 def push(e):
@@ -437,13 +646,16 @@ class EventTradingOrchestrator:
                     if n:
                         self.wake.set()
                 def stream_health(value):
-                    self.store.audit('STREAM_HEALTH',{'status':value})
-                    with self.store.connect(write=True) as db:
-                        payload=next(iter(self.store._payloads(db,'SELECT payload FROM source_cursors WHERE id=?',('alpaca-ws',))),{})
-                        payload.update(last_error=None if value=='CONNECTED' else value)
-                        if value=='CONNECTED':
-                            payload['last_ok']=stamp()
-                        db.execute('INSERT OR REPLACE INTO source_cursors VALUES(?,?)',('alpaca-ws',dump(payload)))
+                    try:
+                        self.store.safe_audit('STREAM_HEALTH',{'status':value})
+                        with self.store.connect(write=True) as db:
+                            payload=next(iter(self.store._payloads(db,'SELECT payload FROM source_cursors WHERE id=?',('alpaca-ws',))),{})
+                            payload.update(last_error=None if value=='CONNECTED' else value)
+                            if value=='CONNECTED':
+                                payload['last_ok']=stamp()
+                            db.execute('INSERT OR REPLACE INTO source_cursors VALUES(?,?)',('alpaca-ws',dump(payload)))
+                    except Exception as exc:
+                        self.store.safe_audit('STREAM_HEALTH_ERROR',{'type':type(exc).__name__})
                 def window_open():
                     self._refresh_config()
                     return self._monitoring(utcnow())
@@ -454,7 +666,34 @@ class EventTradingOrchestrator:
         for thread in threads:
             thread.start()
         try:
-            self.stop.wait()
+            dead_reported = set()
+            while not self.stop.wait(1):
+                now = time.monotonic()
+                for thread,(label,fn,interval) in list(watched.items()):
+                    if not thread.is_alive():
+                        if label!='EXIT_WATCHDOG':
+                            if thread not in dead_reported:
+                                logging.getLogger(__name__).error('AI_WORKER_DEAD %s',label)
+                                dead_reported.add(thread)
+                            continue
+                        self._freeze_entries('EXIT_WATCHDOG_DEAD')
+                        restarts = [at for at in restarts if now-at<300]
+                        if len(restarts)>=5:
+                            raise RuntimeError('EXIT_WATCHDOG_UNRECOVERABLE')
+                        restarts.append(now)
+                        with self._health_lock:
+                            self._worker_health[label] = {}
+                        started=now
+                        replacement=threading.Thread(target=task,args=(label,fn,interval),name=label,daemon=True)
+                        del watched[thread]
+                        watched[replacement]=(label,fn,interval)
+                        threads.append(replacement)
+                        replacement.start()
+                    elif label=='EXIT_WATCHDOG':
+                        with self._health_lock:
+                            last = self._worker_health.get(label,{}).get('last_ok_mono',started)
+                        if now-last>self._watchdog_stale_seconds:
+                            self._freeze_entries('EXIT_WATCHDOG_STALE')
         finally:
             self.stop.set()
             self.wake.set()

@@ -171,7 +171,8 @@ def test_monitor_boundaries_and_verified_schedule():
     from dual_etf_live.ai_event.calendar_watcher import load_schedule
     east=ZoneInfo('America/New_York')
     releases=load_schedule(Path(__file__).resolve().parents[1]/'ai_event_schedule.json')
-    assert len(releases)==7 and all(e.source=='fed' and e.at.astimezone(east).hour==14 for e in releases)
+    decisions=[e for e in releases if e.source=='fed']
+    assert len(decisions)==7 and all(e.at.astimezone(east).hour==14 for e in decisions)
     for clock,label in [('2025-02-03T08:24:59','SLEEP'),('2025-02-03T08:25:00','ACTIVE'),
                         ('2025-02-03T15:59:59','ACTIVE'),('2025-02-03T16:00:00','SLEEP'),
                         ('2025-11-28T12:59:59','ACTIVE'),('2025-11-28T13:00:00','SLEEP'),

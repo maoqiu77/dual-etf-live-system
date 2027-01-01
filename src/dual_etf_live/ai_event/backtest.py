@@ -137,7 +137,9 @@ def _research_levels(cfg, atr, current, multiplier):
     return round(2*stop,4),stop
 
 
-def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=None):
+def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=None,
+            trace=None,buffer_by_ticker=None,spread_bps=10.):
+    """Simulate one account. Optional per-event diagnostics stay in memory."""
     if indexed is None:
         events = list(events)
         indexed = _prepare_bars(bars,_replay_symbols(events))
@@ -157,13 +159,18 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
     session_trades=Counter()
     cooldown_period=timedelta(minutes=cfg.risk.cooldown_minutes_per_ticker)
     risk_vetoes=Counter()
+    level_vetoes=Counter()
     realized_closes=[]
 
     def veto_risk(code):
         stats['watch']+=1
         risk_vetoes[code]+=1
+        observation['outcome']=code
     for event in sorted(events,key=lambda e:(max(e.available_at,e.published_at+timedelta(minutes=delay)),e.id)):
         available=max(event.available_at,event.published_at+timedelta(minutes=delay))
+        observation=dict(id=event.id,available_at=available,ticker=event.ticker,outcome='INELIGIBLE')
+        if trace is not None:
+            trace.append(observation)
         if event.id in seen or event.ticker in forbidden or not rth(available):
             stats['watch']+=1
             continue
@@ -199,28 +206,36 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
         atr=frame(reference,'daily').atr(event.published_at)
         etf_atr=frame(event.ticker,'daily').atr(available)
         if not base or not current or not etf_current or not atr or not etf_atr or available-current.end>timedelta(minutes=7) or available-etf_current.end>timedelta(minutes=7):
+            observation['outcome']='MISSING_DATA'
             stats['watch']+=1
             continue
         price=assess_priced_in(reference=base.close,current=current.close,atr14=atr,direction=event.direction,
                     delay_minutes=rth_elapsed_minutes(event.published_at,available),threshold=cfg.decision.priced_in_veto_threshold)
         if price.divergence:
+            observation['outcome']='DIVERGENCE'
             stats['divergence']+=1
             continue
         if price.status=='PRICED_IN' and veto:
+            observation['outcome']='PRICED_IN'
             stats['priced_in']+=1
             continue
         limit=round(etf_current.close*(1+2*slip),2)
         leverage=next(spec.leverage for spec in CATALOG[event.underlying] if spec.ticker==event.ticker)
         tp_pct,sl_pct=_research_levels(cfg,atr,current.close,atr_stop_mult)
+        buffer=(buffer_by_ticker or {}).get(event.ticker,cfg.decision.stop_limit_buffer_pct)
 
         def levels_for(entry):
             return compute_leveraged_etf_levels(entry=entry,underlying_price=current.close,direction=event.direction,
-                     leverage=leverage,underlying_tp_pct=tp_pct,underlying_sl_pct=sl_pct,spread_bps=10.,
-                     slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
+                     leverage=leverage,underlying_tp_pct=tp_pct,underlying_sl_pct=sl_pct,spread_bps=spread_bps,
+                     slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=buffer,
                      stop_order_type=cfg.execution.stop_order_type)
 
         levels=levels_for(limit)
+        observation.update(limit=limit,rr=levels[3] if levels else None)
         if not levels or levels[3]+1e-9<cfg.decision.min_rr_ratio:
+            code='RR_BELOW_MINIMUM' if levels else 'INVALID_LEVELS'
+            observation['outcome']=code
+            level_vetoes[code]+=1
             stats['watch']+=1
             continue
         reserved=qty*limit+fee
@@ -236,6 +251,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
         days=min(event.hold_days,cfg.decision.max_hold_trading_days)
         exit_date=entry_date if days==1 else nth_nyse_trading_day_after(entry_date,days-1)
         deadline=event.exit_deadline or (get_session_close_utc(exit_date)-timedelta(minutes=15))
+        observation.update(entry_at=entry_start,outcome='UNFILLED')
         if entry_start>=min(deadline,get_session_close_utc(session)):
             stats['unfilled']+=1
             continue
@@ -253,6 +269,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             continue
         filled_days[entry_date]+=1
         paid=min(limit,entry_bar.open*(1+slip))
+        observation.update(paid=paid,outcome='UNRESOLVED',stop_pending_seen=False)
         if cfg.execution.protection_style=='post_fill_oco':
             levels=levels_for(paid)
             if not levels:
@@ -271,6 +288,8 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
                                      stop_order_type=cfg.execution.stop_order_type,slip=slip,deadline=deadline,
                                      stop_pending=stop_pending,entry_mode=entry_mode)
             stop_pending = mark.stop_pending
+            if stop_pending:
+                observation['stop_pending_seen']=True
             if mark.exited:
                 # A fill uses completed OHLCV (including the volume check), so its
                 # risk impact cannot be known before this bar is observable.
@@ -282,6 +301,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             continue
         when,sale,observable_at=close
         pnl=(sale-paid)*qty-2*fee
+        observation.update(outcome='CLOSED',pnl=pnl,exit_at=when,exit_bar_start=bar.start,exit_reason=mark.reason)
         active_positions.append(_Exposure(event.underlying,event.ticker,reserved,observable_at))
         cooldown.update({key:observable_at for key in exposure_keys})
         realized_closes.append((observable_at,when.astimezone(TZ_ET).date(),pnl))
@@ -289,6 +309,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
     trades.sort(key=lambda t:t[0])
     pnl=[p for _,p,_,_ in trades]
     stats['risk_vetoes']=dict(risk_vetoes)
+    stats['level_vetoes']=dict(level_vetoes)
     gains=sum(x for x in pnl if x>0)
     losses=-sum(x for x in pnl if x<0)
     capital=peak=cfg.risk.budget_usd
@@ -307,6 +328,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
 def run_historical_backtest(events,price_bars_by_symbol,cfg,*,dataset='USER_SUPPLIED_PIT_REPLAY',
                             latency_minutes_list=(1,5,15,60),compare_without_priced_in=True,forbidden=(),_indexed=None,atr_stop_mult=None):
     events=list(events)
+    latency_minutes_list,forbidden=tuple(latency_minutes_list),frozenset(forbidden)
     index=_prepare_bars(price_bars_by_symbol,_replay_symbols(events)) if _indexed is None else _indexed
     rows=tuple(_replay(events,price_bars_by_symbol,cfg,d,True,forbidden,indexed=index,atr_stop_mult=atr_stop_mult) for d in latency_minutes_list)
     baseline=tuple(_replay(events,price_bars_by_symbol,cfg,d,False,forbidden,indexed=index,atr_stop_mult=atr_stop_mult)

@@ -9,7 +9,7 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, is_nyse_trading_day
-from .etf_universe import CATALOG, extract_underlyings_from_text
+from .etf_universe import CATALOG, CIK_TO_TICKER, extract_underlyings_from_text
 from .models import EventCluster, RawEvent, utcstamp
 from .storage import dump, stamp
 
@@ -21,7 +21,9 @@ _NOISE = re.compile(
 )
 _KINDS = {
     'earnings': r'\bguidance\b|\bearnings\b|financial results|\breports? .*quarter|item\s+2\.02',
-    'macro': r'\bfomc\b|fed(?:eral reserve)? .*rates?|consumer price index|producer price index|\bcpi\b|\bppi\b|\bpce\b|employment situation|nonfarm|\bgdp\b|personal income and outlays|monetary policy',
+    'macro': (r'\bfomc\b|fed(?:eral reserve)? .*rates?|consumer price index|producer price index|\bcpi\b|\bppi\b|\bpce\b|'
+              r'employment situation|nonfarm|\bgdp\b|personal income and outlays|monetary policy|employment cost index|'
+              r'job openings and labor turnover|\b(?:u\.?s\.?|bls)\s+(?:nfp|eci|jolts)\b'),
     'policy': r'tariff|export controls?|executive order|sanctions?|trade ban|oil supply|opec',
     'regulatory': r'fda .*approv|complete response letter|\brecall\b|\brestatement\b|\b(?:sec|doj)\b.{0,40}\b(?:probe|charges?|investigation)',
     'corporate': r'acquisition|merger|resign|terminates?|material agreement|\bcontract\b|item\s+(?:1\.01|2\.05|4\.02|5\.02|7\.01|8\.01)',
@@ -80,17 +82,21 @@ def rth(now):
 
 
 def rth_elapsed_minutes(start_utc, end_utc):
-    """NYSE regular-session minutes; old intervals saturate the pricing clock."""
+    """Elapsed NYSE minutes for pricing, capped monotonically at 450 minutes.
+
+    Session labels are Eastern dates. Intersect the actual open/close instants
+    in UTC, including early closes, before applying the research clock cap.
+    """
     start, end = utcstamp(start_utc), utcstamp(end_utc)
     if end <= start:
         return 0.0
     day, last = (t.astimezone(TZ_ET).date() for t in (start,end))
-    if (last-day).days > 10:
-        return 450.0
     elapsed = 0.0
     while day <= last:
         if bounds := _rth_bounds(day):
             elapsed += max(0.,(min(end,bounds[1])-max(start,bounds[0])).total_seconds()/60)
+            if elapsed>=450.:
+                return 450.
         day += timedelta(days=1)
     return elapsed
 
@@ -125,8 +131,18 @@ def validate_event_freshness(event,now,cfg,*,max_future_seconds=60):
 
 def score_event_importance(event):
     text = f'{event.title} {event.excerpt[:700]}'
-    subjects = tuple(dict.fromkeys(s for s in (*event.symbols, *extract_underlyings_from_text(text)) if s in CATALOG))
+    filing = (event.source=='sec-8k' and event.tier=='sec'
+              and re.match(r'^\s*8-K(?:/A)?\b.*?\((\d{4,10})\)',event.title,re.I))
+    if filing:
+        # EDGAR titles contain issuer names such as "... ENERGY INC". Their
+        # words are not sector tickers. A known filer ID outranks text aliases.
+        symbol = CIK_TO_TICKER.get(filing.group(1).lstrip('0'))
+        subjects = (symbol,) if symbol else ()
+    else:
+        subjects = tuple(dict.fromkeys(s for s in (*event.symbols, *extract_underlyings_from_text(text)) if s in CATALOG))
     kind = next((k for k, pattern in _KINDS.items() if re.search(pattern, text, re.I)), 'other')
+    if event.source=='bls' and event.tier=='official' and re.search(r'\b(?:NFP|JOLTS|ECI)\b',event.title):
+        kind = 'macro'
     score = _TIERS.get(event.tier,0) + (30 if kind != 'other' else 0) + (20 if subjects else 0)
     if _NOISE.search(event.title):
         score -= 75

@@ -7,7 +7,7 @@ from functools import lru_cache
 from statistics import mean
 
 from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, is_nyse_trading_day, nth_nyse_trading_day_after
-from .config import AiEventConfig
+from .config import AiEventConfig, _validate_config_dict
 from .dedup_filter import rth
 from .etf_universe import CATALOG, select_etf_candidates, normalize_underlying
 from .bar_sim import step_position_bar
@@ -28,16 +28,42 @@ SHADOW_PROFILES = (
 PROFILE_TIMINGS = ('A_IMMEDIATE','B_DELAY_15M')
 
 
+def _mapping(value):
+    return value if isinstance(value,dict) else {}
+
+
+def _closed(v):
+    return v.get('status')=='CLOSED' and _number(v.get('pnl_usd')) and _number(v.get('ret_pct'))
+
+
+def _terminal(value):
+    v = _mapping(value)
+    status = v.get('status')
+    return isinstance(status,str) and status in TERMINAL and (status!='CLOSED' or _closed(v))
+
+
 def _parameters(cfg):
     return ({k:getattr(cfg.decision,k) for k in _DECISION_FIELDS} |
             {k:getattr(cfg.backtest,k) for k in _COST_FIELDS} |
             dict(stop_order_type=cfg.execution.stop_order_type,version=SIM_VERSION))
 
 
-def _study_config(cfg,params):
-    return replace(cfg,decision=replace(cfg.decision,**{k:params[k] for k in _DECISION_FIELDS}),
-                   execution=replace(cfg.execution,stop_order_type=params['stop_order_type']),
-                   backtest=replace(cfg.backtest,**{k:params[k] for k in _COST_FIELDS}))
+def _study_config(row,params):
+    """Validate a saved study without silently filling damaged fields from today's settings."""
+    if not isinstance(params,dict) or params.get('version',SIM_VERSION)!=SIM_VERSION:
+        raise ValueError('INVALID_SIM_PARAMS')
+    if 'fixed_instrument' in params:
+        fixed = params['fixed_instrument']
+        sign = 1 if row['direction']=='LONG' else -1
+        allowed = [('UNDERLYING',row['reference_symbol'],sign,1)]
+        allowed.extend(('ETF',s.ticker,1,abs(s.leverage))
+                       for s in select_etf_candidates(row['underlying'],row['direction']))
+        if (not isinstance(fixed,(list,tuple)) or len(fixed)!=4 or type(fixed[2]) is not int
+                or type(fixed[3]) is not int or tuple(fixed) not in allowed):
+            raise ValueError('INVALID_SIM_PARAMS')
+    return _validate_config_dict(dict(decision={k:params[k] for k in _DECISION_FIELDS},
+                                      execution=dict(stop_order_type=params['stop_order_type']),
+                                      backtest={k:params[k] for k in _COST_FIELDS}))
 
 
 def make_watchlist_outcome(item, *, trigger_kind, trigger_event_id, recorded_at, legacy_would_stall=False,
@@ -160,7 +186,13 @@ def score_row(row,prices,now,*,cfg=None,forbidden=()):
     if row['source_kind']!='PIT':
         cfg = cfg or AiEventConfig()
         params = row.setdefault('sim_params',_parameters(cfg))
-        cfg = _study_config(cfg,params)
+        try:
+            cfg = _study_config(row,params)
+        except (ValueError,KeyError,TypeError,OverflowError):
+            # Preserve any terminal variants and settle independent directional
+            # horizons. Never choose a replacement instrument after the event.
+            row.update(simulation_error='INVALID_SIM_PARAMS',missing_data=True)
+            return
         cutoff = min(now,targets['t3'])
         bars = sorted((b for b in prices(ref,True).values() if b.end<=cutoff),key=lambda b:b.start)
         daily = [b for b in prices(ref,False).values() if b.end<=at]
@@ -269,12 +301,13 @@ def settle_signal_outcomes(store,market,now,*,cfg=None,max_items=40,forbidden=()
             due = _targets(anchor(created)[0])
             score_row(row,prices,now,cfg=cfg,forbidden=forbidden)
             incomplete = [k for k in due if not row.get('settled_'+k)]
-            if row['source_kind']!='PIT' and row['direction'] in ('LONG','SHORT'):
-                variants = row.get('postmortem',{}).get('variants',{})
-                if not all(variants.get(k,{}).get('status') in TERMINAL for k in TIMINGS):
+            if row['source_kind']!='PIT' and row['direction'] in ('LONG','SHORT') and not row.get('simulation_error'):
+                review = _mapping(row.get('postmortem'))
+                variants = _mapping(review.get('variants'))
+                if not all(_terminal(variants.get(k)) for k in TIMINGS):
                     incomplete.append('postmortem')
-                profiles = row.get('postmortem',{}).get('profile_variants',{})
-                if not all(profiles.get(p,{}).get(k,{}).get('status') in TERMINAL
+                profiles = _mapping(review.get('profile_variants'))
+                if not all(_terminal(_mapping(profiles.get(p)).get(k))
                            for p,*_ in SHADOW_PROFILES for k in PROFILE_TIMINGS):
                     incomplete.append('profile_variants')
         done = not incomplete
@@ -306,7 +339,7 @@ def average(values,scale=1):
 
 
 def _number(value):
-    return type(value) in (int,float) and math.isfinite(value)
+    return (type(value) is int and abs(value)<2**53) or (type(value) is float and math.isfinite(value))
 
 
 def metrics(rows,*,prefix=''):
@@ -334,6 +367,7 @@ def build_scoreboard_summary(rows):
     saves = [r['saved_pnl_usd'] for r in rev if r.get('hold_counterfactual_status')=='DETERMINISTIC' and _number(r.get('saved_pnl_usd'))]
     avoided = [r['veto_saved_t3'] for r in veto if type(r.get('veto_saved_t3')) is bool]
     summary = dict(metrics(directional),total_signals=len(signals),legacy_rescued_count=len(rescued),veto_count=len(veto),
+                   rr_veto_count=sum(r.get('veto_reason')=='RR_BELOW_MINIMUM' for r in veto),
                    veto_settled_count=len(avoided),veto_saved_rate_pct=average(avoided,100),reversal_count=len(rev),
                    reversal_settled_count=len(saves),reversal_saved_pnl_usd=round(sum(saves),4) if saves else None,
                    reversal_ambiguous_count=sum(bool(r.get('hold_ambiguous')) for r in rev),corrupt_rows_count=len(rows)-len(valid))
@@ -342,8 +376,9 @@ def build_scoreboard_summary(rows):
                 and all(isinstance(p['variants'].get(k),dict) for k in TIMINGS))
 
     reviews = [r for r in directional+veto if complete(r.get('postmortem'))]
-    summary['incomplete_postmortem_count'] = sum('postmortem' in r and not complete(r['postmortem']) for r in directional+veto)
-    studies = [r for r in directional if complete(r.get('postmortem'))]
+    summary['incomplete_postmortem_count'] = sum(bool(r.get('simulation_error')) or
+        ('postmortem' in r and not complete(r['postmortem'])) for r in directional+veto)
+    studies = [r for r in directional if not r.get('simulation_error') and complete(r.get('postmortem'))]
     modes,timings = [],[]
     for key in REGIMES:
         sample = [r for r in studies if r['postmortem'].get('reaction_regime')==key]
@@ -354,7 +389,7 @@ def build_scoreboard_summary(rows):
                           stopped_before_working_count=sum(bool(p.get('stopped_before_working')) for p in paths)))
     for key in TIMINGS:
         variants = [r['postmortem']['variants'][key] for r in studies]
-        done = [v for v in variants if v.get('status')=='CLOSED' and _number(v.get('pnl_usd')) and _number(v.get('ret_pct'))]
+        done = [v for v in variants if _closed(v)]
         timings.append(dict(key=key,triggered_count=sum(bool(v.get('triggered')) for v in variants),closed_count=len(done),
             win_rate_pct=average([v['pnl_usd']>0 for v in done],100),avg_ret_pct=average([v['ret_pct'] for v in done]),
             total_pnl_usd=round(sum(v['pnl_usd'] for v in done),4) if done else None,
@@ -363,21 +398,25 @@ def build_scoreboard_summary(rows):
     summary['no_trade_best_count'] = sum(r['postmortem'].get('best_timing')=='NO_TRADE' for r in studies)
 
     def profile_variant(r,key,timing):
-        p = r['postmortem'].get('profile_variants')
-        group = p.get(key) if isinstance(p,dict) else None
-        value = group.get(timing) if isinstance(group,dict) else None
-        return value if isinstance(value,dict) else {}
+        p = _mapping(r['postmortem'].get('profile_variants'))
+        return _mapping(_mapping(p.get(key)).get(timing))
 
-    def closed(v):
-        return v.get('status')=='CLOSED' and _number(v.get('pnl_usd')) and _number(v.get('ret_pct'))
+    def paired(v,base):
+        fields = ('ticker','is_etf','leverage','entry_at','entry_price')
+        return (all(_closed(x) and x.get('triggered') is True and type(x.get('is_etf')) is bool
+                    and type(x.get('leverage')) is int and 1<=abs(x['leverage'])<=3
+                    and isinstance(x.get('ticker'),str) and x['ticker']
+                    and isinstance(x.get('entry_at'),str) and x['entry_at']
+                    and _number(x.get('entry_price')) and x['entry_price']>0 for x in (v,base))
+                and all(v[k]==base[k] for k in fields))
 
     profiles = []
     for key,*_ in SHADOW_PROFILES:
         for timing in PROFILE_TIMINGS:
             pairs = [(profile_variant(r,key,timing),profile_variant(r,'BASE_5_25',timing)) for r in studies]
-            done = [v for v,_ in pairs if closed(v)]
-            delta = [v['ret_pct']-base['ret_pct'] for v,base in pairs if closed(v) and closed(base)]
-            profiles.append(dict(key=key,timing=timing,triggered_count=sum(bool(v.get('triggered')) for v,_ in pairs),
+            done = [v for v,_ in pairs if _closed(v)]
+            delta = [v['ret_pct']-base['ret_pct'] for v,base in pairs if paired(v,base)]
+            profiles.append(dict(key=key,timing=timing,triggered_count=sum(v.get('triggered') is True for v,_ in pairs),
                 closed_count=len(done),paired_count=len(delta),paired_delta_pct=average(delta),
                 win_rate_pct=average([v['pnl_usd']>0 for v in done],100),avg_ret_pct=average([v['ret_pct'] for v in done]),
                 total_pnl_usd=round(sum(v['pnl_usd'] for v in done),4) if done else None,
@@ -564,15 +603,15 @@ def _simulate_timing_variants(row,review,bars,prices,now,cfg,forbidden):
     elif now>=_targets(at)['30m']:
         missing = True
     waiting = dict(status='MISSING_DATA' if missing else 'NOT_TRIGGERED' if now>=cutoff else 'PENDING',triggered=False)
-    previous = row.get('postmortem') or {}
+    previous = _mapping(row.get('postmortem'))
     if previous.get('simulation_version')!=SIM_VERSION:
         previous = {}
 
     def run(instrument,prior,study=cfg,timings=TIMINGS):
         results = {}
         for key in timings:
-            old = prior.get(key,{})
-            if old.get('status') in TERMINAL:
+            old = _mapping(prior).get(key)
+            if _terminal(old):
                 results[key] = old
             elif key in targets:
                 t,attr = targets[key]
@@ -588,13 +627,17 @@ def _simulate_timing_variants(row,review,bars,prices,now,cfg,forbidden):
     if closed and all(v['status'] in ('CLOSED','NOT_TRIGGERED','UNFILLED') for v in variants.values()):
         best = max(closed,key=closed.get) if max(closed.values())>0 else 'NO_TRADE'
     profiles = {}
-    prior_profiles = previous.get('profile_variants') or {}
+    prior_profiles = _mapping(previous.get('profile_variants'))
+    # A later fetch can have shorter or revised daily history. The ATR for a
+    # pending profile must remain the one available when its study began.
+    params.setdefault('profile_atr14',previous.get('atr14',review.get('atr14')))
     for key,tp,sl,stop_type,mult in SHADOW_PROFILES:
-        prior = prior_profiles.get(key,{})
+        prior = _mapping(prior_profiles.get(key))
         if mult is not None:
-            atr,base = review.get('atr14'),row.get('base_price')
+            atr,base = params['profile_atr14'],row.get('base_price')
             if not (_number(atr) and atr>0 and _number(base) and base>0):
-                profiles[key] = {k:prior.get(k,dict(status='MISSING_DATA',triggered=False)) for k in PROFILE_TIMINGS}
+                profiles[key] = {k:prior[k] if _terminal(prior.get(k)) else dict(status='MISSING_DATA',triggered=False)
+                                 for k in PROFILE_TIMINGS}
                 continue
             sl = round(min(4.0,max(1.5,mult*atr/base*100)),4)
             tp = round(2*sl,4)

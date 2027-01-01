@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import fcntl
 import hmac
 import json
@@ -453,19 +453,30 @@ def build_transactions_payload(txs, *, scope, days):
 def _load_research_baseline(state_dir):
     """Read only bounded aggregate metrics from the optional frozen replay report."""
     from .ai_event.models import utcstamp
+    from .ai_event.pit_export import _SNAPSHOT_DISCLOSURE
 
     limit = 2*1024*1024
     cohorts = ('A_official_causal_proxy','C1_alpaca_causal_proxy','E1_combined_causal_proxy')
     profiles = ('BASE_5_25','CAND_3_15','CAND_3_15_PI85','CAND_3_15_STOP')
-    metrics = ('latency_minutes','events','trades','net_pnl_usd','win_rate_pct','max_drawdown_pct','unresolved','unfilled')
+    counts = ('events','trades','unresolved','unfilled')
+
+    def mapping(obj):
+        return obj if isinstance(obj,dict) else {}
 
     def row15(rows):
         if not isinstance(rows,list):
             return None
-        for row in rows:
-            if isinstance(row,dict) and row.get('latency_minutes')==15:
-                return {k:v for k in metrics if type(v:=row.get(k)) in (int,float) and math.isfinite(v)}
-        return None
+        matches = [r for r in rows if mapping(r).get('latency_minutes')==15]
+        if len(matches)!=1:
+            return None
+        row = matches[0]
+        result = {k:v for k in counts if type(v:=row.get(k)) is int and 0<=v<2**53}
+        for k,lo,hi in (('win_rate_pct',0,100),('max_drawdown_pct',-100,0),('net_pnl_usd',-1e12,1e12)):
+            if type(v:=row.get(k)) in (int,float) and lo<=v<=hi:
+                result[k] = v
+        if 'trades' not in result or result['trades']>result.get('events',math.inf):
+            return None
+        return dict(result,latency_minutes=15)
 
     def matrix(obj):
         return {k:row15(obj.get(k)) for k in profiles} if isinstance(obj,dict) else {}
@@ -487,20 +498,22 @@ def _load_research_baseline(state_dir):
             report = json.loads(content)
             manifest,days = report['manifest'],report['trading_days']
             start,end = [utcstamp(manifest[k]) for k in ('start_utc','end_utc')]
-            if start>=end or type(days) is not int or not 0<days<=60 or report.get('strict_pit') is not False:
+            if (not timedelta(0)<end-start<=timedelta(days=60) or type(days) is not int
+                    or not 0<days<=min(60,(end-start).days+2) or report.get('strict_pit') is not False):
                 continue
             groups = report['unedited_snapshot_proxy_cohorts']
-            if not all(isinstance(groups.get(key),dict) for key in cohorts):
+            if not isinstance(groups,dict):
                 continue
-            results = {key:{k:row15(groups[key].get(k,{}).get('results'))
+            results = {key:{k:row15(mapping(mapping(groups.get(key)).get(k)).get('results'))
                             for k in ('baseline','rth_release','non_rth_release')} for key in cohorts}
-            candidates = report.get('candidate_comparison') or {}
-            splits = {key:matrix(candidates.get(section,{}).get(key)) for section,keys in
+            if not any(group['baseline'] for group in results.values()):
+                continue
+            candidates = mapping(report.get('candidate_comparison'))
+            splits = {key:matrix(mapping(candidates.get(section)).get(key)) for section,keys in
                       (('walk_forward',('first_half','second_half')),('rth_vs_non_rth',('rth_release','non_rth_release')))
                       for key in keys}
-            disclosure = report.get('selection_bias_disclosure')
             return dict(source_dir=name,start_utc=start.isoformat(),end_utc=end.isoformat(),trading_days=days,
-                        strict_pit=False,selection_bias_disclosure=disclosure[:400] if isinstance(disclosure,str) else '',
+                        strict_pit=False,selection_bias_disclosure=_SNAPSHOT_DISCLOSURE,
                         cohorts=results,candidate_comparison={key:matrix(candidates.get(key)) for key in cohorts},splits=splits)
         except (OSError,ValueError,KeyError,TypeError,AttributeError,OverflowError,RecursionError):
             continue
@@ -788,8 +801,17 @@ def create_app(cfg: OpsPanelConfig | None = None):
 
     @app.get('/api/ai-event/dashboard')
     def ai_dashboard():
+        from .ai_event.calendar_watcher import schedule_preview
         ai = load_ai_event_config(ai_config_path,state_dir=cfg.state_dir)
-        result = ai_store().dashboard()
+        as_of = datetime.now(TZ_UTC)
+        result = ai_store().dashboard(as_of)
+        result['as_of'] = as_of.isoformat()
+        result['official_schedule'] = []
+        if ai.monitor.schedule_file:
+            try:
+                result['official_schedule'] = schedule_preview(ai_config_path.parent/ai.monitor.schedule_file,as_of)
+            except (ValueError,OSError,TypeError,OverflowError,RecursionError):
+                result['schedule_unavailable'] = True
         result['research_baseline'] = _load_research_baseline(cfg.state_dir)
         forbidden = get_forbidden_dual_etf_tickers(settings)
         result['etf_hints'] = {underlying:{direction:[dict(ticker=e.ticker,leverage=e.leverage) for e in
@@ -804,6 +826,8 @@ def create_app(cfg: OpsPanelConfig | None = None):
                 return {k: scrub(v) for k,v in value.items()}
             if isinstance(value, list):
                 return [scrub(v) for v in value]
+            if isinstance(value,float) and not math.isfinite(value):
+                return None
             return sanitize_text(value, redactions) if isinstance(value, str) else value
         return scrub(result)
 

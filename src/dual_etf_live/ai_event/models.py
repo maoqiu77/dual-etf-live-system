@@ -164,6 +164,9 @@ class TradePlan(Record):
     etf_tp_pct: float = 0.
     etf_sl_pct: float = 0.
     stop_order_type: str = 'STOP_LIMIT'
+    rr_minimum: float | None = None
+    rr_spread_bps: float | None = None
+    rr_buffer_pct: float | None = None
 
 
 @dataclass(frozen=True)

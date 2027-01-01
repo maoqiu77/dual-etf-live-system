@@ -230,7 +230,15 @@ class AiEventStore:
         with self.connect(write=True) as db:
             for x in items:
                 at = stamp(x['event_time']) if x['event_time'] else None
-                key = sha256(dump([bucket=='UPCOMING',x['source_url'] or x['title'],at,x['title'] if not at else '']).encode()).hexdigest()
+                identity = [bucket=='UPCOMING',x['source_url'] or x['title'],at,x['title'] if not at else '']
+                key = sha256(dump(identity).encode()).hexdigest()
+                if at and x.get('kind')=='macro' and x['source_url']:
+                    # GDP and PCE can share both a publication time and a source
+                    # page. Preserve the legacy key for the first title seen.
+                    prior = db.execute('SELECT payload FROM catalyst_events WHERE id=?',(key,)).fetchone()
+                    if prior and json.loads(prior[0]).get('title')!=x['title']:
+                        identity[-1] = x['title']
+                        key = sha256(dump(identity).encode()).hexdigest()
                 db.execute('INSERT OR REPLACE INTO catalyst_events VALUES(?,?,?,?,?,?)',
                            (key,bucket,at,session_date,stamp(now),dump(dict(x,bucket=bucket))))
 
@@ -362,13 +370,21 @@ class AiEventStore:
     def dashboard(self, now=None):
         now = now or datetime.now(timezone.utc)
         empty = dict(**self._research_dashboard(None,now),events=[], analyses=[], plans=[], positions=[], reviews=[], sources=[],
-                     latest_backtest=None, latency={}, flags={}, paper_observation_days=0, paper_closed_trades=0, last_config_sync=None)
+                     latest_backtest=None, latency={}, flags={}, paper_observation_days=0, paper_closed_trades=0,
+                     last_config_sync=None,filter_funnel=None,blocked_calendars=[])
         if not self.path.exists():
             return empty
         with self.connect(readonly=True) as db:
+            since = stamp(now-timedelta(hours=24))
+            window = (since,stamp(now))
+            raw_count = db.execute('SELECT count(*) FROM raw_events WHERE received BETWEEN ? AND ?',window).fetchone()[0]
+            states = dict(db.execute('SELECT state,count(*) FROM event_clusters WHERE first_seen BETWEEN ? AND ? GROUP BY state',window))
+            funnel = dict(raw_received=raw_count,clusters=sum(states.values()),by_state=states)
+            blocked = next(iter(self._payloads(db,"SELECT payload FROM system_flags WHERE id='blocked_calendars'")),[])
+            blocked = [k for k in blocked if k in ('BLS','FINNHUB','FMP')] if isinstance(blocked,list) else []
             events = []
-            for state, raw in db.execute('SELECT state,payload FROM event_clusters WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 100',
-                                        (stamp(now-timedelta(hours=24)),)):
+            for state, raw in db.execute('SELECT state,payload FROM event_clusters WHERE first_seen BETWEEN ? AND ? ORDER BY first_seen DESC LIMIT 100',
+                                        window):
                 item = json.loads(raw)
                 item['state'] = state
                 # Expose headline metadata, not raw syndicated excerpts.
@@ -392,6 +408,7 @@ class AiEventStore:
             closed = db.execute("SELECT count(*) FROM trade_reviews WHERE id LIKE 'paper:%'").fetchone()[0]
             sync = db.execute("SELECT at FROM audit_logs WHERE kind='CONFIG_RELOADED' ORDER BY id DESC LIMIT 1").fetchone()
             return dict(**self._research_dashboard(db,now),events=events, analyses=analyses, latency=latency, paper_observation_days=counted,
+                filter_funnel=funnel,blocked_calendars=blocked,
                 paper_closed_trades=closed, last_config_sync=sync[0] if sync else None,
                 plans=self._payloads(db, 'SELECT payload FROM trade_plans ORDER BY at DESC LIMIT 50'),
                 positions=positions,

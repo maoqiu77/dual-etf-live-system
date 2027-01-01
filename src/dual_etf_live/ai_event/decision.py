@@ -63,7 +63,7 @@ def entry_limit(tech,quote,mode):
     if mode=='delay_15m':
         mode='auto'
     if ((tech.timing=='BREAKOUT_CONFIRM' and mode in ('auto','breakout_confirm'))
-            or (mode=='range_break' and tech.timing not in ('ILLIQUID','OVEREXTENDED'))):
+            or (mode=='range_break' and tech.timing in ('BREAKOUT_CONFIRM','PULLBACK_LIMIT'))):
         value=_cent(quote.ask_price,up=True)
         return value if value<=quote.ask_price*1.001 else None
     if tech.timing=='PULLBACK_LIMIT' and mode in ('auto','pullback_limit'):
@@ -72,20 +72,23 @@ def entry_limit(tech,quote,mode):
 
 
 def _range_break_ready(prior_bars,publication,direction,now):
+    """Require every fully observable five-minute bar since the event grid began."""
+    now = utcstamp(now)
     if direction not in ('LONG','SHORT') or not rth(now):
         return False
     opening = get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc
     start_ref = max(utcstamp(publication),opening)
     step = timedelta(minutes=5)
-    bars = [b for b in completed(prior_bars,now)
-            if b.start>=start_ref and rth(b.start) and b.end-b.start==step]
-    if len(bars)<7 or bars[-1].end<=now-step:
-        return False
-    base, latest = bars[:6], bars[-1]
     offset,remainder = divmod(start_ref-opening,step)
     expected = opening+(offset+bool(remainder))*step
-    if (any(b.start!=expected+i*step or b.volume<=0 for i,b in enumerate(base)) or latest.volume<=0):
+    count = (now-expected)//step
+    if count<7:
         return False
+    bars = sorted((b for b in prior_bars if expected<b.end<=now),key=lambda b:b.start)
+    if len(bars)!=count or any(b.start!=expected+i*step or b.end!=b.start+step or b.volume<=0
+                               for i,b in enumerate(bars)):
+        return False
+    base, latest = bars[:6], bars[-1]
     return latest.close>max(b.high for b in base) if direction=='LONG' else latest.close<min(b.low for b in base)
 
 
@@ -172,9 +175,12 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
     publication = cluster_first_published_at(cluster)
     mode = cfg.decision.entry_timing_mode
     required_wait = max(cfg.decision.min_rth_confirm_minutes,15 if mode=='delay_15m' else 0)
-    if required_wait and rth_elapsed_minutes(publication,now)<required_wait:
+    # Overnight pool items can have accumulated RTH time on a previous day.
+    # Confirmation must take place in today's entry session.
+    if required_wait and rth_elapsed_minutes(max(publication,get_execution_window(date).market_open_utc),now)<required_wait:
         return watch('WAIT_FOR_ENTRY_TIMING')
     reason, details = 'NO_APPROVED_ASSET',{}
+    rr_veto = None
     for a in sorted(analysis.assets,key=lambda x:x.strength*x.confidence,reverse=True)[:5]:
         details = dict(underlying=a.underlying,direction=a.direction)
         if a.direction!=analysis.stance:
@@ -224,8 +230,18 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
                        underlying_sl_pct=cfg.decision.underlying_stop_loss_pct,spread_bps=quote.spread_bps,
                        slippage_bps=cfg.backtest.slippage_bps,stop_limit_buffer_pct=cfg.decision.stop_limit_buffer_pct,
                        stop_order_type=cfg.execution.stop_order_type)
-            if not levels or levels[3]+1e-9<cfg.decision.min_rr_ratio:
+            if not levels:
                 reason='RISK_REWARD_OR_LEVELS_VETO'
+                continue
+            if levels[3]+1e-9<cfg.decision.min_rr_ratio:
+                reason='RR_BELOW_MINIMUM'
+                # Keep the highest-ranked failed check for the WATCH record.
+                # A subsequent eligible ETF can still pass all the normal gates.
+                if rr_veto is None:
+                    rr_veto=watch(reason,**details,ticker=asset.ticker,leverage=asset.leverage,rr=levels[3],
+                                  rr_minimum=cfg.decision.min_rr_ratio,rr_spread_bps=quote.spread_bps,
+                                  rr_buffer_pct=cfg.decision.stop_limit_buffer_pct if cfg.execution.stop_order_type=='STOP_LIMIT' else None,
+                                  stop_order_type=cfg.execution.stop_order_type)
                 continue
             target,stop,stop_limit,rr,ut,us,et,es = levels
             days = min(cfg.decision.max_hold_trading_days,macro.max_days,a.hold_days)
@@ -238,4 +254,4 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
                              underlying_stop=us,etf_tp_pct=et,etf_sl_pct=es,stop_order_type=cfg.execution.stop_order_type)
         if waiting_timing and reason=='NO_LIQUID_ETF_OR_ENTRY':
             return watch('WAIT_FOR_ENTRY_TIMING',**details)
-    return watch(reason,**details)
+    return rr_veto or watch(reason,**details)

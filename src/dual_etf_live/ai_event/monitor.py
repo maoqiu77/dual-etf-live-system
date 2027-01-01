@@ -46,6 +46,7 @@ class EventTradingOrchestrator:
         self.state_dir=Path(state_dir).resolve() if state_dir is not None else store.path.parent.resolve()
         self._config_lock=threading.Lock()
         self._config_version=None
+        self._schedule_file=cfg.monitor.schedule_file
         self._config_loaded=False
         self._observed=set()
         self._next_timing_check=None
@@ -78,15 +79,24 @@ class EventTradingOrchestrator:
                     info=path.stat(follow_symlinks=False)
                 except FileNotFoundError:
                     return None
-                return info.st_ino,info.st_mtime_ns,info.st_size
+                except (OSError,ValueError) as exc:
+                    # Let the guarded load reject this version once. A repaired
+                    # path will have a different signature and be retried.
+                    return ('unavailable',type(exc).__name__,getattr(exc,'errno',None))
+                return info.st_ino,info.st_mtime_ns,info.st_ctime_ns,info.st_size
 
-            version=(file_version(self.config_path),file_version(override))
+            def schedule_version():
+                path=self._schedule_file
+                return file_version(self.config_path.parent/path) if path else None
+            version=(file_version(self.config_path),file_version(override),schedule_version())
             if version==self._config_version:
                 return
             try:
                 cfg=load_ai_event_config(self.config_path,state_dir=self.state_dir)
+                self._schedule_file=cfg.monitor.schedule_file
+                version=(*version[:2],schedule_version())
                 schedule=self._load_schedule(cfg)
-            except (ValueError,OSError,KeyError,TypeError,OverflowError) as exc:
+            except (ValueError,OSError,KeyError,TypeError,OverflowError,RecursionError) as exc:
                 self._config_version=version
                 self.store.audit('CONFIG_RELOAD_REJECTED',{'type':type(exc).__name__})
                 return
@@ -316,7 +326,8 @@ class EventTradingOrchestrator:
         key = f'sig:{kind}:{c.id}:{p.underlying}'
         if pool:
             key = 'sig:PREMARKET:'+c.evidence[0].external_id+':'+p.underlying
-        veto = p.reason in ('PRICED_IN','EVENT_PRICE_DIVERGENCE','WEB_SEARCH_STALE_EVENT')
+        veto = p.reason in ('PRICED_IN','EVENT_PRICE_DIVERGENCE','WEB_SEARCH_STALE_EVENT',
+                            'RR_BELOW_MINIMUM','RISK_REWARD_OR_LEVELS_VETO')
         with self.store.connect(write=True) as db:
             self.store.mark_outcome(db,key,dict(plan_action=p.action,veto_reason=p.reason if veto else ''))
             if veto:

@@ -295,6 +295,7 @@ def write_pit_export(out, catalysts, events, bars, skips, start, end, min_move_p
 
 def _candidate_matrix(events,bars,cfg,*,forbidden,index,latencies=(1,5,15,60)):
     """Fixed research profiles; none of these writes runtime settings."""
+    events,latencies,forbidden = tuple(events),tuple(latencies),frozenset(forbidden)
     base = replace(cfg,decision=replace(cfg.decision,underlying_take_profit_pct=5.,underlying_stop_loss_pct=2.5,
                                         priced_in_veto_threshold=.70),
                    execution=replace(cfg.execution,stop_order_type='STOP_LIMIT'))
@@ -309,6 +310,7 @@ def _candidate_matrix(events,bars,cfg,*,forbidden,index,latencies=(1,5,15,60)):
 
 def _walk_forward_split(events,bars,cfg,*,forbidden,index,latencies=(15,)):
     """Chronological sensitivity within one export, not independent validation."""
+    latencies,forbidden = tuple(latencies),frozenset(forbidden)
     ordered = sorted(events,key=lambda e:e.published_at)
     cutoff = ordered[len(ordered)//2].published_at if ordered else None
     parts = dict(first_half=[e for e in ordered if e.published_at<cutoff],
@@ -319,7 +321,7 @@ def _walk_forward_split(events,bars,cfg,*,forbidden,index,latencies=(15,)):
 
 
 def run_parameter_sweep(events,bars,base_cfg,*,forbidden=()):
-    events = list(events)
+    events,forbidden = list(events),frozenset(forbidden)
     index = _prepare_bars(bars,_replay_symbols(events))
 
     def run(rows,cfg=base_cfg,*,ablation=False,atr=None):
@@ -641,9 +643,22 @@ def _combine_events(events):
         yield e
 
 
-def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60):
-    """Pure file replay. Only pre-existing model output is shown separately, never as PIT."""
-    from .scoreboard import make_watchlist_outcome,score_row,metrics
+@dataclass(frozen=True)
+class FrozenReplay:
+    manifest: dict
+    base: dict
+    start: datetime
+    end: datetime
+    days: int
+    bars: dict
+    index: dict
+    official: list
+    wire: list
+    news: list
+
+
+def load_frozen_replay(out_dir,*,max_window_days=60):
+    """Verify the export without writing reports or reading model responses."""
     out = Path(out_dir)
     manifest = json.loads((out/'alpaca_manifest.json').read_text())
     base = json.loads((out/'manifest.json').read_text())
@@ -661,14 +676,10 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60)
     bars.update(extra)
     bars = {k:[b for b in values if b.end<=end] for k,values in bars.items()}
     index = _prepare_bars(bars,{s for s,f in bars})
-    prices = {k:{b.end:b for b in values} for k,values in bars.items()}
-    def lookup(sym,intra):
-        return prices.get((sym,'intraday' if intra else 'daily'),{})
-    def read(name):
-        return [json.loads(line) for line in (out/name).read_text().splitlines() if line.strip()]
     official = load_jsonl(out/'events.jsonl')
     wire = load_jsonl(out/'alpaca_events.jsonl')
-    news = [AlpacaCatalyst(**dict(x,published_at=utcstamp(x['published_at']))) for x in read('alpaca_catalysts.jsonl')]
+    news = [AlpacaCatalyst(**dict(x,published_at=utcstamp(x['published_at'])))
+            for x in _read_rows(out/'alpaca_catalysts.jsonl')]
     if days<=0:
         raise ValueError('NO_TRADING_DAYS')
     official_catalysts = load_catalysts(out/'catalysts.jsonl')
@@ -694,6 +705,24 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60)
                                            forbidden=manifest.get('forbidden',()))
     if rebuilt!=wire:
         raise ValueError('UNLINKED_PROXY_EVENT')
+    return FrozenReplay(manifest,base,start,end,days,bars,index,official,wire,news)
+
+
+def _read_rows(path):
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60):
+    """Write the full offline report. Cached model output is shown separately."""
+    from .scoreboard import make_watchlist_outcome,score_row,metrics
+    out,forbidden = Path(out_dir),frozenset(forbidden)
+    data = load_frozen_replay(out,max_window_days=max_window_days)
+    manifest,days,end,bars,index = data.manifest,data.days,data.end,data.bars,data.index
+    official,wire,news = data.official,data.wire,data.news
+    prices = {k:{b.end:b for b in values} for k,values in bars.items()}
+    def lookup(sym,intra):
+        return prices.get((sym,'intraday' if intra else 'daily'),{})
+
     rules = []
     for x in news:
         side = classify_wire_text_rule(x.headline,x.summary)
@@ -729,7 +758,7 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60)
                                    for key,regular in (('rth_release',True),('non_rth_release',False))}
     refs = {}
     if (out/'ai_decisions.jsonl').exists():
-        cached = read('ai_decisions.jsonl')
+        cached = _read_rows(out/'ai_decisions.jsonl')
         eligible,unused = _text_hypotheses(load_catalysts(out/'catalysts.jsonl'),cached,bars,cfg,forbidden)
         refs['B_official_ai_cached'] = dict(group(eligible),strict_pit=False)
     report = dict(manifest=manifest,trading_days=days,rule_counts=dict(Counter(r['stance'] for r in rules)),rule_skips=skips,

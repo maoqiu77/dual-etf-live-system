@@ -2,6 +2,7 @@
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import json
+import math
 import re
 import time
 from urllib.parse import urlsplit
@@ -134,7 +135,8 @@ def _symbol(value):
     return value
 
 
-_CATALYST_FIELDS = ('market_expectation','actual_value','previous_value','daily_view','intraday_view')
+_RELEASE_VALUES = ('market_expectation','actual_value','previous_value')
+_CATALYST_FIELDS = (*_RELEASE_VALUES,'daily_view','intraday_view')
 _CATALYST_PROMPT = ('事件可补 impact_level（high/medium/low，研究影响等级）、market_expectation（发布前的同口径预期）、'
                    'actual_value（正式发布值）、previous_value（同口径前值，注明修订）、daily_view（日线观察）、'
                    'intraday_view（盘中观察）。数据仅在一手来源直接给出且可核对时填写，缺出处填 null，'
@@ -143,7 +145,16 @@ _CATALYST_PROMPT = ('事件可补 impact_level（high/medium/low，研究影响�
 
 def _opt_text(row,key,limit=260):
     value = row.get(key)
-    return '' if value is None or isinstance(value,str) and not value.strip() else _text(value,limit)
+    if key in _RELEASE_VALUES and (type(value) is int or type(value) is float and math.isfinite(value)):
+        value = str(value)
+    if not isinstance(value,str) or not value.strip():
+        return ''
+    # URLs belong only in the cited source field. Keep that rejection strict.
+    if re.search(r'https?://',value,re.I):
+        raise ValueError('INVALID_TEXT')
+    if len(value)>limit or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]',value):
+        return ''
+    return _text(value,limit)
 
 
 def _impact_level(value):
@@ -151,16 +162,20 @@ def _impact_level(value):
     return value if value in ('high','medium','low') else ''
 
 
-def _catalyst_fields(row,matched):
+def _catalyst_fields(row,matched,*,upcoming=False):
     return dict(impact_level=_impact_level(row.get('impact_level')) if matched else '',
-                **{k:_opt_text(row,k) if matched else '' for k in _CATALYST_FIELDS})
+                **{k:_opt_text(row,k) if matched and not (upcoming and k=='actual_value') else ''
+                   for k in _CATALYST_FIELDS})
 
 
-def _event(row,sources):
+def _event(row,sources,*,upcoming=False):
     url = _url(row['source_url'])
+    matched = bool(url and url in sources)
+    if not isinstance(row['symbols'],list):
+        raise ValueError('INVALID_SYMBOLS')
     return dict(title=_text(row['title'],240),event_time=_timestamp(row['event_time']),source_org=_text(row['source_org'],100),
-                source_url=_url(url,identity=False) if url in sources else '',verified_citation=url in sources,summary=_text(row['summary']),kind=_text(row['kind'],32),
-                symbols=[_symbol(x) for x in row['symbols'][:12]],**_catalyst_fields(row,url in sources))
+                source_url=_url(url,identity=False) if matched else '',verified_citation=matched,summary=_text(row['summary']),kind=_text(row['kind'],32),
+                symbols=[_symbol(x) for x in row['symbols'][:12]],**_catalyst_fields(row,matched,upcoming=upcoming))
 
 
 def _assets(rows,events,*,require_event_index=False):
@@ -199,7 +214,7 @@ def run_premarket_web_search(now_utc,env_path,secrets,ws_cfg,*,post=None):
         return r
     try:
         recent = [_event(x,sources) for x in obj['recent_events'][:8]]
-        upcoming = [dict(_event(x,sources),actual_value='') for x in obj['upcoming_events'][:10]]
+        upcoming = [_event(x,sources,upcoming=True) for x in obj['upcoming_events'][:10]]
         assets = tuple(x for x in _assets(obj['watchlist'],recent,require_event_index=True) if x['verified_citation'] and x['source_url'] and x['event_time']
                        and start<=utcstamp(x['event_time'])<=now)
         return replace(r,ok=True,status='COMPLETED',watchlist=assets,
@@ -227,7 +242,8 @@ def run_intraday_web_search(cluster,primary_evidence,now_utc,env_path,secrets,ws
             raise ValueError
         url = _url(url,identity=False)
         e = dict(title=cluster.headline,event_time=pub,source_org=_text(obj['source_org'],100),source_url=url,verified_citation=True,
-                 summary=r.summary,kind=cluster.kind,symbols=list(cluster.subjects),**_catalyst_fields(obj,True))
+                 summary=r.summary,kind=cluster.kind,symbols=list(cluster.subjects),
+                 **_catalyst_fields(obj,True,upcoming=utcstamp(pub)>utcstamp(now_utc)))
         items = tuple(_assets(obj['assets'],[e]))
         stance = obj['stance'] if obj['paths'] else 'WATCH'
         assets = tuple(AssetOpportunity(*(x[k] for k in ('underlying','direction','strength','confidence','hold_days','rationale')))

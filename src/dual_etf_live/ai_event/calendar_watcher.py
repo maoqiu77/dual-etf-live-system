@@ -2,7 +2,9 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
-from pathlib import Path
+import os
+import re
+import stat
 
 from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, is_nyse_trading_day
 from .config import MonitorConfig
@@ -14,11 +16,22 @@ class ScheduledRelease:
     at: datetime
     title: str
     source: str
+    source_url: str = ''
+
+
+_SCHEDULE_SOURCES = {
+    'bls': {'https://www.bls.gov/schedule/2027/home.htm'},
+    'bea': {'https://www.bea.gov/news/schedule'},
+    'fed': {'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm',
+            'https://www.federalreserve.gov/newsevents/pressreleases/monetary20261112a.htm'},
+}
 
 
 def release_source(title):
     t = title.casefold()
-    if any(x in t for x in ('cpi','ppi','nonfarm','employment situation','consumer price index','producer price index')):
+    if (re.search(r'\b(?:cpi|ppi|nfp|eci|jolts)\b',t)
+            or any(x in t for x in ('nonfarm','employment situation','consumer price index','producer price index',
+                                    'employment cost index','job openings and labor turnover'))):
         return 'bls'
     if any(x in t for x in ('pce','gdp','gross domestic product','personal income and outlays')):
         return 'bea'
@@ -58,11 +71,36 @@ def compute_polling_mode(now_utc, upcoming_events, cfg=MonitorConfig()):
 def load_schedule(path):
     if not path:
         return ()
-    with Path(path).open(encoding='utf-8') as f:
-        data = json.loads(f.read(262145))
+    with os.fdopen(os.open(path,os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK),'rb') as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError('发布日历必须为普通文件')
+        content = f.read(262145)
+        if len(content)>262144:
+            raise ValueError('发布日历过大')
+        data = json.loads(content)
     if not isinstance(data,list) or len(data)>2000:
         raise ValueError('发布日历格式错误')
-    return tuple(ScheduledRelease(utcstamp(row['at']), row['title'][:160], release_source(row['title']) or 'corporate') for row in data)
+    result = []
+    for row in data:
+        if (not isinstance(row,dict) or not isinstance(row.get('title'),str) or not row['title'].strip()
+                or not isinstance(row.get('at'),str)):
+            raise ValueError('发布日历条目格式错误')
+        title = row['title'].strip()[:160]
+        source = release_source(title) or 'corporate'
+        url = row.get('source_url')
+        public = url if isinstance(url,str) and url in _SCHEDULE_SOURCES.get(source,()) else ''
+        result.append(ScheduledRelease(utcstamp(row['at']),title,source,public))
+    return tuple(result)
+
+
+def schedule_preview(path,now):
+    """Only dated, sourced calendar entries. They never constitute evidence of a release."""
+    now = utcstamp(now)
+    until = now+timedelta(days=30)
+    items = sorted(load_schedule(path),key=lambda e:e.at)
+    return [dict(title=e.title,event_time=e.at.isoformat(),kind='macro',source_org=e.source.upper(),
+                 source_url=e.source_url,within_week=e.at<=now+timedelta(days=7))
+            for e in items if e.source_url and now<e.at<=until][:100]
 
 
 def parse_bls_calendar(text):

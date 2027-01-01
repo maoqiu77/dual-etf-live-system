@@ -4,7 +4,7 @@ import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
 from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, nth_nyse_trading_day_after, is_nyse_trading_day, prev_nyse_session_before
-from .dedup_filter import rth, cluster_first_published_at, validate_publication_freshness
+from .dedup_filter import rth, rth_elapsed_minutes, cluster_first_published_at, validate_publication_freshness
 from .etf_universe import CATALOG, select_etf_candidates, verify_etf_leverage_from_description
 from .models import TradePlan, utcstamp
 from .priced_in import assess_priced_in
@@ -60,12 +60,33 @@ def compute_leveraged_etf_levels(*, entry, underlying_price, direction, leverage
 
 
 def entry_limit(tech,quote,mode):
-    if tech.timing=='BREAKOUT_CONFIRM' and mode in ('auto','breakout_confirm'):
+    if mode=='delay_15m':
+        mode='auto'
+    if ((tech.timing=='BREAKOUT_CONFIRM' and mode in ('auto','breakout_confirm'))
+            or (mode=='range_break' and tech.timing not in ('ILLIQUID','OVEREXTENDED'))):
         value=_cent(quote.ask_price,up=True)
         return value if value<=quote.ask_price*1.001 else None
     if tech.timing=='PULLBACK_LIMIT' and mode in ('auto','pullback_limit'):
         return _cent(min(quote.ask_price,max(quote.bid_price,min(tech.vwap,tech.ema9))))
     return None
+
+
+def _range_break_ready(prior_bars,publication,direction,now):
+    if direction not in ('LONG','SHORT') or not rth(now):
+        return False
+    opening = get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc
+    start_ref = max(utcstamp(publication),opening)
+    step = timedelta(minutes=5)
+    bars = [b for b in completed(prior_bars,now)
+            if b.start>=start_ref and rth(b.start) and b.end-b.start==step]
+    if len(bars)<7 or bars[-1].end<=now-step:
+        return False
+    base, latest = bars[:6], bars[-1]
+    offset,remainder = divmod(start_ref-opening,step)
+    expected = opening+(offset+bool(remainder))*step
+    if (any(b.start!=expected+i*step or b.volume<=0 for i,b in enumerate(base)) or latest.volume<=0):
+        return False
+    return latest.close>max(b.high for b in base) if direction=='LONG' else latest.close<min(b.low for b in base)
 
 
 def _minimum_baseline(publication):
@@ -115,7 +136,7 @@ def assess_asset_price(underlying,direction,publication,quote_fetcher,bar_fetche
         benchmark = bc[-1].close/bp[-1].close-1.
     price = assess_priced_in(reference=base[-1].close,current=(q.bid_price+q.ask_price)/2,atr14=atr,direction=direction,
                             benchmark_return=benchmark,
-                            delay_minutes=(now-publication).total_seconds()/60,rvol=intraday_rvol(closed,now),vwap=vwap,
+                            delay_minutes=rth_elapsed_minutes(publication,now),rvol=intraday_rvol(closed,now),vwap=vwap,
                             threshold=cfg.decision.priced_in_veto_threshold)
     return price,q,''
 
@@ -149,6 +170,10 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
     if not macro.directions:
         return watch('MACRO_VETO')
     publication = cluster_first_published_at(cluster)
+    mode = cfg.decision.entry_timing_mode
+    required_wait = max(cfg.decision.min_rth_confirm_minutes,15 if mode=='delay_15m' else 0)
+    if required_wait and rth_elapsed_minutes(publication,now)<required_wait:
+        return watch('WAIT_FOR_ENTRY_TIMING')
     reason, details = 'NO_APPROVED_ASSET',{}
     for a in sorted(analysis.assets,key=lambda x:x.strength*x.confidence,reverse=True)[:5]:
         details = dict(underlying=a.underlying,direction=a.direction)
@@ -170,6 +195,8 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         if price.status in ('PRICED_IN','INSUFFICIENT_DATA') or price.divergence:
             # Do not replace a vetoed top event thesis with a weaker correlated proxy.
             return watch('EVENT_PRICE_DIVERGENCE' if price.divergence else price.status,**details)
+        if mode=='range_break' and not _range_break_ready(bar_fetcher(symbol,now,intraday=True),publication,a.direction,now):
+            return watch('WAIT_FOR_ENTRY_TIMING',**details)
         candidates = []
         leverage_conflict = False
         for asset in select_etf_candidates(a.underlying,a.direction,forbidden_tickers):
@@ -186,7 +213,7 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
         for _,_,_,asset,quote in sorted(candidates):
             tech = compute_technical_snapshot(asset.ticker,bar_fetcher(asset.ticker,now,intraday=False),
                         bar_fetcher(asset.ticker,now,intraday=True),quote,now,max_spread=cfg.decision.max_spread_bps)
-            entry = entry_limit(tech,quote,cfg.decision.entry_timing_mode) if tech else None
+            entry = entry_limit(tech,quote,mode) if tech else None
             if (tech and not entry) or (tech is None and opening_bar_pending):
                 waiting_timing = True
             if not entry or entry<=1 or entry*cfg.risk.default_shares+cfg.backtest.fees_per_order_usd>cfg.risk.budget_usd:
@@ -204,9 +231,10 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
             days = min(cfg.decision.max_hold_trading_days,macro.max_days,a.hold_days)
             exit_day = nth_nyse_trading_day_after(date,days-1) if days>1 else date
             expiry = get_session_close_utc(exit_day)-timedelta(minutes=15)
-            return TradePlan(cluster.id,now,'BUY',tech.timing,a.underlying,asset.ticker,a.direction,asset.leverage,
+            plan_timing = {'delay_15m':'DELAY_15M','range_break':'RANGE_BREAK'}.get(mode,tech.timing)
+            return TradePlan(cluster.id,now,'BUY',plan_timing,a.underlying,asset.ticker,a.direction,asset.leverage,
                              cfg.risk.default_shares,entry,target,stop,stop_limit,rr,entry_deadline,expiry,price,
-                             entry_timing=tech.timing,underlying_entry=underlying_entry,underlying_target=ut,
+                             entry_timing=plan_timing,underlying_entry=underlying_entry,underlying_target=ut,
                              underlying_stop=us,etf_tp_pct=et,etf_sl_pct=es,stop_order_type=cfg.execution.stop_order_type)
         if waiting_timing and reason=='NO_LIQUID_ETF_OR_ENTRY':
             return watch('WAIT_FOR_ENTRY_TIMING',**details)

@@ -293,13 +293,38 @@ def write_pit_export(out, catalysts, events, bars, skips, start, end, min_move_p
     return manifest
 
 
+def _candidate_matrix(events,bars,cfg,*,forbidden,index,latencies=(1,5,15,60)):
+    """Fixed research profiles; none of these writes runtime settings."""
+    base = replace(cfg,decision=replace(cfg.decision,underlying_take_profit_pct=5.,underlying_stop_loss_pct=2.5,
+                                        priced_in_veto_threshold=.70),
+                   execution=replace(cfg.execution,stop_order_type='STOP_LIMIT'))
+    tight = replace(base,decision=replace(base.decision,underlying_take_profit_pct=3.,underlying_stop_loss_pct=1.5))
+    profiles = dict(BASE_5_25=base,CAND_3_15=tight,
+                    CAND_3_15_PI85=replace(tight,decision=replace(tight.decision,priced_in_veto_threshold=.85)),
+                    CAND_3_15_STOP=replace(tight,execution=replace(tight.execution,stop_order_type='STOP')))
+    return {key:run_historical_backtest(events,bars,profile,forbidden=forbidden,_indexed=index,
+                latency_minutes_list=latencies,compare_without_priced_in=False,dataset=_DATASET).to_dict()['results']
+            for key,profile in profiles.items()}
+
+
+def _walk_forward_split(events,bars,cfg,*,forbidden,index,latencies=(15,)):
+    """Chronological sensitivity within one export, not independent validation."""
+    ordered = sorted(events,key=lambda e:e.published_at)
+    cutoff = ordered[len(ordered)//2].published_at if ordered else None
+    parts = dict(first_half=[e for e in ordered if e.published_at<cutoff],
+                 second_half=[e for e in ordered if e.published_at>=cutoff])
+    return dict(split_at=cutoff.isoformat() if cutoff else None,
+                **{key:_candidate_matrix(rows,bars,cfg,forbidden=forbidden,index=index,latencies=latencies)
+                   for key,rows in parts.items()})
+
+
 def run_parameter_sweep(events,bars,base_cfg,*,forbidden=()):
     events = list(events)
     index = _prepare_bars(bars,_replay_symbols(events))
 
-    def run(rows,cfg=base_cfg,*,ablation=False):
+    def run(rows,cfg=base_cfg,*,ablation=False,atr=None):
         return run_historical_backtest(rows,bars,cfg,dataset=_DATASET,forbidden=forbidden,
-                                       compare_without_priced_in=ablation,_indexed=index).to_dict()
+                                       compare_without_priced_in=ablation,_indexed=index,atr_stop_mult=atr).to_dict()
     baseline = run(events,ablation=True)
     thresholds = {str(v):run(events,replace(base_cfg,decision=replace(base_cfg.decision,priced_in_veto_threshold=v)))['results']
                   for v in (.55,.70,.85)}
@@ -311,6 +336,8 @@ def run_parameter_sweep(events,bars,base_cfg,*,forbidden=()):
                underlying_take_profit_pct=tp,underlying_stop_loss_pct=sl)))['results']
                for tp,sl in ((3.,1.5),(5.,2.5),(6.,3.),(8.,3.))},
         priced_in=thresholds,
+        atr_stop={str(mult):run(events,atr=mult)['results'] for mult in (.75,1.,1.5)},
+        walk_forward=_walk_forward_split(events,bars,base_cfg,forbidden=forbidden,index=index),
         hold_days={str(n):run(events,replace(base_cfg,decision=replace(base_cfg.decision,max_hold_trading_days=n)))['results']
                    for n in (1,2,3)},
         stop_type={kind:run(events,replace(base_cfg,execution=replace(base_cfg.execution,stop_order_type=kind)))['results']
@@ -691,15 +718,23 @@ def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=(),max_window_days=60)
                     signals=metrics([x for x in outcomes if x['direction']!='WATCH']),
                     watch=metrics([x for x in outcomes if x['direction']=='WATCH']))
     rule_signals = [(x.id,x.underlying,r['stance'],first_tradable_available_at(x.published_at)) for x,r in zip(news,rules)]
-    groups = dict(A_official_causal_proxy=group(official),C1_alpaca_causal_proxy=group(wire),
-                  C2_alpaca_rule_text=group(text,rule_signals),E1_combined_causal_proxy=group(list(_combine_events(official+wire))))
+    combined = list(_combine_events(official+wire))
+    proxy_cohorts = dict(A_official_causal_proxy=official,C1_alpaca_causal_proxy=wire,E1_combined_causal_proxy=combined)
+    groups = {key:group(rows) for key,rows in proxy_cohorts.items()}
+    groups['C2_alpaca_rule_text'] = group(text,rule_signals)
+    candidates = {key:_candidate_matrix(rows,bars,cfg,forbidden=forbidden,index=index) for key,rows in proxy_cohorts.items()}
+    candidates['walk_forward'] = _walk_forward_split(combined,bars,cfg,forbidden=forbidden,index=index)
+    candidates['rth_vs_non_rth'] = {key:_candidate_matrix([e for e in combined if rth(e.published_at)==regular],bars,cfg,
+                                           forbidden=forbidden,index=index,latencies=(15,))
+                                   for key,regular in (('rth_release',True),('non_rth_release',False))}
     refs = {}
     if (out/'ai_decisions.jsonl').exists():
         cached = read('ai_decisions.jsonl')
         eligible,unused = _text_hypotheses(load_catalysts(out/'catalysts.jsonl'),cached,bars,cfg,forbidden)
         refs['B_official_ai_cached'] = dict(group(eligible),strict_pit=False)
     report = dict(manifest=manifest,trading_days=days,rule_counts=dict(Counter(r['stance'] for r in rules)),rule_skips=skips,
-                  unedited_snapshot_proxy_cohorts=groups,non_strict_cached_references=refs,strict_pit=False,
+                  unedited_snapshot_proxy_cohorts=groups,candidate_comparison=candidates,
+                  non_strict_cached_references=refs,strict_pit=False,
                   snapshot_unedited_proxy=True,selection_bias_disclosure=_SNAPSHOT_DISCLOSURE,
                   integrity_note='Digests verify against the supplied frozen manifests, not historical first-version arrival or manifest authenticity.')
     _write(out/'alpaca_pit_report.json',report)

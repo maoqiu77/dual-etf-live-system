@@ -79,6 +79,22 @@ def rth(now):
     return bounds is not None and bounds[0] <= now < bounds[1]
 
 
+def rth_elapsed_minutes(start_utc, end_utc):
+    """NYSE regular-session minutes; old intervals saturate the pricing clock."""
+    start, end = utcstamp(start_utc), utcstamp(end_utc)
+    if end <= start:
+        return 0.0
+    day, last = (t.astimezone(TZ_ET).date() for t in (start,end))
+    if (last-day).days > 10:
+        return 450.0
+    elapsed = 0.0
+    while day <= last:
+        if bounds := _rth_bounds(day):
+            elapsed += max(0.,(min(end,bounds[1])-max(start,bounds[0])).total_seconds()/60)
+        day += timedelta(days=1)
+    return elapsed
+
+
 def cluster_first_published_at(cluster):
     if cluster.first_published_at:
         return utcstamp(cluster.first_published_at)

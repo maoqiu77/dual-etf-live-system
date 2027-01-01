@@ -206,7 +206,7 @@ rect:not(.track) {fill:currentColor}
   .ai-drawer-meta {display:block; margin:4px 0 0}
 }
 @media(max-width:320px) {.ai-source-grid {grid-template-columns:minmax(0,1fr)}}
-main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
+main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
 #view-ai-event .ai-desk-grid {display:grid; grid-template-columns:minmax(0,1fr); gap:18px; align-items:start}
 #view-ai-event .ai-desk-grid>section {min-width:0; padding:clamp(14px,2vw,23px)}
 .ai-desk-events {background:linear-gradient(145deg,var(--panel),var(--bg))}
@@ -225,14 +225,30 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
 .ai-event-card p+p {margin-top:0}
 .ai-event-head a,.ai-asset-tile a,#ai-catalysts a {overflow-wrap:anywhere; font-size:12px}
 .ai-desk-events details {border-top:1px solid var(--line); margin-top:14px; padding-top:10px}
-#ai-catalysts .scroll {max-height:420px; border:0; margin-top:0}
-#ai-catalysts table {white-space:normal; table-layout:fixed}
-#ai-catalysts th,#ai-catalysts td {padding:9px 6px; overflow-wrap:anywhere; vertical-align:top}
+#ai-catalyst-filters {gap:5px}
+#ai-catalyst-filters button {padding:5px 7px; min-height:32px; font-size:12px}
+#ai-catalysts .scroll {max-height:440px; border:0; margin-top:0}
+#ai-catalysts table {white-space:normal; table-layout:fixed; font-size:12px}
+#ai-catalysts th,#ai-catalysts td {padding:9px 4px; overflow-wrap:anywhere; vertical-align:top}
+#ai-catalysts th {white-space:nowrap}
 #ai-catalysts th:first-child {width:48%}
-#ai-catalysts th:nth-child(2) {width:24%}
+#ai-catalysts th:nth-child(2),#ai-catalysts th:nth-child(3) {width:18%}
+#ai-catalysts th:nth-child(4) {width:16%}
+.ai-calendar-event {display:grid; gap:4px; min-width:0}
+.ai-calendar-meta {display:flex; flex-wrap:wrap; gap:3px 5px; color:var(--muted); font-size:11px}
+.ai-calendar-meta time,.ai-calendar-chip {white-space:nowrap}
+.ai-calendar-chip {border:1px solid var(--line); border-radius:6px; padding:0 3px}
+#ai-catalysts .ai-calendar-event>a {display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:11px}
+#ai-catalysts .ai-jump {padding:3px 4px; min-height:26px; white-space:nowrap; font-size:11px}
+.ai-event-card {scroll-margin-top:140px}
+.ai-event-card.is-highlight {outline:2px solid var(--mint); outline-offset:1px}
+.ai-exp-bar {display:flex; flex-wrap:wrap; gap:4px 12px; padding:5px 8px; background:var(--panel); border-radius:7px}
+.ai-obs-grid {display:grid; grid-template-columns:max-content minmax(0,1fr); gap:4px 9px; margin:0; font-size:12px}
+.ai-obs-grid dt {font-weight:650; color:var(--blue)}
+.ai-obs-grid dd {margin:0; overflow-wrap:anywhere}
 #ai-score-detail-drawer,#ai-plans-drawer,#ai-monitor-drawer {border-top:1px solid var(--line); margin-top:12px; padding-top:10px}
-@media(min-width:960px) {
-  #view-ai-event .ai-desk-grid {grid-template-columns:minmax(0,1.95fr) minmax(300px,1fr)}
+@media(min-width:1040px) {
+  #view-ai-event .ai-desk-grid {grid-template-columns:minmax(0,1.68fr) minmax(370px,1fr)}
   .ai-cal-col {position:sticky; top:126px}
 }
 @media(max-width:540px) {.ai-event-card {padding:11px} .ai-event-head time {width:100%; margin-left:0}}
@@ -254,7 +270,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
         <svg viewBox="0 0 24 24" class="sun" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
         <svg viewBox="0 0 24 24" class="moon" aria-hidden="true"><path d="M21 14A9 9 0 0 1 10 3a9 9 0 1 0 11 11Z"/></svg>
       </button>
-      <span class="identity">{{ email }}</span>
+      <!--email_off--><span class="identity">{{ email }}</span><!--/email_off-->
     </div>
     <nav role="tablist" aria-label="面板导航">
       <button role="tab" id="tab-strategy" aria-controls="view-strategy" aria-selected="true">我的策略</button>
@@ -458,7 +474,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
         <h2 id="ai-catalysts-heading">催化日历</h2>
         <div class="statline" id="ai-catalyst-filters" role="group" aria-label="事件时间范围"></div>
         <div id="ai-catalysts"></div>
-        <p>日历为时间索引。未确认时刻显示「时间待定」，不推测发布时间或数据值。</p>
+        <p>点击「见分析」定位研判卡，点击域名查看来源。时刻或数据无出处时不推测。</p>
       </section>
     </div>
     <section class="ai-compact-wrap" aria-label="监测明细">
@@ -480,7 +496,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       <div class="stats">
         <div><label for="ai-tp-pct">正股止盈（%）</label><input id="ai-tp-pct" type="number" step="0.1" min="0.5" max="25" required></div>
         <div><label for="ai-sl-pct">正股止损（%）</label><input id="ai-sl-pct" type="number" step="0.1" min="0.5" max="10" required></div>
-        <div><label for="ai-timing-mode">进场方式</label><select id="ai-timing-mode"><option value="auto">自动选择</option><option value="pullback_limit">回调限价</option><option value="breakout_confirm">突破确认后限价</option></select></div>
+        <div><label for="ai-timing-mode">进场方式</label><select id="ai-timing-mode"><option value="auto">自动选择</option><option value="pullback_limit">回调限价</option><option value="breakout_confirm">突破确认后限价</option><option value="delay_15m">常规盘满 15 分钟再确认</option><option value="range_break">30 分钟事件区间突破</option></select></div>
         <div><label for="ai-stop-type">止损类型</label><select id="ai-stop-type"><option value="STOP_LIMIT">止损限价（跳空可不成交）</option><option value="STOP">止损市价（成交价不保证）</option></select></div>
         <div><label for="ai-shares">每笔股数</label><select id="ai-shares"><option value="1">1 股</option><option value="2">2 股</option></select></div>
         <div><label for="ai-hold-days">最长持仓（交易日）</label><select id="ai-hold-days"><option value="1">1 天</option><option value="2">2 天</option><option value="3">3 天</option></select></div>
@@ -490,6 +506,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       <p id="ai-risk-cap"></p>
       <details id="ai-advanced-settings"><summary>更多风控与监测参数</summary>
         <div class="stats">
+          <div><label for="ai-confirm-min">最低常规盘确认等待（分钟）</label><input id="ai-confirm-min" type="number" min="0" max="60" step="1" required></div>
           <div><label for="ai-max-positions">最大同时持仓数</label><input id="ai-max-positions" type="number" min="1" max="20" step="1" required></div>
           <div><label for="ai-daily-trades">每日最多入场次数</label><input id="ai-daily-trades" type="number" min="1" max="100" step="1" required></div>
           <div><label for="ai-daily-underlyings">每日最多底层标的</label><input id="ai-daily-underlyings" type="number" min="1" max="10" step="1" required></div>
@@ -516,6 +533,9 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       <dl class="stats" id="ai-scoreboard-stats"></dl>
       <h3>四种进场时机对照</h3>
       <p class="ai-meta" id="ai-timing-note"></p><div id="ai-timing-summary"></div>
+      <h3 class="ai-subhead">前瞻配对参数对照</h3>
+      <p>不下单。同一信号、同一工具；配对差仅统计基准与候选均已平仓的信号。B 从信号计分锚点起算，不等于策略的常规盘等待。</p>
+      <div id="ai-profile-summary"></div>
       <h3 class="ai-subhead">市场反应模式</h3><div id="ai-regime-summary"></div>
       <details id="ai-score-detail-drawer" class="ai-drawer">
         <summary>分组统计、复盘卡与跟踪明细</summary>
@@ -525,6 +545,10 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
         <div id="ai-postmortem-cards" class="ai-cards" role="region" aria-label="自动事件复盘卡列表" tabindex="0"></div>
         <h3 class="ai-subhead">最近 50 条跟踪明细</h3><div class="statline" id="ai-scoreboard-filters" role="group" aria-label="筛选计分明细"></div>
         <div id="ai-scoreboard-outcomes"></div>
+      </details>
+      <details id="ai-research-baseline-drawer" class="ai-drawer">
+        <summary>60 天离线基线与分段对照</summary>
+        <div id="ai-research-baseline"></div>
       </details>
     </section>
     <section aria-labelledby="ai-tools-heading" class="ai-compact-wrap">
@@ -1368,13 +1392,23 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
   let aiData = null;
   function showAiScale() {
     const tp=$('ai-tp-pct').valueAsNumber, sl=$('ai-sl-pct').valueAsNumber;
-    if (!Number.isFinite(tp) || !Number.isFinite(sl)) { text('ai-scale-preview',''); return; }
+    if (!Number.isFinite(tp) || !Number.isFinite(sl)) { $('ai-scale-preview').dataset.tone=''; text('ai-scale-preview',''); return; }
     const labels=['1x','2x（如 NVDL、ANTQ）','3x（如 SOXL、TQQQ）'];
-    text('ai-scale-preview',labels.map((label,i)=>`${label}：+${+(tp*(i+1)).toFixed(2)}% / −${+(sl*(i+1)).toFixed(2)}%`).join(' · ')+'（仅为日内估算）');
+    const buffer=$('ai-stop-buffer').valueAsNumber, min=$('ai-min-rr').valueAsNumber;
+    const stopLimit=$('ai-stop-type').value==='STOP_LIMIT';
+    const ratios=labels.map((label,i)=>{
+      const factor=i+1, target=tp*factor, stop=sl*factor, cost=.26;
+      const risk=stop+(stopLimit?buffer*(1-stop/100):0)+cost;
+      return {label,target,stop,rr:(target-cost)/risk};
+    });
+    const warn=Number.isFinite(min) && ratios[0].rr<min;
+    $('ai-scale-preview').dataset.tone=warn?'warn':'';
+    text('ai-scale-preview',ratios.map(({label,target,stop,rr})=>`${label}：+${+target.toFixed(2)}% / −${+stop.toFixed(2)}% · 净 R:R ${Number.isFinite(rr)?rr.toFixed(2):'—'}`).join('；')+
+      '（假设点差 10 bps、单边滑点 8 bps；未计价格取整与手续费）'+(warn?'。1x 低于最低净盈亏比，可能被拦截。':''));
   }
   const aiFields = {
     'ai-tp-pct':'underlying_take_profit_pct','ai-sl-pct':'underlying_stop_loss_pct',
-    'ai-timing-mode':'entry_timing_mode','ai-stop-type':'stop_order_type','ai-shares':'default_shares',
+    'ai-timing-mode':'entry_timing_mode','ai-confirm-min':'min_rth_confirm_minutes','ai-stop-type':'stop_order_type','ai-shares':'default_shares',
     'ai-hold-days':'max_hold_trading_days','ai-budget':'budget_usd','ai-daily-loss':'max_daily_loss_usd',
     'ai-max-positions':'max_open_positions','ai-daily-trades':'max_daily_trades','ai-daily-underlyings':'max_daily_underlyings',
     'ai-cooldown':'cooldown_minutes_per_ticker','ai-window-mode':'trading_day_only','ai-preopen-min':'preopen_minutes',
@@ -1399,7 +1433,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     showAiScale();
     showAiRiskCap();
   }
-  for (const id of ['ai-tp-pct','ai-sl-pct']) $(id).oninput=showAiScale;
+  for (const id of ['ai-tp-pct','ai-sl-pct','ai-stop-type','ai-stop-buffer','ai-min-rr']) $(id).oninput=showAiScale;
   for (const id of ['ai-budget','ai-daily-loss']) $(id).oninput=showAiRiskCap;
   async function sendAiSettings(updates, reset=false) {
     disable(['ai-save-settings','ai-reset-settings'],true);
@@ -1445,7 +1479,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
   const aiPricedIn = {FRESH:'未充分定价',PRICED_IN:'已定价否决',INSUFFICIENT_DATA:'行情不足'};
   const aiVerifyReasons = {WEB_SEARCH_VERIFIED:'联网核实',WEB_SEARCH_NO_EVIDENCE:'引用不匹配',WEB_SEARCH_UNVERIFIED:'首发或来源不明',WEB_SEARCH_STALE_EVENT:'首发已过期',THESIS_SUPERSEDED:'研判已更新',PRIMARY_DOCUMENT_RETRIEVED:'已核实原文',AWAITING_PRIMARY_DOCUMENT:'未获一手原文',EXPIRED:'已过期'};
   const aiPlanReasons = {...aiVerifyReasons,...aiPricedIn,ANALYSIS_WATCH:'研判后观望',PULLBACK_LIMIT:'回调限价',
-    BREAKOUT_CONFIRM:'突破确认',WAIT_FOR_RTH:'等待常规盘',WAIT_FOR_ENTRY_TIMING:'等待进场时机',MACRO_VETO:'宏观风控否决',
+    BREAKOUT_CONFIRM:'突破确认',DELAY_15M:'延迟 15 分钟确认',RANGE_BREAK:'30 分钟区间突破',WAIT_FOR_RTH:'等待常规盘',WAIT_FOR_ENTRY_TIMING:'等待进场时机',MACRO_VETO:'宏观风控否决',
     EVENT_PRICE_DIVERGENCE:'价格走势与事件方向背离',NO_APPROVED_ASSET:'无获准标的',NO_LIQUID_ETF_OR_ENTRY:'缺少合适的 ETF 或入场价',
     LEVERAGE_MISMATCH:'ETF 杠杆不符',RISK_REWARD_OR_LEVELS_VETO:'盈亏比或止盈止损不达标',MARKET_DATA_NOT_CONFIGURED:'未配置行情',
     MARKET_INPUT_UNAVAILABLE:'行情暂不可用',ENTRY_WINDOW_CLOSED:'入场窗口已结束',EVENT_EXPIRED_OR_UNKNOWN_TIME:'事件过期或时间不明',
@@ -1655,7 +1689,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     try {
       const raw=x.source_url;
       if (typeof raw!=='string' || raw.length>2048 || raw.includes(String.fromCharCode(92)) ||
-          [...raw].some(c=>c.charCodeAt(0)<=32 || c.charCodeAt(0)===127)) return '来源待核实';
+          [...raw].some(c=>c.charCodeAt(0)<=32 || c.charCodeAt(0)===127)) return null;
       const url=new URL(raw);
       const host=url.hostname;
       if (url.protocol==='https:' && !url.username && !url.password && (!url.port || url.port==='443') &&
@@ -1700,6 +1734,9 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     const href=aiSourceUrl(row)?.href;
     return !!(href && aiSourceUrl(card)?.href===href);
   }
+  const eventKey=card=>JSON.stringify([deskTimeKey(card.event_time),aiSourceUrl(card)?.href || card.title]);
+  const catalystFields=['impact_level','market_expectation','actual_value','previous_value','daily_view','intraday_view'];
+  const catalystValue=(row,k)=>typeof row[k]==='string' && row[k].trim() && !['未知','待核查','未公布','未发布','—'].includes(row[k].trim()) ? row[k].trim() : '';
   function groupDeskEvents(catalysts,pool,showUnlinked) {
     const cards=[];
     for (const row of [...catalysts,...pool]) {
@@ -1713,6 +1750,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       card.kind ||= row.kind;
       card.event_time ||= row.event_time;
       card.source_url ||= aiSourceUrl(row)?.href;
+      for (const key of catalystFields) card[key] ||= catalystValue(row,key);
       if (row.underlying && !card.assets.some(x=>aiSym(x.underlying)===aiSym(row.underlying))) card.assets.push(row);
     }
     return cards.filter(x=>showUnlinked || x.assets.length).sort((a,b)=>(deskTimeKey(b.event_time)??0)-(deskTimeKey(a.event_time)??0));
@@ -1720,7 +1758,11 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
   const deskDirection={LONG:['多头','gain'],SHORT:['空头','loss'],WATCH:['观望']};
   function renderDeskCard(card,latest) {
     const article=el('article',null,'ai-event-card');
+    article.dataset.eventKey=eventKey(card);
+    article.tabIndex=-1;
     const headline=el('div',null,'ai-event-head');
+    const impact=mappedAi({high:['高影响','warn'],medium:['中影响',''],low:['低影响','']},card.impact_level,null);
+    if (impact) headline.append(aiPill(...impact));
     headline.append(aiPill(mappedAi(aiKinds,card.kind,'事件')),el('h3',card.title));
     const headerLink=aiSourceUrl(card)?.href;
     if (headerLink) headline.append(aiLink(card));
@@ -1729,6 +1771,16 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     headline.append(time);
     article.append(headline);
     if (card.summary) article.append(el('p',card.summary,'ai-event-summary'));
+    const data=el('div',null,'ai-exp-bar ai-meta');
+    for (const [key,label] of [['market_expectation','市场预期'],['actual_value','实际'],['previous_value','前值']]) {
+      if (card[key]) data.append(el('span',`${label}：${card[key]}`));
+    }
+    if (data.childElementCount) article.append(data);
+    const obs=el('dl',null,'ai-obs-grid');
+    for (const [key,label] of [['daily_view','日线'],['intraday_view','盘中']]) {
+      if (card[key] && card[key]!==card.summary) obs.append(el('dt',label),el('dd',card[key]));
+    }
+    if (obs.childElementCount) article.append(obs);
     if (card.assets.length) {
       const grid=el('div',null,'ai-asset-grid');
       const linked=new Set(headerLink?[headerLink]:[]);
@@ -1739,6 +1791,14 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
         const hold=Number.isFinite(x.hold_days)?`${x.hold_days} 日`:'';
         head.append(pair(aiSymNode(x.underlying),x.in_catalog?'有 ETF 映射':'池外观察'),
           aiPill(...mappedAi(deskDirection,x.direction,['待确认'])),el('span',[conf,hold].filter(Boolean).join(' · '),'ai-meta'));
+        const aiEtfHint=safeObj(aiData.etf_hints);
+        const hint=safeArr(safeObj(aiEtfHint[x.underlying])[x.direction])[0];
+        if (x.in_catalog && hint && typeof hint.ticker==='string' && Number.isInteger(hint.leverage)) {
+          const label=el('small',`${hint.ticker} ${hint.leverage>0?'+':''}${hint.leverage}x`);
+          label.title='映射预览，非入场许可';
+          head.firstChild.querySelector('small').replaceChildren(label.textContent);
+          head.firstChild.querySelector('small').title=label.title;
+        }
         const move=latest.get(aiSym(x.underlying));
         if (move && move.to_direction===x.direction && move.from_direction && move.from_direction!=='NONE' && move.from_direction!==move.to_direction)
           head.append(aiPill(`${mappedAi(deskDirection,move.from_direction,['未知'])[0]} → ${mappedAi(deskDirection,move.to_direction,['未知'])[0]}`));
@@ -1755,6 +1815,19 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       article.append(grid);
     }
     return article;
+  }
+  function jumpToCatalyst(row) {
+    const find=()=>{
+      const cards=groupDeskEvents(safeArr(aiData.recent_catalysts),safeArr(aiData.watchlist),true);
+      const card=cards.find(x=>eventMatches(x,row));
+      return card && [...$('ai-watchlist').children].find(node=>node.dataset.eventKey===eventKey(card));
+    };
+    let target=find();
+    if (!target && poolFilter!=='all') { poolFilter='all'; renderResearch(); target=find(); }
+    if (!target) return;
+    for (const card of $('ai-watchlist').children) card.classList.toggle('is-highlight',card===target);
+    target.focus({preventScroll:true});
+    target.scrollIntoView({block:'start',behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'instant':'smooth'});
   }
   function renderResearch() {
     const d=aiData, b=safeObj(d.briefing), c=safeObj(d.briefing_config);
@@ -1782,9 +1855,21 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     events.sort((a,b)=>Number(b.upcoming)-Number(a.upcoming) || (a.upcoming
       ? (deskTimeKey(a.event_time)??Infinity)-(deskTimeKey(b.event_time)??Infinity)
       : (deskTimeKey(b.event_time)??0)-(deskTimeKey(a.event_time)??0)));
-    table('ai-catalysts',['事件 · 美东时间','类别 / 标的','来源'],events.map(x=>{
-      const main=pair(cleanHeadline(x.title),etTimeLabel(x.event_time));
-      return [main,pair(mappedAi(aiKinds,x.kind,'其他'),[...new Set(safeArr(x.symbols).map(aiSym))].join('、')),aiLink(x)];
+    table('ai-catalysts',['事件 · 美东时间','实际','预测','前值'],events.map(x=>{
+      const main=el('div',el('strong',cleanHeadline(x.title)),'ai-calendar-event');
+      const time=el('time',etTimeLabel(x.event_time));
+      if (deskTimeKey(x.event_time)!==null) time.dateTime=new Date(x.event_time).toISOString();
+      const meta=el('div',time,'ai-calendar-meta');
+      meta.append(el('span',mappedAi(aiKinds,x.kind,'其他'),'ai-calendar-chip'));
+      for (const sym of new Set(safeArr(x.symbols).filter(s=>typeof s==='string').map(aiSym)))
+        meta.append(el('span',sym,'ai-calendar-chip'));
+      main.append(meta);
+      if (aiSourceUrl(x)) main.append(aiLink(x));
+      const jump=el('button','见分析','ai-jump');
+      jump.type='button'; jump.setAttribute('aria-label',`查看研判：${cleanHeadline(x.title)}`);
+      jump.onclick=()=>jumpToCatalyst(x);
+      return [main,x.upcoming?'—':catalystValue(x,'actual_value') || jump,
+              catalystValue(x,'market_expectation') || '—',catalystValue(x,'previous_value') || '—'];
     }),[],'暂无所选日程');
   }
   let scoreFilter='all';
@@ -1820,10 +1905,44 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
       return card;
     }));
   }
+  const profileNames={BASE_5_25:'基准 5% / 2.5%',CAND_3_15:'候选 3% / 1.5%',
+    CAND_3_15_STOP:'3% / 1.5% · 市价止损',CAND_ATR_1X:'ATR 1 倍 · 自适应止损',CAND_3_15_PI85:'3% / 1.5% · 定价阈值 0.85'};
+  function renderAiProfiles(profiles) {
+    const rows=safeArr(profiles).filter(x=>x.triggered_count>0 || x.closed_count>0);
+    if (!rows.length) { aiEmpty('ai-profile-summary','暂无已触发的配对样本，等待完整行情。'); return; }
+    table('ai-profile-summary',['参数档','进场','触发 / 平仓','胜率','平均收益','模拟净盈亏','相对基准（百分点 / 配对数）'],rows.map(x=>[
+      mappedAi(profileNames,x.key,'未知档'),mappedAi(timings,x.timing,'未知时机'),`${x.triggered_count} / ${x.closed_count}`,
+      aiPercent(x.win_rate_pct),aiPercent(x.avg_ret_pct),aiUsd(x.total_pnl_usd),
+      `${Number.isFinite(x.paired_delta_pct)?x.paired_delta_pct.toFixed(2):'—'} / ${x.paired_count??0}`]));
+  }
+  function renderResearchBaseline(value) {
+    const d=safeObj(value), names={A_official_causal_proxy:'官方价格代理',C1_alpaca_causal_proxy:'Alpaca 价格代理',
+      E1_combined_causal_proxy:'合并价格代理'}, target=$('ai-research-baseline');
+    if (!d.trading_days) { aiEmpty('ai-research-baseline','暂无可用的离线基线报告。'); return; }
+    const note=el('p',`${etTimeLabel(d.start_utc)} 至 ${etTimeLabel(d.end_utc)} · ${d.trading_days} 个交易日 · 未编辑历史快照代理`);
+    note.title=d.selection_bias_disclosure || '';
+    const detail=el('div'); detail.id='ai-baseline-table';
+    target.replaceChildren(note,el('p','仅对照发布时间延迟 15 分钟，不等于前瞻 B 档。分段来自同一历史窗口，不是独立样本外检验；各段独立撮合，不能直接相加。缺值不是零。'),detail);
+    const values=[];
+    const cell=x=>x?`${aiUsd(x.net_pnl_usd)} / ${x.trades??'—'} 笔`:'—';
+    for (const [group,label] of Object.entries(names)) {
+      const profiles=safeObj(safeObj(d.candidate_comparison)[group]);
+      const cohort=safeObj(safeObj(d.cohorts)[group]);
+      values.push([label,cell(profiles.BASE_5_25 || cohort.baseline),cell(profiles.CAND_3_15),cell(profiles.CAND_3_15_PI85),cell(profiles.CAND_3_15_STOP)]);
+    }
+    const splits={rth_release:'合并 · 盘中发布',non_rth_release:'合并 · 盘外发布',first_half:'合并 · 前半段',second_half:'合并 · 后半段'};
+    for (const [group,label] of Object.entries(splits)) {
+      const p=safeObj(safeObj(d.splits)[group]);
+      const fallback=safeObj(safeObj(d.cohorts).E1_combined_causal_proxy)[group];
+      values.push([label,cell(p.BASE_5_25 || fallback),cell(p.CAND_3_15),cell(p.CAND_3_15_PI85),cell(p.CAND_3_15_STOP)]);
+    }
+    table(detail.id,['样本 · 净盈亏 / 平仓数',...['BASE_5_25','CAND_3_15','CAND_3_15_PI85','CAND_3_15_STOP'].map(k=>profileNames[k])],values);
+  }
   function renderScores(board) {
     const {summary,cohorts:groups,outcomes:rowsData}=safeObj(board);
     const s=safeObj(summary),cohorts=safeArr(groups),outcomes=safeArr(rowsData);
     renderPostmortems(board);
+    renderAiProfiles(board.by_profile);
     const names={PREMARKET:'盘前',INTRADAY:'盘中',MANUAL_SCAN:'手动研究',LEGACY_RESCUED:'其中：联网补证',WATCH_CONTROL:'观望',PLAN_VETO:'拦截',REVERSAL_EXIT:'反转平仓'};
     stats('ai-scoreboard-stats',[
       ['T+1 / T+3 方向胜率',`${aiPercent(s.t1_hit)} / ${aiPercent(s.t3_hit)}`,`已计分 ${s.t1_n} / ${s.t3_n} 条`],
@@ -1887,6 +2006,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1320px,95%)}
     const warnings=[];
     try { renderResearch(); } catch { warnings.push('关注池暂不可用'); }
     try { renderScores(d.scoreboard); } catch { warnings.push('计分板暂不可用'); }
+    try { renderResearchBaseline(d.research_baseline); } catch { aiEmpty('ai-research-baseline','离线基线暂不可用。'); }
     if (!Array.isArray(d.watchlist) || !d.scoreboard || d.scoreboard.summary?.corrupt_rows_count ||
         d.scoreboard.summary?.incomplete_postmortem_count) warnings.push('部分研究数据缺失或未完成');
     message('ai-status',warnings.join('；'),warnings.length?'warn':'');

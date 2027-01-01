@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -449,11 +450,69 @@ def build_transactions_payload(txs, *, scope, days):
                 transactions=[_serialize_transaction(t) for t in selected[:150]])
 
 
+def _load_research_baseline(state_dir):
+    """Read only bounded aggregate metrics from the optional frozen replay report."""
+    from .ai_event.models import utcstamp
+
+    limit = 2*1024*1024
+    cohorts = ('A_official_causal_proxy','C1_alpaca_causal_proxy','E1_combined_causal_proxy')
+    profiles = ('BASE_5_25','CAND_3_15','CAND_3_15_PI85','CAND_3_15_STOP')
+    metrics = ('latency_minutes','events','trades','net_pnl_usd','win_rate_pct','max_drawdown_pct','unresolved','unfilled')
+
+    def row15(rows):
+        if not isinstance(rows,list):
+            return None
+        for row in rows:
+            if isinstance(row,dict) and row.get('latency_minutes')==15:
+                return {k:v for k in metrics if type(v:=row.get(k)) in (int,float) and math.isfinite(v)}
+        return None
+
+    def matrix(obj):
+        return {k:row15(obj.get(k)) for k in profiles} if isinstance(obj,dict) else {}
+
+    for name in ('pit_replay_v2','pit_replay'):
+        try:
+            directory = os.open(Path(state_dir)/name,os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open('alpaca_pit_report.json',os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,dir_fd=directory)
+                with os.fdopen(fd,'rb') as file:
+                    info = os.fstat(file.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size>limit:
+                        continue
+                    content = file.read(limit+1)
+                    if len(content)>limit:
+                        continue
+            finally:
+                os.close(directory)
+            report = json.loads(content)
+            manifest,days = report['manifest'],report['trading_days']
+            start,end = [utcstamp(manifest[k]) for k in ('start_utc','end_utc')]
+            if start>=end or type(days) is not int or not 0<days<=60 or report.get('strict_pit') is not False:
+                continue
+            groups = report['unedited_snapshot_proxy_cohorts']
+            if not all(isinstance(groups.get(key),dict) for key in cohorts):
+                continue
+            results = {key:{k:row15(groups[key].get(k,{}).get('results'))
+                            for k in ('baseline','rth_release','non_rth_release')} for key in cohorts}
+            candidates = report.get('candidate_comparison') or {}
+            splits = {key:matrix(candidates.get(section,{}).get(key)) for section,keys in
+                      (('walk_forward',('first_half','second_half')),('rth_vs_non_rth',('rth_release','non_rth_release')))
+                      for key in keys}
+            disclosure = report.get('selection_bias_disclosure')
+            return dict(source_dir=name,start_utc=start.isoformat(),end_utc=end.isoformat(),trading_days=days,
+                        strict_pit=False,selection_bias_disclosure=disclosure[:400] if isinstance(disclosure,str) else '',
+                        cohorts=results,candidate_comparison={key:matrix(candidates.get(key)) for key in cohorts},splits=splits)
+        except (OSError,ValueError,KeyError,TypeError,AttributeError,OverflowError,RecursionError):
+            continue
+    return None
+
+
 def create_app(cfg: OpsPanelConfig | None = None):
     from .ops_panel_ui import PAGE
     from .ai_event.config import load_ai_event_config, load_ai_event_secrets, read_ai_event_live_enabled, update_ai_event_live_enabled
     from .ai_event.config import public_settings, reset_ai_event_settings, save_ai_event_settings, settings_override_path
     from .ai_event.notifier_cards import build_ai_live_switch_card
+    from .ai_event.etf_universe import CATALOG, get_forbidden_dual_etf_tickers, select_etf_candidates
     from .ai_event.storage import AiEventStore
     cfg = cfg or load_ops_panel_config()
     verifier = CloudflareAccessVerifier(cfg)
@@ -731,6 +790,10 @@ def create_app(cfg: OpsPanelConfig | None = None):
     def ai_dashboard():
         ai = load_ai_event_config(ai_config_path,state_dir=cfg.state_dir)
         result = ai_store().dashboard()
+        result['research_baseline'] = _load_research_baseline(cfg.state_dir)
+        forbidden = get_forbidden_dual_etf_tickers(settings)
+        result['etf_hints'] = {underlying:{direction:[dict(ticker=e.ticker,leverage=e.leverage) for e in
+            select_etf_candidates(underlying,direction,forbidden)[:1]] for direction in ('LONG','SHORT')} for underlying in CATALOG}
         result['briefing_config'] = _fields(ai.web_search,'enabled premarket_time_et calls_per_hour calls_per_day reversal_policy')
         result.update(mode=ai.mode, live_enabled=read_ai_event_live_enabled(cfg.env), budget_usd=ai.risk.budget_usd,
                       settings=public_settings(ai,has_overrides=settings_override_path(cfg.state_dir).exists()),

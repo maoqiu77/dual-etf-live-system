@@ -87,12 +87,13 @@ def compute_technical_snapshot(symbol,daily,intraday,quote,now,*,max_spread=35.)
     deviation = px-vwap
     r2,r14 = (float(compute_rsi(closes, n).iloc[-1]) for n in (2,14))
     rvol = intraday_rvol(bars,now)
-    prior_high = max(b.high for b in bars[-6:])
+    window = today[-6:] if len(today)>=2 else bars[-6:]
+    prior_high = max(b.high for b in window)
     timing = ('ILLIQUID' if quote.spread_bps>max_spread else 'OVEREXTENDED' if deviation>.50*atr or r14>82
               else 'BREAKOUT_CONFIRM' if px>=vwap and e9>=e21 and px>=prior_high*.999 and (rvol is None or rvol>=1.05)
               else 'PULLBACK_LIMIT' if e9>=e21 and -.15*atr<=deviation<=.35*atr else 'UNFAVORABLE')
     return TechnicalSnapshot(vwap,e9,e21,r2,r14,atr,100*atr/px,rvol,100*deviation/vwap,
-                             min(b.low for b in bars[-6:]),prior_high,quote.spread_bps,timing)
+                             min(b.low for b in window),prior_high,quote.spread_bps,timing)
 
 
 def compute_macro_filter(bundle,live_vix=None):

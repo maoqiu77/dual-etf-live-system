@@ -19,6 +19,13 @@ SIM_VERSION = 2
 TERMINAL = {'CLOSED','NOT_TRIGGERED','UNFILLED','MISSING_DATA'}
 _DECISION_FIELDS = ('underlying_take_profit_pct','underlying_stop_loss_pct','stop_limit_buffer_pct','max_hold_trading_days')
 _COST_FIELDS = ('slippage_bps','fees_per_order_usd')
+SHADOW_PROFILES = (
+    ('BASE_5_25',5.0,2.5,'STOP_LIMIT',None),
+    ('CAND_3_15',3.0,1.5,'STOP_LIMIT',None),
+    ('CAND_3_15_STOP',3.0,1.5,'STOP',None),
+    ('CAND_ATR_1X',None,None,'STOP_LIMIT',1.0),
+)
+PROFILE_TIMINGS = ('A_IMMEDIATE','B_DELAY_15M')
 
 
 def _parameters(cfg):
@@ -266,6 +273,10 @@ def settle_signal_outcomes(store,market,now,*,cfg=None,max_items=40,forbidden=()
                 variants = row.get('postmortem',{}).get('variants',{})
                 if not all(variants.get(k,{}).get('status') in TERMINAL for k in TIMINGS):
                     incomplete.append('postmortem')
+                profiles = row.get('postmortem',{}).get('profile_variants',{})
+                if not all(profiles.get(p,{}).get(k,{}).get('status') in TERMINAL
+                           for p,*_ in SHADOW_PROFILES for k in PROFILE_TIMINGS):
+                    incomplete.append('profile_variants')
         done = not incomplete
         late = [k for k in incomplete if k in due and due[k]<=now]
         future = [due[k] for k in incomplete if k in due and due[k]>now]
@@ -350,7 +361,29 @@ def build_scoreboard_summary(rows):
             avg_mae_pct=average([v['mae_pct'] for v in done if _number(v.get('mae_pct')) and not v.get('exit_bar_extrema_uncertain')]),
             stopped_before_working_count=sum(bool(v.get('stopped_before_working')) for v in done)))
     summary['no_trade_best_count'] = sum(r['postmortem'].get('best_timing')=='NO_TRADE' for r in studies)
-    return dict(by_regime=modes,by_timing=timings,reviews=sorted(reviews,key=lambda r:r['recorded_at'],reverse=True)[:30],
+
+    def profile_variant(r,key,timing):
+        p = r['postmortem'].get('profile_variants')
+        group = p.get(key) if isinstance(p,dict) else None
+        value = group.get(timing) if isinstance(group,dict) else None
+        return value if isinstance(value,dict) else {}
+
+    def closed(v):
+        return v.get('status')=='CLOSED' and _number(v.get('pnl_usd')) and _number(v.get('ret_pct'))
+
+    profiles = []
+    for key,*_ in SHADOW_PROFILES:
+        for timing in PROFILE_TIMINGS:
+            pairs = [(profile_variant(r,key,timing),profile_variant(r,'BASE_5_25',timing)) for r in studies]
+            done = [v for v,_ in pairs if closed(v)]
+            delta = [v['ret_pct']-base['ret_pct'] for v,base in pairs if closed(v) and closed(base)]
+            profiles.append(dict(key=key,timing=timing,triggered_count=sum(bool(v.get('triggered')) for v,_ in pairs),
+                closed_count=len(done),paired_count=len(delta),paired_delta_pct=average(delta),
+                win_rate_pct=average([v['pnl_usd']>0 for v in done],100),avg_ret_pct=average([v['ret_pct'] for v in done]),
+                total_pnl_usd=round(sum(v['pnl_usd'] for v in done),4) if done else None,
+                avg_mae_pct=average([v['mae_pct'] for v in done if _number(v.get('mae_pct')) and not v.get('exit_bar_extrema_uncertain')]),
+                stopped_before_working_count=sum(bool(v.get('stopped_before_working')) for v in done)))
+    return dict(by_regime=modes,by_timing=timings,by_profile=profiles,reviews=sorted(reviews,key=lambda r:r['recorded_at'],reverse=True)[:30],
                 summary=summary,cohorts=[dict(metrics(v),key=k) for k,v in groups.items()],
                 outcomes=sorted(valid,key=lambda r:r['recorded_at'],reverse=True)[:50])
 
@@ -535,15 +568,15 @@ def _simulate_timing_variants(row,review,bars,prices,now,cfg,forbidden):
     if previous.get('simulation_version')!=SIM_VERSION:
         previous = {}
 
-    def run(instrument,prior):
+    def run(instrument,prior,study=cfg,timings=TIMINGS):
         results = {}
-        for key in TIMINGS:
+        for key in timings:
             old = prior.get(key,{})
             if old.get('status') in TERMINAL:
                 results[key] = old
             elif key in targets:
                 t,attr = targets[key]
-                results[key] = (_variant(row,t,attr,bars,None,prices,now,cfg,instrument=instrument)
+                results[key] = (_variant(row,t,attr,bars,None,prices,now,study,instrument=instrument)
                                 if key!='B_DELAY_15M' or rth(t) else dict(status='NOT_TRIGGERED',triggered=False))
             else:
                 results[key] = dict(waiting)
@@ -554,4 +587,19 @@ def _simulate_timing_variants(row,review,bars,prices,now,cfg,forbidden):
     best = None
     if closed and all(v['status'] in ('CLOSED','NOT_TRIGGERED','UNFILLED') for v in variants.values()):
         best = max(closed,key=closed.get) if max(closed.values())>0 else 'NO_TRADE'
-    review.update(variants=variants,underlying_variants=run(ref,previous.get('underlying_variants',{})),best_timing=best)
+    profiles = {}
+    prior_profiles = previous.get('profile_variants') or {}
+    for key,tp,sl,stop_type,mult in SHADOW_PROFILES:
+        prior = prior_profiles.get(key,{})
+        if mult is not None:
+            atr,base = review.get('atr14'),row.get('base_price')
+            if not (_number(atr) and atr>0 and _number(base) and base>0):
+                profiles[key] = {k:prior.get(k,dict(status='MISSING_DATA',triggered=False)) for k in PROFILE_TIMINGS}
+                continue
+            sl = round(min(4.0,max(1.5,mult*atr/base*100)),4)
+            tp = round(2*sl,4)
+        study = replace(cfg,decision=replace(cfg.decision,underlying_take_profit_pct=tp,underlying_stop_loss_pct=sl),
+                        execution=replace(cfg.execution,stop_order_type=stop_type))
+        profiles[key] = run(params['fixed_instrument'],prior,study,PROFILE_TIMINGS)
+    review.update(variants=variants,underlying_variants=run(ref,previous.get('underlying_variants',{})),
+                  best_timing=best,profile_variants=profiles)

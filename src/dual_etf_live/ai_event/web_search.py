@@ -134,11 +134,33 @@ def _symbol(value):
     return value
 
 
+_CATALYST_FIELDS = ('market_expectation','actual_value','previous_value','daily_view','intraday_view')
+_CATALYST_PROMPT = ('事件可补 impact_level（high/medium/low，研究影响等级）、market_expectation（发布前的同口径预期）、'
+                   'actual_value（正式发布值）、previous_value（同口径前值，注明修订）、daily_view（日线观察）、'
+                   'intraday_view（盘中观察）。数据仅在一手来源直接给出且可核对时填写，缺出处填 null，'
+                   '不要从摘要猜数字；未来事件实际值填 null。日线与盘中观察只写待验证条件，不写成已发生事实。')
+
+
+def _opt_text(row,key,limit=260):
+    value = row.get(key)
+    return '' if value is None or isinstance(value,str) and not value.strip() else _text(value,limit)
+
+
+def _impact_level(value):
+    value = value.strip().lower() if isinstance(value,str) else ''
+    return value if value in ('high','medium','low') else ''
+
+
+def _catalyst_fields(row,matched):
+    return dict(impact_level=_impact_level(row.get('impact_level')) if matched else '',
+                **{k:_opt_text(row,k) if matched else '' for k in _CATALYST_FIELDS})
+
+
 def _event(row,sources):
     url = _url(row['source_url'])
     return dict(title=_text(row['title'],240),event_time=_timestamp(row['event_time']),source_org=_text(row['source_org'],100),
                 source_url=_url(url,identity=False) if url in sources else '',verified_citation=url in sources,summary=_text(row['summary']),kind=_text(row['kind'],32),
-                symbols=[_symbol(x) for x in row['symbols'][:12]])
+                symbols=[_symbol(x) for x in row['symbols'][:12]],**_catalyst_fields(row,url in sources))
 
 
 def _assets(rows,events,*,require_event_index=False):
@@ -171,13 +193,13 @@ def run_premarket_web_search(now_utc,env_path,secrets,ws_cfg,*,post=None):
     end = now+timedelta(days=ws_cfg.premarket_lookahead_days)
     prompt = PROMPT+f'''
 盘前研究政策、宏观、财报和个股催化。为控制耗时，精选3条近期、3条未来、4个标的，中文短句。时间窗口：{start.isoformat()} 至现在 {now.isoformat()}，未来至 {end.isoformat()}。
-返回对象字段 summary, recent_events, upcoming_events, watchlist。两组事件均为数组，元素字段 title, event_time（近期为首发、未来为预计）, source_org, source_url, summary, symbols（字符串数组）, kind（macro/policy/earnings/regulatory/corporate/other）。watchlist为标的数组，每项另加整数event_index指向recent_events的从0开始索引。不要以尚未发生的事件作为交易依据。'''
+返回对象字段 summary, recent_events, upcoming_events, watchlist。两组事件均为数组，元素字段 title, event_time（近期为首发、未来为预计）, source_org, source_url, summary, symbols（字符串数组）, kind（macro/policy/earnings/regulatory/corporate/other）。watchlist为标的数组，每项另加整数event_index指向recent_events的从0开始索引。不要以尚未发生的事件作为交易依据。''' + _CATALYST_PROMPT
     r,obj,sources = call_web_search(prompt,env_path,secrets,ws_cfg,post=post)
     if r.error:
         return r
     try:
         recent = [_event(x,sources) for x in obj['recent_events'][:8]]
-        upcoming = [_event(x,sources) for x in obj['upcoming_events'][:10]]
+        upcoming = [dict(_event(x,sources),actual_value='') for x in obj['upcoming_events'][:10]]
         assets = tuple(x for x in _assets(obj['watchlist'],recent,require_event_index=True) if x['verified_citation'] and x['source_url'] and x['event_time']
                        and start<=utcstamp(x['event_time'])<=now)
         return replace(r,ok=True,status='COMPLETED',watchlist=assets,
@@ -191,7 +213,7 @@ def run_intraday_web_search(cluster,primary_evidence,now_utc,env_path,secrets,ws
     context = dict(headline=cluster.headline,subjects=cluster.subjects,at=utcstamp(now_utc).isoformat(),
                    documents=[e['text'][:1600] for e in primary_evidence[:2]],
                    reports=[(e.title,e.excerpt[:300]) for e in cluster.evidence[:3]])
-    prompt = PROMPT+'''\n仅核实下列突发事件。返回对象字段 summary（含预期差）,verified（布尔）,first_published_at,source_org,source_url（必须有内联引用）,stance（LONG/SHORT/WATCH）,confidence（0..1）,paths（中文影响链字符串数组）,risks（字符串数组）,pricing_hypothesis,assets（标的数组）。证据不足填verified=false。新闻数据：'''+json.dumps(context,ensure_ascii=False)
+    prompt = PROMPT+'''\n仅核实下列突发事件。返回对象字段 summary（含预期差）,verified（布尔）,first_published_at,source_org,source_url（必须有内联引用）,stance（LONG/SHORT/WATCH）,confidence（0..1）,paths（中文影响链字符串数组）,risks（字符串数组）,pricing_hypothesis,assets（标的数组）。证据不足填verified=false。'''+_CATALYST_PROMPT+' 新闻数据：'+json.dumps(context,ensure_ascii=False)
     r,obj,sources = call_web_search(prompt,env_path,secrets,ws_cfg,post=post)
     if r.error:
         return r
@@ -205,7 +227,7 @@ def run_intraday_web_search(cluster,primary_evidence,now_utc,env_path,secrets,ws
             raise ValueError
         url = _url(url,identity=False)
         e = dict(title=cluster.headline,event_time=pub,source_org=_text(obj['source_org'],100),source_url=url,verified_citation=True,
-                 summary=r.summary,kind=cluster.kind,symbols=list(cluster.subjects))
+                 summary=r.summary,kind=cluster.kind,symbols=list(cluster.subjects),**_catalyst_fields(obj,True))
         items = tuple(_assets(obj['assets'],[e]))
         stance = obj['stance'] if obj['paths'] else 'WATCH'
         assets = tuple(AssetOpportunity(*(x[k] for k in ('underlying','direction','strength','confidence','hold_days','rationale')))

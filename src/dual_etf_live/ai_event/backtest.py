@@ -14,7 +14,7 @@ from pathlib import Path
 from ..calendar_utils import TZ_ET, get_session_close_utc, get_execution_window, nth_nyse_trading_day_after
 from .bar_sim import step_position_bar
 from .decision import compute_leveraged_etf_levels
-from .dedup_filter import rth
+from .dedup_filter import rth, rth_elapsed_minutes
 from .etf_universe import CATALOG, select_etf_candidates
 from .models import BacktestSummary, utcstamp
 from .priced_in import assess_priced_in
@@ -202,7 +202,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             stats['watch']+=1
             continue
         price=assess_priced_in(reference=base.close,current=current.close,atr14=atr,direction=event.direction,
-                    delay_minutes=(available-event.published_at).total_seconds()/60,threshold=cfg.decision.priced_in_veto_threshold)
+                    delay_minutes=rth_elapsed_minutes(event.published_at,available),threshold=cfg.decision.priced_in_veto_threshold)
         if price.divergence:
             stats['divergence']+=1
             continue

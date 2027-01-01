@@ -15,7 +15,7 @@ def assess_priced_in(*, reference, current, atr14, direction, delay_minutes, rvo
     divergence = signed < -max(.006,min(.015,.45*atr14/reference))
     deviation = max(0., side*(current-vwap)/atr14) if vwap is not None and math.isfinite(vwap) and vwap>0 else 0.
     volume = min(1.,max(0., (rvol-1)/2)) if rvol is not None and math.isfinite(rvol) else 0.
-    score = (.65*min(1.,max(0.,move_atr)/.95) + .2*min(1.,delay_minutes/45)
-             + .15*min(1.,deviation+.5*volume))
+    score = (.75*min(1.,max(0.,move_atr)/1.25) + .15*min(1.,delay_minutes/45)
+             + .10*min(1.,deviation+.5*volume))
     status = 'PRICED_IN' if score>=threshold else 'PARTIALLY_PRICED' if score>=.35 else 'FRESH'
     return PricedInAssessment(status,round(score,6),divergence,100*move,move_atr,delay_minutes)

@@ -47,6 +47,7 @@ class DecisionConfig:
     max_spread_bps: float = 35.
     max_hold_trading_days: int = 3
     entry_timing_mode: str = 'auto'
+    min_rth_confirm_minutes: int = 0
     underlying_take_profit_pct: float = 5.0
     underlying_stop_loss_pct: float = 2.5
     stop_limit_buffer_pct: float = .5
@@ -221,7 +222,8 @@ def _validate_config_dict(raw):
             and 1 <= a.calls_per_hour <= 120 and .5 <= a.min_confidence <= 1
             and 0 < d.priced_in_veto_threshold <= 1 and 1 <= d.min_rr_ratio <= 10
             and 1 <= d.max_hold_trading_days <= 3 and 0 < d.max_spread_bps <= 100
-            and d.entry_timing_mode in ('auto','pullback_limit','breakout_confirm')
+            and d.entry_timing_mode in ('auto','pullback_limit','breakout_confirm','delay_15m','range_break')
+            and 0 <= d.min_rth_confirm_minutes <= 60
             and .5 <= d.underlying_take_profit_pct <= 25 and .5 <= d.underlying_stop_loss_pct <= 10
             and d.underlying_take_profit_pct > d.underlying_stop_loss_pct and .1 <= d.stop_limit_buffer_pct <= 3
             and 0 < r.budget_usd <= 1_000_000 and 1 <= r.default_shares <= r.max_shares_per_trade <= 2
@@ -239,7 +241,7 @@ def _validate_config_dict(raw):
 
 _EDITABLE = {
     'underlying_take_profit_pct':'decision', 'underlying_stop_loss_pct':'decision',
-    'entry_timing_mode':'decision', 'stop_limit_buffer_pct':'decision',
+    'entry_timing_mode':'decision', 'min_rth_confirm_minutes':'decision', 'stop_limit_buffer_pct':'decision',
     'max_hold_trading_days':'decision', 'priced_in_veto_threshold':'decision',
     'min_rr_ratio':'decision', 'max_spread_bps':'decision', 'min_confidence':'analysis',
     'budget_usd':'risk', 'default_shares':'risk', 'max_open_positions':'risk',

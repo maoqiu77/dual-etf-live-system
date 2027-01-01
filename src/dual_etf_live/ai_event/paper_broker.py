@@ -93,6 +93,9 @@ class PaperBroker:
         with self.store.connect(write=True) as db:
             db.execute('UPDATE positions SET state=?,payload=? WHERE id=?',(p['state'],dump(p),'paper:'+p['event_id']))
             if review:
+                if review.exit_reason=='THESIS_REVERSAL':
+                    from .scoreboard import make_reversal_exit_outcome
+                    self.store.insert_outcome(db,make_reversal_exit_outcome(p,review.exit_price,review.pnl,now))
                 db.execute('INSERT INTO trade_reviews VALUES(?,?,?)',('paper:'+p['event_id'],stamp(now),dump(review)))
                 session=f'paper-risk:{now.astimezone(TZ_ET).date()}'
                 day=next(iter(self.store._payloads(db,'SELECT payload FROM daily_risk_state WHERE id=?',(session,))),

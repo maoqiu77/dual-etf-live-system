@@ -144,6 +144,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
     active_positions=[]
     cooldown={}
     session_underlyings={}
+    filled_days=Counter()
     session_trades=Counter()
     cooldown_period=timedelta(minutes=cfg.risk.cooldown_minutes_per_ticker)
     risk_vetoes=Counter()
@@ -235,6 +236,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
             stats['unfilled']+=1
             active_positions.append(_Exposure(event.underlying,event.ticker,reserved,entry_bar.end))
             continue
+        filled_days[entry_date]+=1
         paid=min(limit,entry_bar.open*(1+slip))
         if cfg.execution.protection_style=='post_fill_oco':
             levels=levels_for(paid)
@@ -294,7 +296,7 @@ def _replay(events,bars,cfg,delay,veto,forbidden,*,indexed=None,atr_stop_mult=No
         peak=max(peak,capital)
         worst=min(worst,capital/peak-1)
     n=len(trades)
-    return dict(stats,latency_minutes=delay,trades=n,win_rate_pct=round(100*sum(x>0 for x in pnl)/n,2) if n else None,
+    return dict(stats,active_days=len(filled_days),max_daily_trades=max(filled_days.values(),default=0),filled=sum(filled_days.values()),latency_minutes=delay,trades=n,win_rate_pct=round(100*sum(x>0 for x in pnl)/n,2) if n else None,
                 net_pnl_usd=round(sum(pnl),4),profit_factor=round(gains/losses,4) if losses else None,
                 avg_return_pct=round(100*sum(p/c for _,p,c,_ in trades)/n,3) if n else None,
                 avg_hold_hours=round(sum(h for _,_,_,h in trades)/n,3) if n else None,max_drawdown_pct=round(100*worst,3))

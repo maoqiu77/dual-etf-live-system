@@ -37,7 +37,7 @@ def main(argv=None):
     parser.add_argument('--no-notify',action='store_true')
     parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
     action=parser.add_mutually_exclusive_group(required=True)
-    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan'):
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan','score-signals','export-alpaca-pit','alpaca-replay'):
         action.add_argument('--'+name,action='store_true')
     parser.add_argument('--force',action='store_true',help='仅模拟盘手动扫描，仍受调用配额限制')
     parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
@@ -58,7 +58,7 @@ def main(argv=None):
         parser.error('--verify-broker 需要 --event-id')
     if args.export_pit and (not 1 <= args.days <= 60 or not math.isfinite(args.min_move_pct) or not 0 <= args.min_move_pct <= 100):
         parser.error('回放区间须为 1–60 日，最小涨跌幅须在 0–100 之间')
-    if (args.out_dir or args.days!=60 or args.min_move_pct!=.15) and not args.export_pit:
+    if ((args.out_dir and not (args.export_alpaca_pit or args.alpaca_replay)) or args.days!=60 or args.min_move_pct!=.15) and not args.export_pit:
         parser.error('导出参数需要 --export-pit')
     if args.run_sweep and not (args.export_pit or args.backtest and args.events and args.bars):
         parser.error('扫描参数需要 --export-pit 或 --backtest --events --bars')
@@ -69,7 +69,7 @@ def main(argv=None):
     try:
         cfg=load_ai_event_config(args.config,state_dir=args.state_dir)
         mode=args.mode or cfg.mode
-        if args.premarket_scan and (mode!='paper' or args.confirm_live or args.offline):
+        if (args.score_signals or args.premarket_scan) and (mode!='paper' or args.confirm_live or args.offline):
             parser.error('联网扫描仅允许 paper 模式')
         if args.status:
             store=AiEventStore(db,create=False)
@@ -81,6 +81,19 @@ def main(argv=None):
                        last_config_sync=metrics['last_config_sync']))
             return 0
         dual=load_config(args.dual_config,env_path=args.env)
+        if args.alpaca_replay or args.export_alpaca_pit:
+            from .pit_export import export_alpaca_pit,run_alpaca_offline_pit_replay
+            if mode!='paper' or args.confirm_live or (args.export_alpaca_pit and args.offline):
+                parser.error('仅模拟研究，离线模式禁止下载')
+            out=args.out_dir or Path(args.state_dir)/'pit_replay'
+            forbidden=get_forbidden_dual_etf_tickers(dual)
+            if args.alpaca_replay:
+                report=run_alpaca_offline_pit_replay(out,cfg,forbidden=forbidden)
+                _show(dict(days=report['trading_days'],rules=report['rule_counts']))
+            else:
+                client=create_readonly_client(load_schwab_config(args.env),auth_mode='existing')
+                _show(export_alpaca_pit(out,load_ai_event_secrets(args.env),client,forbidden=forbidden))
+            return 0
         if args.export_pit:
             from .pit_export import export_pit
 
@@ -165,6 +178,9 @@ def main(argv=None):
                 raise ValueError('LIVE_CONFIRMATION_REQUIRED')
         worker=EventTradingOrchestrator(store,cfg,secrets,SourceRegistry(configured_sources(secrets),store,cfg.filter),paper,
                                          market=market,executor=ex,mode=mode,env=args.env,alert=notify,config_path=args.config,state_dir=args.state_dir)
+        if args.score_signals:
+            _show(worker.score_signals())
+            return 0
         if args.premarket_scan:
             report=worker.run_premarket_briefing(force=args.force)
             _show(report)

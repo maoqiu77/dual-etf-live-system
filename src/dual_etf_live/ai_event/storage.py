@@ -13,6 +13,9 @@ import sqlite3
 from .models import utcstamp
 
 SCHEMA = '''
+CREATE TABLE IF NOT EXISTS signal_outcomes(id TEXT PRIMARY KEY,kind TEXT NOT NULL,underlying TEXT NOT NULL,direction TEXT NOT NULL,source_kind TEXT NOT NULL,recorded_at TEXT NOT NULL,settled_t3 INTEGER NOT NULL DEFAULT 0,payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS outcome_pending ON signal_outcomes(settled_t3,recorded_at);
+CREATE INDEX IF NOT EXISTS outcome_kind ON signal_outcomes(kind,recorded_at DESC);
 CREATE TABLE IF NOT EXISTS briefing_runs(id TEXT PRIMARY KEY,kind TEXT,session_date TEXT,at TEXT,status TEXT,payload TEXT);
 CREATE INDEX IF NOT EXISTS briefing_date ON briefing_runs(session_date,kind,at);
 CREATE TABLE IF NOT EXISTS catalyst_events(id TEXT PRIMARY KEY,bucket TEXT,event_time TEXT,session_date TEXT,updated_at TEXT,payload TEXT);
@@ -197,13 +200,54 @@ class AiEventStore:
                     changes.append(change)
         return changes
 
+    @staticmethod
+    def insert_outcome(db,row):
+        db.execute('INSERT OR IGNORE INTO signal_outcomes VALUES(?,?,?,?,?,?,0,?)',
+                   (row['id'],row['kind'],row['underlying'],row['direction'],row['source_kind'],stamp(row['recorded_at']),dump(row)))
+
+    def record_signal_outcome(self,row):
+        with self.connect(write=True) as db:
+            self.insert_outcome(db,row)
+            meta = {k:row[k] for k in ('plan_action','veto_reason') if row.get(k)}
+            if meta:
+                self.mark_outcome(db,row['id'],meta)
+
+    @staticmethod
+    def mark_outcome(db,key,meta):
+        db.execute('UPDATE signal_outcomes SET payload=json_patch(payload,?) WHERE id=? AND settled_t3=0',(dump(meta),key))
+
+    def update_signal_outcome(self,key,payload,*,settled_t3=0):
+        with self.connect(write=True) as db:
+            existing = db.execute('SELECT payload FROM signal_outcomes WHERE id=? AND settled_t3=0',(key,)).fetchone()
+            if existing:
+                old = json.loads(existing[0])
+                old.update({k:v for k,v in payload.items() if k not in ('plan_action','veto_reason')})
+                db.execute('UPDATE signal_outcomes SET payload=?,settled_t3=? WHERE id=?',(dump(old),settled_t3,key))
+
+    def pending_signal_outcomes(self,limit=50):
+        with self.connect() as db:
+            return self._payloads(db,'SELECT payload FROM signal_outcomes WHERE settled_t3=0 ORDER BY recorded_at LIMIT ?',(limit,))
+
+    def all_signal_outcomes(self,limit=300):
+        with self.connect() as db:
+            return self._payloads(db,'SELECT payload FROM signal_outcomes ORDER BY recorded_at DESC LIMIT ?',(limit,))
+
+    def backfill_watchlist_outcomes(self):
+        from .scoreboard import make_watchlist_outcome
+        for x in self.current_watchlist_map().values():
+            self.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=x['trigger_kind'],
+                trigger_event_id=x['trigger_event_id'],recorded_at=x['updated_at']))
+
     def _research_dashboard(self,db,now):
-        empty = dict(watchlist=[],watchlist_transitions=[],recent_catalysts=[],upcoming_catalysts=[],briefing={})
+        from .scoreboard import build_scoreboard_summary
+        exists = db and db.execute("SELECT 1 FROM sqlite_master WHERE name='signal_outcomes'").fetchone()
+        board = build_scoreboard_summary(self._payloads(db,'SELECT payload FROM signal_outcomes') if exists else [])
+        empty = dict(scoreboard=board,watchlist=[],watchlist_transitions=[],recent_catalysts=[],upcoming_catalysts=[],briefing={})
         if not db or not db.execute("SELECT 1 FROM sqlite_master WHERE name='briefing_runs'").fetchone():
             return empty
         usage = self.web_search_quota_usage(now)
         latest = next(iter(self._payloads(db,"SELECT payload FROM briefing_runs WHERE kind='premarket' ORDER BY at DESC LIMIT 1")),{})
-        return dict(briefing=dict(latest,hour_used=usage['hour_count'],day_used=usage['day_count']),
+        return dict(scoreboard=board,briefing=dict(latest,hour_used=usage['hour_count'],day_used=usage['day_count']),
             watchlist=self._payloads(db,"SELECT payload FROM watchlist_pool WHERE updated_at>=? ORDER BY in_catalog DESC,direction='WATCH',updated_at DESC LIMIT 50",(stamp(now-timedelta(days=5)),)),
             watchlist_transitions=self._payloads(db,'SELECT payload FROM watchlist_transitions ORDER BY id DESC LIMIT 50'),
             recent_catalysts=self._payloads(db,"SELECT payload FROM catalyst_events WHERE bucket!='UPCOMING' AND event_time>=? ORDER BY event_time DESC LIMIT 30",(stamp(now-timedelta(hours=48)),)),

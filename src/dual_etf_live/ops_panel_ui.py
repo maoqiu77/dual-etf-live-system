@@ -473,10 +473,20 @@ rect:not(.track) {fill:currentColor}
       <div class="message" id="ai-settings-result" role="status"></div>
       </details>
     </section>
+    <section aria-labelledby="ai-scoreboard-heading" class="ai-compact-wrap">
+      <h2 id="ai-scoreboard-heading">前瞻信号计分板与反事实对照</h2>
+      <p>盘前从开盘首根完整 5 分钟线收盘计，盘中从信号后的下一根线开盘计。方向分为相对 SPY 的涨跌幅差，看空取反；SPY 自身用绝对涨跌幅。观望只看原始收益，缺失值不计入胜率。</p>
+      <dl class="stats" id="ai-scoreboard-stats"></dl>
+      <h3>分组对照统计</h3><div id="ai-scoreboard-cohorts"></div>
+      <p>联网补证是盘中信号的子集。拦截有效指原方向底层亏损，不等同于避免的成交损失。反转贡献为模拟平仓盈亏减按原保护条件持有的估算盈亏。</p>
+      <h3 class="ai-subhead">最近 50 条跟踪明细</h3><div class="statline" id="ai-scoreboard-filters" role="group" aria-label="筛选计分明细"></div>
+      <div id="ai-scoreboard-outcomes"></div>
+    </section>
     <section aria-labelledby="ai-tools-heading" class="ai-compact-wrap">
       <h2 id="ai-tools-heading">模拟复盘与工具</h2><div id="ai-reviews"></div>
       <details id="ai-tools-drawer"><summary>离线回放与手动调试工具</summary>
         <div class="actions">
+          <button id="ai-score-now" type="button">更新信号计分板</button>
           <button id="ai-premarket-scan" type="button">运行一次盘前联网扫描（模拟）</button>
           <button id="ai-scan" type="button">运行一次模拟扫描</button>
           <button id="ai-backtest" type="button">运行合成样本回放</button>
@@ -1626,9 +1636,26 @@ rect:not(.track) {fill:currentColor}
       x.event_time?timeNode(x.event_time):'时间待定',pair(mappedAi(aiKinds,x.kind,'其他'),x.symbols.join('、'),'ai-title-col'),
       pair(x.title,x.summary,'ai-reason'),aiLink(x)]),[]);
   }
+  let scoreFilter='all';
+  function renderScores({summary:s,cohorts,outcomes}) {
+    const names={PREMARKET:'盘前',INTRADAY:'盘中',LEGACY_RESCUED:'其中：联网补证',WATCH_CONTROL:'观望',PLAN_VETO:'拦截',REVERSAL_EXIT:'反转平仓'};
+    stats('ai-scoreboard-stats',[
+      ['T+1 / T+3 方向胜率',`${aiPercent(s.t1_hit)} / ${aiPercent(s.t3_hit)}`,`已计分 ${s.t1_n} / ${s.t3_n} 条`],
+      ['联网补证方向信号',s.legacy_rescued_count,`全部方向信号 ${s.count} 条`],
+      ['T+3 拦截有效率',aiPercent(s.veto_saved_rate_pct),`已计分 ${s.veto_settled_count} / ${s.veto_count}`],
+      ['反转平仓净贡献',aiUsd(s.reversal_saved_pnl_usd),`已结算 ${s.reversal_settled_count} / ${s.reversal_count}`]]);
+    table('ai-scoreboard-cohorts',['分组','样本','T+1 / T+3 已计方向','T+1 胜率 / 均分','T+3 胜率 / 均分','原始涨跌 T+1 / T+3'],cohorts.map(x=>[
+      names[x.key],x.count,`${x.t1_n} / ${x.t3_n}`,pair(aiPercent(x.t1_hit),aiPercent(x.t1_avg)),pair(aiPercent(x.t3_hit),aiPercent(x.t3_avg)),pair(aiPercent(x.t1_raw),aiPercent(x.t3_raw))]));
+    const rows=renderAiFilters('ai-scoreboard-filters',[['all','全部',()=>true],['pool','入池',x=>x.kind==='WATCHLIST'],['veto','拦截',x=>x.kind==='PLAN_VETO'],['rev','反转',x=>x.kind==='REVERSAL_EXIT']],scoreFilter,outcomes,k=>{scoreFilter=k;renderScores(aiData.scoreboard);});
+    table('ai-scoreboard-outcomes',['记录时间','标的 / 方向','分组 / 决策','30 分钟','当日','T+1','T+2','T+3','反转实际 / 持有 / 贡献'],rows.map(x=>[
+      timeNode(x.recorded_at),pair(x.underlying,aiStances[x.direction][0]),pair(names[x.kind]||names[x.source_kind],x.missing_data?'行情缺失':aiPlanReasons[x.veto_reason]||x.plan_action),
+      ...['30m','t0','t1','t2','t3'].map(k=>aiPercent(x['directional_score_'+k+'_pct']??x['ret_'+k+'_pct'])),
+      x.kind==='REVERSAL_EXIT'?[x.actual_pnl,x.hold_pnl,x.saved_pnl_usd].map(aiUsd).join(' / '):'—']));
+  }
   function renderAi(d) {
     aiData=d;
     renderResearch();
+    renderScores(d.scoreboard);
     fillAiSettings(d.settings);
     text('ai-config-sync',d.last_config_sync ? `最近热加载：${timeLabel(d.last_config_sync)}（北京）` : '保存后由服务自动重读，无需重启。');
     message('ai-mode',d.mode==='paper'?'模拟 · 不实盘下单':d.mode==='preview'?'预检 · 不下单':'实盘配置 · 需验收','warn');
@@ -1670,16 +1697,16 @@ rect:not(.track) {fill:currentColor}
     catch (e) { message('ai-status',e.message,'bad'); }
   }
   $('ai-refresh').onclick = loadAi;
-  for (const [id,endpoint] of [['ai-premarket-scan','premarket-scan'],['ai-scan','scan-once'],['ai-backtest','run-backtest']]) {
+  for (const [id,endpoint] of [['ai-score-now','score-signals'],['ai-premarket-scan','premarket-scan'],['ai-scan','scan-once'],['ai-backtest','run-backtest']]) {
     $(id).onclick = async () => {
-      disable(['ai-premarket-scan','ai-scan','ai-backtest'],true);
+      disable(['ai-score-now','ai-premarket-scan','ai-scan','ai-backtest'],true);
       message('ai-tools-status','运行中…');
       try {
         const result = await api(`/api/ai-event/${endpoint}`,{});
         message('ai-tools-status',result.ok ? '运行完成，已刷新结果。' : '运行未完成，请检查服务日志。',result.ok ? 'good' : 'warn');
         await loadAi();
       } catch (e) { message('ai-tools-status',e.message,'bad'); }
-      finally { disable(['ai-premarket-scan','ai-scan','ai-backtest'],false); }
+      finally { disable(['ai-score-now','ai-premarket-scan','ai-scan','ai-backtest'],false); }
     };
   }
   $('ai-live-switch').onclick = async () => {

@@ -776,6 +776,14 @@ def create_app(cfg: OpsPanelConfig | None = None):
         finally:
             ai_flight.release()
 
+    @app.post('/api/ai-event/score-signals')
+    def ai_score():
+        if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
+            return {'error':'请求来源不匹配'},403
+        if g.body:
+            return {'error':'不接受参数'},400
+        return run_ai_task('--score-signals')
+
     @app.post('/api/ai-event/premarket-scan')
     def ai_premarket():
         if cfg.public_url and request.headers.get('Origin') != cfg.public_url:

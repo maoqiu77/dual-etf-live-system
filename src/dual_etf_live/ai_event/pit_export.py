@@ -443,3 +443,167 @@ def run_ai_text_research(catalysts, bars, base_cfg, env_path, secrets, output_di
     _write(out/'research_report.json',dict(summary=summary,decisions=rows,
         cohorts=_research_comparisons(list(proxy_events),hypotheses,bars,base_cfg,forbidden)))
     return summary
+
+
+@dataclass(frozen=True)
+class AlpacaCatalyst(OfficialCatalyst):
+    headline: str
+    summary: str
+    kind: str
+    score: int
+
+
+def fetch_alpaca_historical_news(api_key,api_secret,start_utc,end_utc,*,symbols=None,fetcher=None,limiter=None,max_pages=200):
+    from .dedup_filter import canonical_url,normalize_title,score_event_importance,simhash
+    from .models import RawEvent
+    from .sources import parse_time
+    if not api_key or not api_secret:
+        raise ValueError('ALPACA_NOT_CONFIGURED')
+    limiter = limiter or TokenBucketRateLimiter(3)
+    symbols = symbols or sorted({specs[0].reference for specs in CATALOG.values()})
+    params = dict(symbols=','.join(symbols),start=start_utc.isoformat(),end=end_utc.isoformat(),sort='asc',limit=50,include_content='false')
+    headers = {'APCA-API-KEY-ID':api_key,'APCA-API-SECRET-KEY':api_secret}
+    stats = Counter(raw_fetched=0,skipped_missing_time=0,skipped_edited=0,skipped_low_score=0,skipped_dedup=0)
+    candidates = []
+    for _ in range(max_pages):
+        limiter.acquire()
+        _,_,body = (fetcher or get_body)('https://data.alpaca.markets/v1beta1/news',headers=headers,params=dict(params),limit=2000000)
+        page = json.loads(body)
+        for row in page['news']:
+            stats['raw_fetched'] += 1
+            t = parse_time(row.get('created_at'))
+            if not t or not start_utc<=t<=end_utc:
+                stats['skipped_missing_time'] += 1
+                continue
+            if parse_time(row.get('updated_at'))!=t:
+                stats['skipped_edited'] += 1
+                continue
+            event = RawEvent('alpaca','benzinga','wire','wire-'+str(row['id']),row['headline'],canonical_url(row.get('url') or ''),
+                             t,t,(row.get('summary') or '')[:700],tuple(row.get('symbols') or ()))
+            score,kind,subjects = score_event_importance(event)
+            if score<70 or not subjects:
+                stats['skipped_low_score'] += 1
+                continue
+            candidates.append(AlpacaCatalyst(event.external_id,'alpaca',subjects[0],t,event.url,event.title,event.excerpt,kind,score))
+        if not page.get('next_page_token'):
+            break
+        params['page_token'] = page['next_page_token']
+    else:
+        raise ValueError('INCOMPLETE_NEWS_EXPORT')
+    kept,seen = [],set()
+    fingerprints = {}
+    for x in sorted(candidates,key=lambda c:(c.published_at,c.id)):
+        key = x.underlying,int(x.published_at.timestamp())//21600
+        h = simhash(normalize_title(x.headline))
+        hashes = fingerprints.setdefault(key,[])
+        if x.id in seen or any((h^prior).bit_count()<=12 for prior in hashes):
+            stats['skipped_dedup'] += 1
+            continue
+        hashes.append(h)
+        seen.add(x.id)
+        kept.append(x)
+    return kept,dict(stats,kept_catalysts=len(kept))
+
+
+def export_alpaca_pit(out_dir,secrets,client,*,forbidden=()):
+    out = Path(out_dir)
+    baseline = json.loads((out/'manifest.json').read_text())
+    start,end = (utcstamp(baseline[k]) for k in ('start_utc','end_utc'))
+    wire,counts = fetch_alpaca_historical_news(secrets.alpaca_api_key,secrets.alpaca_api_secret,start,end)
+    bars = load_jsonl(out/'bars.jsonl',bars=True)
+    needed = {'SPY'}
+    for sym in {x.underlying for x in wire}:
+        needed.add(CATALOG[sym][0].reference)
+        for direction in ('LONG','SHORT'):
+            needed.update(x.ticker for x in select_etf_candidates(sym,direction,forbidden))
+    missing = {s for s in needed if not all(bars.get((s,f)) for f in ('daily','intraday'))}
+    extra = fetch_schwab_bars(client,missing,start,end) if missing else {}
+    extra = {k:v for k,v in extra.items() if not bars.get(k)}
+    bars.update(extra)
+    proxy,skips = build_causal_replay_events(wire,bars,end,forbidden=forbidden)
+    manifest = dict(counts,start_utc=start.isoformat(),end_utc=end.isoformat(),extra_symbols=len(missing),
+                    replay_events=len(proxy),proxy_skips=skips,score_floor=70,min_move_pct=.15)
+    _write(out/'alpaca_extra_bars.jsonl',(dict(symbol=s,frame=f,**asdict(b)) for (s,f),values in extra.items() for b in values),jsonl=True)
+    _write(out/'alpaca_catalysts.jsonl',(asdict(x) for x in wire),jsonl=True)
+    _write(out/'alpaca_events.jsonl',(asdict(x) for x in proxy),jsonl=True)
+    _write(out/'alpaca_manifest.json',manifest)
+    return manifest
+
+
+def classify_wire_text_rule(headline,summary):
+    text = (headline+' '+summary).lower()
+    positive = re.search(r'\b(beats?|raises? (?:\w+ ){0,3}guidance|approved|approval|wins? (?:\w+ ){0,3}contract|buyback|upgrades?)\b',text)
+    negative = re.search(r'\b(misses|missed|cuts? (?:\w+ ){0,3}guidance|probe|charges|recall|restatement|downgrades?|rejects?|denied)\b',text)
+    if bool(positive)==bool(negative):
+        return 'WATCH'
+    return 'LONG' if positive else 'SHORT'
+
+
+def _combine_events(events):
+    last = {}
+    for e in sorted(events,key=lambda x:(x.available_at,x.published_at,x.id)):
+        prior = last.get(e.underlying)
+        if prior and abs(e.published_at-prior)<=timedelta(minutes=30):
+            continue
+        last[e.underlying] = e.published_at
+        yield e
+
+
+def run_alpaca_offline_pit_replay(out_dir,cfg,*,forbidden=()):
+    """Pure file replay. Only pre-existing model output is shown separately, never as PIT."""
+    from .scoreboard import make_watchlist_outcome,score_row,metrics
+    out = Path(out_dir)
+    manifest = json.loads((out/'alpaca_manifest.json').read_text())
+    base = json.loads((out/'manifest.json').read_text())
+    start,end = (utcstamp(manifest[k]) for k in ('start_utc','end_utc'))
+    if (start,end)!=tuple(utcstamp(base[k]) for k in ('start_utc','end_utc')):
+        raise ValueError('WINDOW_MISMATCH')
+    first,last = (t.astimezone(TZ_ET).date() for t in (start,end))
+    days = sum(is_nyse_trading_day(first+timedelta(days=i)) for i in range((last-first).days+1))
+    bars = load_jsonl(out/'bars.jsonl',bars=True)
+    bars.update(load_jsonl(out/'alpaca_extra_bars.jsonl',bars=True))
+    bars = {k:[b for b in values if b.end<=end] for k,values in bars.items()}
+    index = _prepare_bars(bars,{s for s,f in bars})
+    prices = {k:{b.end:b for b in values} for k,values in bars.items()}
+    def lookup(sym,intra):
+        return prices.get((sym,'intraday' if intra else 'daily'),{})
+    def read(name):
+        return [json.loads(line) for line in (out/name).read_text().splitlines() if line.strip()]
+    official = load_jsonl(out/'events.jsonl')
+    wire = load_jsonl(out/'alpaca_events.jsonl')
+    news = [AlpacaCatalyst(**dict(x,published_at=utcstamp(x['published_at']))) for x in read('alpaca_catalysts.jsonl')]
+    rules = []
+    for x in news:
+        side = classify_wire_text_rule(x.headline,x.summary)
+        rules.append(dict(id=x.id,verified=True,stance=side,confidence=1.,assets=[dict(underlying=x.underlying,
+                         direction=side,confidence=1.,strength=1.,hold_days=3)]))
+    text,skips = _text_hypotheses(news,rules,bars,cfg,forbidden)
+    def run(events):
+        result = run_historical_backtest(events,bars,cfg,forbidden=forbidden,_indexed=index,dataset='FROZEN_OHLCV').to_dict()
+        for x in result['results']+result['ablation']:
+            x['avg_trades_day'] = round(x['trades']/days,4)
+        return result
+    def group(events,signals=None):
+        outcomes = []
+        if signals is None:
+            signals = [(x.id,x.underlying,x.direction,x.available_at) for x in events]
+        for key,sym,direction,at in signals:
+            row = make_watchlist_outcome(dict(underlying=sym,direction=direction),trigger_kind='PIT',trigger_event_id=key,recorded_at=at)
+            score_row(row,lookup,end)
+            outcomes.append(row)
+        return dict(baseline=run(events),rth_release=run([e for e in events if rth(e.published_at)]),
+                    non_rth_release=run([e for e in events if not rth(e.published_at)]),
+                    signals=metrics([x for x in outcomes if x['direction']!='WATCH']),
+                    watch=metrics([x for x in outcomes if x['direction']=='WATCH']))
+    rule_signals = [(x.id,x.underlying,r['stance'],first_tradable_available_at(x.published_at)) for x,r in zip(news,rules)]
+    groups = dict(A_official_causal_proxy=group(official),C1_alpaca_causal_proxy=group(wire),
+                  C2_alpaca_rule_text=group(text,rule_signals),E1_combined_causal_proxy=group(list(_combine_events(official+wire))))
+    refs = {}
+    if (out/'ai_decisions.jsonl').exists():
+        cached = read('ai_decisions.jsonl')
+        eligible,unused = _text_hypotheses(load_catalysts(out/'catalysts.jsonl'),cached,bars,cfg,forbidden)
+        refs['B_official_ai_cached'] = dict(group(eligible),strict_pit=False)
+    report = dict(manifest=manifest,trading_days=days,rule_counts=dict(Counter(r['stance'] for r in rules)),rule_skips=skips,
+                  strict_pit_cohorts=groups,non_strict_cached_references=refs)
+    _write(out/'alpaca_pit_report.json',report)
+    return report

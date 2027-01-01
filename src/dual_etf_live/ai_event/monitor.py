@@ -11,6 +11,7 @@ from .analyzer import analyze_event, watch
 from .calendar_watcher import compute_polling_mode, in_monitor_window, load_schedule, refresh_release_calendar
 from .config import load_ai_event_config, settings_override_path
 from .storage import dump, stamp
+from .scoreboard import make_watchlist_outcome,make_plan_veto_outcome,settle_signal_outcomes,build_scoreboard_summary
 from .decision import build_trade_plan, assess_asset_price
 from .config import resolve_ai_llm_config
 from .web_search import run_premarket_web_search,run_intraday_web_search
@@ -152,7 +153,7 @@ class EventTradingOrchestrator:
         return dict(status=r.status,session_date=day,http=r.http,model=r.model,search_evidence=r.search_evidence,
                     latency_ms=r.latency_ms,matched_citations=len(r.matched_citations),usage=r.usage,error=r.error)
 
-    def _sync_watchlist(self,items,kind,event_id,now):
+    def _sync_watchlist(self,items,kind,event_id,now,*,legacy_would_stall=False):
         actions = {}
         ws = self.cfg.web_search
         with self.store.connect() as db:
@@ -173,14 +174,41 @@ class EventTradingOrchestrator:
             actions[sym] = self.paper.handle_thesis_change(sym,side,item['confidence'],policy=ws.reversal_policy,
                 min_confidence=ws.reversal_min_confidence,quote_fetcher=self.market.quote if self.market else None,
                 now=now,divergence=divergence)
-        return self.store.apply_watchlist_updates(items,trigger_kind=kind,trigger_event_id=event_id,now=now,position_actions=actions)
+        changes = self.store.apply_watchlist_updates(items,trigger_kind=kind,trigger_event_id=event_id,now=now,position_actions=actions)
 
-    def _defer_pool(self,x,day,now,model):
+        for x in items:
+            self.store.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=kind,trigger_event_id=event_id,
+                recorded_at=now,legacy_would_stall=legacy_would_stall))
+        return changes
+
+    def score_signals(self,clock=utcnow):
+        if self.mode!='paper':
+            return {}
+        with self.store.lock('ai_event_score.lock'):
+            self.store.backfill_watchlist_outcomes()
+            n = settle_signal_outcomes(self.store,self.market,clock(),cfg=self.cfg) if self.market else 0
+            return dict(settled=n,summary=build_scoreboard_summary(self.store.all_signal_outcomes(-1))['summary'])
+
+    def _track_plan(self,c,p):
+        if self.mode!='paper' or not p.underlying or p.direction not in ('LONG','SHORT'):
+            return
+        pool = c.kind=='premarket_pool'
+        kind = 'PREMARKET' if pool else 'INTRADAY'
+        key = f'sig:{kind}:{c.id}:{p.underlying}'
+        if pool:
+            key = 'sig:PREMARKET:'+c.evidence[0].external_id+':'+p.underlying
+        veto = p.reason in ('PRICED_IN','EVENT_PRICE_DIVERGENCE','WEB_SEARCH_STALE_EVENT')
+        with self.store.connect(write=True) as db:
+            self.store.mark_outcome(db,key,dict(plan_action=p.action,veto_reason=p.reason if veto else ''))
+            if veto:
+                self.store.insert_outcome(db,make_plan_veto_outcome(c,p.underlying,p.direction,p.reason,p.created_at,source_kind=kind))
+
+    def _defer_pool(self,x,day,now,model,run_id):
         sym = x['underlying']
         if sym not in CATALOG or x['direction']=='WATCH' or x['confidence']<self.cfg.analysis.min_confidence:
             return
         key = f'premarket:{day}:{sym}'
-        e = RawEvent('web-search-premarket',x['source_org'],'research',key,x['event_title'],x['source_url'],
+        e = RawEvent('web-search-premarket',x['source_org'],'research',run_id,x['event_title'],x['source_url'],
                      utcstamp(x['event_time']),now,symbols=(sym,))
         c = EventCluster(key,now,e.title,'premarket_pool',(sym,),90,'DEFERRED',(e,))
         v = VerificationBundle((dict(id='W1',title=e.title,origin=e.origin,url=e.url,published_at=x['event_time']),),
@@ -217,7 +245,7 @@ class EventTradingOrchestrator:
                 changes = self._sync_watchlist(r.watchlist,'PREMARKET',key,now)
                 if scheduled:
                     for x in r.watchlist:
-                        self._defer_pool(x,day,now,r.model)
+                        self._defer_pool(x,day,now,r.model,key)
                 report.update(recent_count=len(r.recent_events),upcoming_count=len(r.upcoming_events),
                               watchlist_count=len(r.watchlist),transitions_count=len(changes))
             self.store.record_briefing_run(key,'premarket',day,r.status,report,start)
@@ -238,6 +266,7 @@ class EventTradingOrchestrator:
             self.store.save_decision(cluster,VerificationBundle((),0.,False,'EXPIRED'),watch('EXPIRED'),p,LatencyMetrics(),state='EXPIRED')
             return p
         verified=verify_event(cluster,now,self.cfg.filter,sec_user_agent=self.secrets.sec_edgar_user_agent,sec_limiter=self.sec_limiter)
+        initial_verified = verified.verified
         after_verify=time.monotonic()
         now=clock()
         result = None
@@ -251,12 +280,14 @@ class EventTradingOrchestrator:
                 cluster = replace(cluster,evidence=corrected)
                 if not rth(now) or validate_event_freshness(corrected[0],now,self.cfg.filter)[0]!='FRESH':
                     p = TradePlan(cluster.id,now,reason='WEB_SEARCH_STALE_EVENT')
+                    for asset in web.analysis.assets:
+                        self._track_plan(cluster,replace(p,underlying=asset.underlying,direction=asset.direction))
                     self.store.save_decision(cluster,web.verification,watch(p.reason),p,LatencyMetrics(),state='EXPIRED',upsert_cluster=True)
                     return p
                 verified,result = web.verification,web.analysis
                 self.store.upsert_catalysts([web.catalyst_event],bucket='INTRADAY',session_date=day,now=now)
                 items = [dict(x,confidence=min(x['confidence'],result.confidence)) for x in web.all_assets]
-                self._sync_watchlist(items,'INTRADAY',cluster.id,now)
+                self._sync_watchlist(items,'INTRADAY',cluster.id,now,legacy_would_stall=not initial_verified)
             elif not verified.verified or web.error=='WEB_SEARCH_UNVERIFIED':
                 verified = VerificationBundle((),0.,False,web.error or 'WEB_SEARCH_NO_EVIDENCE')
         if not verified.verified:
@@ -293,6 +324,7 @@ class EventTradingOrchestrator:
                                round((after_ai-after_verify)*1000),elapsed,backlog=not realtime_fresh)
         self.store.save_decision(cluster,verified,result,p,latency,upsert_cluster=verified.reason=='WEB_SEARCH_VERIFIED',state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
         self._dispatch(p,clock())
+        self._track_plan(cluster,p)
         return p
 
     def _dispatch(self,p,now):
@@ -365,6 +397,7 @@ class EventTradingOrchestrator:
             latency=LatencyMetrics(**d['latency'])
             self.store.save_decision(c,v,a,p,latency,state='DEFERRED' if p.reason=='WAIT_FOR_ENTRY_TIMING' else 'ANALYZED')
             self._dispatch(p,clock())
+            self._track_plan(c,p)
 
     def run_once(self,now=None):
         clock=(lambda: now) if now else utcnow
@@ -384,7 +417,7 @@ class EventTradingOrchestrator:
                 guarded(label,fn)
                 (self.wake.wait if label=='ANALYSIS_WORKER' else self.stop.wait)(interval)
         threads=[]
-        workers=[('BRIEFING_WORKER',self.run_premarket_briefing,30),('PLAN_EVAL_WORKER',lambda:self._review_open(utcnow),15),
+        workers=[('SCOREBOARD_WORKER',self.score_signals,1800),('BRIEFING_WORKER',self.run_premarket_briefing,30),('PLAN_EVAL_WORKER',lambda:self._review_open(utcnow),15),
                  ('ANALYSIS_WORKER',self.analyze_pending,5),('EXIT_WATCHDOG',lambda:self.check_exits(utcnow()),5),
                  ('CALENDAR_WORKER',lambda:self.update_calendar(utcnow()),30)]
         # A blocked RSS origin must not prevent a timely fetch from another origin.

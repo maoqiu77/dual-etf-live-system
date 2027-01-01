@@ -131,3 +131,14 @@ def test_score_panel(panel,monkeypatch):
     run=Mock(return_value={'ok':True});monkeypatch.setattr(ops,'run_command',run)
     assert panel.c.post(path,json={},headers=headers).json['ok']
     assert run.call_args.args[0][-4:]==['--mode','paper','--score-signals','--no-notify']
+
+
+def test_ai_reference_tickers(panel):
+    from dual_etf_live.ai_event.etf_universe import CATALOG
+    page = panel.home.text
+    assert 'const aiSymbolMap=' in page
+    for name, specs in CATALOG.items():
+        if name != specs[0].reference:
+            assert f"{name}:'{specs[0].reference}'" in page
+    assert 'pair(aiSymNode(x.underlying),x.in_catalog' in page
+    assert 'timeNode(x.at),aiSymNode(x.underlying),move' in page

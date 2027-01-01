@@ -1526,7 +1526,7 @@ rect:not(.track) {fill:currentColor}
     table('ai-events',['收到时间','事件','来源','评分','状态'],events.map(e=>{
       const title=el('div',cleanHeadline(e.headline),'ai-title-col');
       const meta=el('div',null,'ai-meta');
-      meta.append(mappedAi(aiKinds,e.kind,'其他'),...(e.subjects??[]).map(t=>aiPill(t)));
+      meta.append(mappedAi(aiKinds,e.kind,'其他'),...(e.subjects??[]).map(t=>aiPill(aiSym(t))));
       title.append(meta);
       const state=el('div',aiPill(...mappedAi(aiEventStates,e.state,['待确认'])));
       state.title=e.state;
@@ -1589,7 +1589,7 @@ rect:not(.track) {fill:currentColor}
         card.append(el('p',mappedAi(summaryCode,a.summary,a.summary),'ai-card-body'));
       }
       const lines=[['影响路径',a.paths.map(p=>p.chain).filter(Boolean).join('；')],
-        ['关注标的',a.assets.map(p=>`${p.underlying} ${mappedAi(aiStances,p.direction,['未知'])[0]} ${aiPercent(Math.round(p.confidence*100))} · ${p.hold_days} 日`).join('；')],
+        ['关注标的',a.assets.map(p=>`${aiSym(p.underlying)} ${mappedAi(aiStances,p.direction,['未知'])[0]} ${aiPercent(Math.round(p.confidence*100))} · ${p.hold_days} 日`).join('；')],
         ['定价假设',a.pricing_hypothesis],['风险',a.risks.filter(Boolean).join('；')]].filter(([,value])=>value);
       if (lines.length) {
         const details=el('details',el('summary','查看影响、标的与风险'),'ai-card-details');
@@ -1613,6 +1613,15 @@ rect:not(.track) {fill:currentColor}
     } catch {}
     return '来源待核实';
   }
+  const aiSymbolMap={SP500:'SPY',NASDAQ100:'QQQ',SEMICONDUCTORS:'SOXX',FINANCIALS:'XLF',ENERGY:'XLE',
+    CRUDE_OIL:'USO',BIOTECH:'XBI',SMALL_CAP:'IWM',LONG_TREASURY:'TLT',GOLD:'GLD'};
+  const aiSym=s=>mappedAi(aiSymbolMap,s,s||'—');
+  function aiSymNode(s) {
+    const label=aiSym(s);
+    const node=el('span',label);
+    if (s && label!==s) node.title=s;
+    return node;
+  }
   function renderResearch() {
     const d=aiData, b=d.briefing, c=d.briefing_config;
     const status=mappedAi({COMPLETED:'已完成',RUNNING:'进行中',FAILED:'失败'},b.status,'未运行');
@@ -1622,18 +1631,18 @@ rect:not(.track) {fill:currentColor}
       ['short','看空',x=>x.direction==='SHORT'],['watch','观望',x=>x.direction==='WATCH'],['core','可交易',x=>x.in_catalog],
       ['other','仅观察（池外）',x=>!x.in_catalog]],poolFilter,d.watchlist,k=>{poolFilter=k;renderResearch();});
     table('ai-watchlist',['标的 / 池属性','方向 / 置信度','更新','事件 / 首发时间','影响逻辑 / 待检验','原文来源'],pool.map(x=>[
-      pair(x.underlying,x.in_catalog?'可交易':'池外观察'),pair(side(x.direction),`${Math.round(x.confidence*100)}% · ${x.hold_days} 日`),
+      pair(aiSymNode(x.underlying),x.in_catalog?'可交易':'池外观察'),pair(side(x.direction),`${Math.round(x.confidence*100)}% · ${x.hold_days} 日`),
       pair(x.trigger_kind==='PREMARKET'?'盘前':'盘中',timeNode(x.updated_at)),pair(x.event_title,timeNode(x.event_time),'ai-title-col'),
       pair(x.rationale,x.pricing_hypothesis,'ai-reason'),aiLink(x)]),[]);
     table('ai-transitions',['变更时间','标的','状态变化','触发事件 / 前后逻辑','来源','模拟仓动作'],d.watchlist_transitions.map(x=>{
       const move=el('div',side(x.from_direction)); move.append(' → ',side(x.to_direction));
-      return [timeNode(x.at),x.underlying,move,pair(x.event_title+' · '+timeLabel(x.event_time),
+      return [timeNode(x.at),aiSymNode(x.underlying),move,pair(x.event_title+' · '+timeLabel(x.event_time),
         `${x.previous_rationale??'首次入池'} → ${x.rationale}`,'ai-reason'),aiLink(x),mappedAi(thesisActions,x.position_action,'—')];
     }),[]);
     const events=renderAiFilters('ai-catalyst-filters',[['recent','近 2 天与盘中',x=>x.bucket!=='UPCOMING'],
       ['next','未来 1 周催化',x=>x.bucket==='UPCOMING']],catalystFilter,[...d.recent_catalysts,...d.upcoming_catalysts],k=>{catalystFilter=k;renderResearch();});
     table('ai-catalysts',['首发 / 预计时间','类别 / 影响标的','事件与影响逻辑','原文来源'],events.map(x=>[
-      x.event_time?timeNode(x.event_time):'时间待定',pair(mappedAi(aiKinds,x.kind,'其他'),x.symbols.join('、'),'ai-title-col'),
+      x.event_time?timeNode(x.event_time):'时间待定',pair(mappedAi(aiKinds,x.kind,'其他'),(x.symbols||[]).map(aiSym).join('、'),'ai-title-col'),
       pair(x.title,x.summary,'ai-reason'),aiLink(x)]),[]);
   }
   let scoreFilter='all';
@@ -1648,7 +1657,7 @@ rect:not(.track) {fill:currentColor}
       names[x.key],x.count,`${x.t1_n} / ${x.t3_n}`,pair(aiPercent(x.t1_hit),aiPercent(x.t1_avg)),pair(aiPercent(x.t3_hit),aiPercent(x.t3_avg)),pair(aiPercent(x.t1_raw),aiPercent(x.t3_raw))]));
     const rows=renderAiFilters('ai-scoreboard-filters',[['all','全部',()=>true],['pool','入池',x=>x.kind==='WATCHLIST'],['veto','拦截',x=>x.kind==='PLAN_VETO'],['rev','反转',x=>x.kind==='REVERSAL_EXIT']],scoreFilter,outcomes,k=>{scoreFilter=k;renderScores(aiData.scoreboard);});
     table('ai-scoreboard-outcomes',['记录时间','标的 / 方向','分组 / 决策','30 分钟','当日','T+1','T+2','T+3','反转实际 / 持有 / 贡献'],rows.map(x=>[
-      timeNode(x.recorded_at),pair(x.underlying,aiStances[x.direction][0]),pair(names[x.kind]||names[x.source_kind],x.missing_data?'行情缺失':aiPlanReasons[x.veto_reason]||x.plan_action),
+      timeNode(x.recorded_at),pair(aiSymNode(x.underlying),aiStances[x.direction][0]),pair(names[x.kind]||names[x.source_kind],x.missing_data?'行情缺失':aiPlanReasons[x.veto_reason]||x.plan_action),
       ...['30m','t0','t1','t2','t3'].map(k=>aiPercent(x['directional_score_'+k+'_pct']??x['ret_'+k+'_pct'])),
       x.kind==='REVERSAL_EXIT'?[x.actual_pnl,x.hold_pnl,x.saved_pnl_usd].map(aiUsd).join(' / '):'—']));
   }

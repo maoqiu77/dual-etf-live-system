@@ -162,6 +162,19 @@ def test_access_challenge_and_retry_after_fail_closed(tmp_path):
         assert sender.call_count == 1
 
 
+@pytest.mark.parametrize('status_code,envelope', [
+    (200, {'status': 'failed', 'error': {'message': 'Verify you are human'}}),
+    (200, {'status': 'incomplete', 'incomplete_details': {'reason': 'challenge_required'}}),
+    (429, {'error': {'code': 'captcha_required'}}),
+    (503, {'error': 'Checking your browser'}),
+])
+def test_json_provider_challenge_does_not_retry(tmp_path, status_code, envelope):
+    sender = Mock(return_value=Mock(status_code=status_code, headers={'Retry-After': '20'}, text='',
+                                     json=Mock(return_value=envelope)))
+    result = _run(tmp_path, sender)
+    assert result.error == 'ACCESS_BLOCKED' and result.retry_after_seconds is None and sender.call_count == 1
+
+
 def test_prompt_schedule_is_context_without_prediction_as_actual():
     prompt = radar.build_radar_prompt(NOW, radar.classify_market_session(NOW), {}, {},
                     [{'title': 'CPI', 'event_time': NOW.isoformat(), 'actual_value': 'MUST_NOT_LEAK'}])
@@ -234,3 +247,39 @@ def test_store_dashboard_backcompat_and_quota(tmp_path):
     assert [item['run_id'] for item in view['recent_runs']] == ['skip', 'attempt']
     assert view['last_ai_scan']['calls_per_day'] == WS.calls_per_day
     assert AiEventStore(path, create=False).latest_radar_state()['scan_summary'] == 'state'
+
+
+def test_store_dashboard_projects_staleness_without_changing_saved_evidence(tmp_path):
+    store = AiEventStore(tmp_path/'freshness.db')
+    source = _run(tmp_path, _sender(_payload())).payload
+    state = radar.merge_radar_state({}, source, NOW, ())
+    store.save_radar_state(state, NOW)
+    store.save_radar_run('completed', 'RTH', 'COMPLETED', {'scan_summary': state['scan_summary']}, NOW)
+    current_bar = '2026-11-30T13:00:00+00:00'  # Most recent 4H close, 08:00 ET.
+    row = dict(symbol='NVDA', bar_timeframe='4H', bar_close_at=current_bar, last_price=123.4, stale=False)
+    store.save_tech_snapshot({'symbols': [row], 'scanned_at': NOW.isoformat()}, NOW)
+    current = store.radar_dashboard(NOW, CFG, WS)
+    assert current['freshness'] == current['last_ai_scan']['freshness'] == 'CURRENT'
+    assert current['last_tech_scan']['symbols'][0]['stale'] is False
+    assert store.radar_dashboard(NOW + timedelta(minutes=10), CFG, WS)['last_tech_scan']['freshness'] == 'STALE'
+    future = NOW + timedelta(days=1)
+    aged = store.radar_dashboard(future, CFG, WS)
+    assert aged['freshness'] == aged['last_ai_scan']['freshness'] == 'STALE'
+    assert aged['last_ai_scan']['status'] == 'COMPLETED' and aged['last_success_at'] == NOW.isoformat()
+    tech_row = aged['last_tech_scan']['symbols'][0]
+    assert tech_row['stale'] and tech_row['error'] == 'STALE_SCAN'
+    assert tech_row['last_price'] == row['last_price'] and tech_row['bar_close_at'] == current_bar
+    assert aged['major_risk_alert']['active'] and aged['major_risk_alert']['freshness'] == 'RECHECK_REQUIRED'
+    assert aged['hold_off_symbols'] == ['NVDA']
+    assert store.latest_tech_snapshot()['symbols'][0]['stale'] is False
+    assert store.latest_radar_state() == state
+
+
+def test_tech_projection_detects_new_bar_before_scan_timer_expires():
+    before = t('2026-11-30T16:59:00+00:00')
+    after = before + timedelta(minutes=2)
+    stored = {'scanned_at': before.isoformat(), 'symbols': [dict(symbol='NVDA', stale=False,
+              bar_timeframe='4H', bar_close_at='2026-11-30T13:00:00+00:00')]}
+    assert radar.project_tech_snapshot(stored, before, CFG)['symbols'][0]['stale'] is False
+    projected = radar.project_tech_snapshot(stored, after, CFG)['symbols'][0]
+    assert projected['stale'] and projected['error'] == 'STALE_BARS'

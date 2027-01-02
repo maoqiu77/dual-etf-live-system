@@ -15,7 +15,7 @@ import requests
 from ..calendar_utils import TZ_ET, get_execution_window, is_nyse_trading_day, next_nyse_session_after
 from .config import RadarConfig, resolve_ai_llm_config
 from .models import utcstamp
-from .tech_scanner import classify_market_session as _classify_market_session
+from .tech_scanner import _expected_close, _market_days, classify_market_session as _classify_market_session
 from .web_search import responses_endpoint
 
 
@@ -87,6 +87,44 @@ def _at(value):
 
 def _iso(value):
     return value.isoformat() if value is not None else None
+
+
+def project_tech_snapshot(snapshot, now_utc, radar_cfg=None):
+    """Project stored technical observations as of now without mutating prices or time."""
+    snapshot = _obj(snapshot)
+    if not snapshot:
+        return {}
+    now = utcstamp(now_utc)
+    scan_at = _at(snapshot.get('scanned_at'))
+    session = classify_market_session(now, radar_cfg)[0]
+    idle = session == 'OVERNIGHT_OR_HOLIDAY'
+    cadence = timedelta(minutes=_get(radar_cfg, 'tech_interval_idle_minutes' if idle
+                                      else 'tech_interval_active_minutes', 30 if idle else 5))
+    # Allow one cadence of scan/worker jitter, but never call old observations fresh.
+    scan_stale = scan_at is None or scan_at > now or now - scan_at >= 2 * cadence
+    et = now.astimezone(TZ_ET)
+    dates = _market_days(et.year)
+    expected = {name: utcstamp(_expected_close(et, dates, name == '1D')) for name in ('4H', '1D')}
+
+    def project(row):
+        closed = _at(row.get('bar_close_at'))
+        frame = row.get('bar_timeframe')
+        expected_at = expected.get(frame) if isinstance(frame, str) else None
+        expired = (scan_stale or closed is None or closed > now or expected_at is None or closed < expected_at)
+        if expired and row.get('stale') is not True:
+            return dict(row, stale=True, error=row.get('error') or ('STALE_SCAN' if scan_stale else 'STALE_BARS'))
+        return dict(row)
+
+    rows = snapshot.get('symbols')
+    if isinstance(rows, dict):
+        projected = {key: project(row) for key, row in rows.items() if isinstance(row, dict)}
+        values = list(projected.values())
+    else:
+        projected = [project(row) for row in _list(rows) if isinstance(row, dict)]
+        values = projected
+    freshness = ('UNKNOWN' if scan_at is None else 'STALE' if scan_stale or (values and all(row.get('stale') for row in values))
+                 else 'CURRENT')
+    return dict(snapshot, symbols=projected, freshness=freshness)
 
 
 def _text(value, limit=600):
@@ -407,6 +445,18 @@ def _access_challenge(response, *, inspect_body=False):
     return bool(_HTML_DOCUMENT.search(prefix) or _ACCESS_TEXT.search(prefix))
 
 
+def _envelope_access_blocked(data):
+    """Check provider error envelopes, never model text or retrieved article content."""
+    error = data.get('error')
+    fields = ([error.get(key) for key in ('message', 'code', 'type')] if isinstance(error, dict) else [error])
+    if data.get('status') != 'completed':
+        fields += [data.get('message'), _obj(data.get('incomplete_details')).get('reason')]
+    blocked_codes = {'access_blocked', 'access_denied', 'authentication_required', 'permission_denied',
+                     'challenge_required', 'human_verification_required', 'captcha_required'}
+    return any(isinstance(value, str) and (value.strip().lower() in blocked_codes
+               or _ACCESS_TEXT.search(value[:8192])) for value in fields)
+
+
 def _retry_after(response, now):
     value = getattr(response, 'headers', {}).get('Retry-After')
     if not isinstance(value, str) or len(value) > 100:
@@ -442,15 +492,22 @@ def call_radar_web_search(prompt, env_path, secrets, ws_cfg, *, post=None, now_u
         if (response.status_code in _ACCESS_HTTP or 300 <= response.status_code < 400
                 or _access_challenge(response, inspect_body=response.status_code != 200)):
             return finish(error='ACCESS_BLOCKED')
-        if response.status_code == 429:
-            return finish(error='RATE_LIMITED', retry_after_seconds=_retry_after(response, now))
         if response.status_code != 200:
+            try:
+                if _envelope_access_blocked(_obj(response.json())):
+                    return finish(error='ACCESS_BLOCKED')
+            except ValueError:
+                pass
+            if response.status_code == 429:
+                return finish(error='RATE_LIMITED', retry_after_seconds=_retry_after(response, now))
             return finish(error='HTTP_ERROR')
         try:
             data = _obj(response.json())
         except ValueError:
             return finish(error='ACCESS_BLOCKED' if _access_challenge(response, inspect_body=True)
                           else 'WEB_SEARCH_OUTPUT_REJECTED')
+        if _envelope_access_blocked(data):
+            return finish(error='ACCESS_BLOCKED')
         if data.get('status') != 'completed':
             return finish(error='WEB_SEARCH_NO_EVIDENCE')
         encoded = json.dumps(data, ensure_ascii=False)

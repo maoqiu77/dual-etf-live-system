@@ -421,7 +421,7 @@ class AiEventStore:
                         day_used=db.execute(query, (stamp(day), stamp(now))).fetchone()[0])
 
     def radar_dashboard(self, now, radar_cfg=None, ws_cfg=None):
-        from .radar_engine import classify_market_session, should_run_radar_scan
+        from .radar_engine import _at, classify_market_session, merge_radar_state, project_tech_snapshot, should_run_radar_scan
 
         def get(key, default=None):
             return radar_cfg.get(key, default) if isinstance(radar_cfg, dict) else getattr(radar_cfg, key, default)
@@ -435,6 +435,16 @@ class AiEventStore:
             (stamp(now),))), {})
         state = self.latest_radar_state()
         latest = runs[0] if runs else {}
+        last_success = _at(state.get('last_success_at'))
+        if last_success is None or last_success > now:
+            freshness = 'UNKNOWN'
+        elif now - last_success >= timedelta(minutes=2 * interval):
+            freshness = 'STALE'
+        elif state.get('status') == 'COMPLETED':
+            freshness = 'CURRENT'
+        else:
+            freshness = 'CARRIED_FORWARD'
+        projected_state = merge_radar_state(state, None, now, ())
         next_at = state.get('next_scan_at')
         try:
             valid_next = next_at and utcstamp(next_at) >= now
@@ -447,14 +457,20 @@ class AiEventStore:
         last_ai = {key: latest.get(key) for key in ('at', 'status', 'model', 'latency_ms', 'error', 'scan_summary')}
         last_ai['status'] = last_ai['status'] or 'NOT_RUN'
         last_ai.update(self.radar_usage(now), calls_per_hour=getattr(ws_cfg, 'calls_per_hour', None),
-                       calls_per_day=getattr(ws_cfg, 'calls_per_day', None))
+                       calls_per_day=getattr(ws_cfg, 'calls_per_day', None),
+                       freshness=freshness, last_success_at=last_success.isoformat() if last_success else None)
+        if state.get('access_blocked') or state.get('status') == 'AI_NOT_CONFIGURED':
+            next_at = None
         return dict(enabled=enabled, mode_label='AI 语义雷达 · 纯研判不下单', session=session, session_label=label,
                     current_interval_minutes=interval, next_scan_at=next_at if enabled else None,
-                    watchlist_symbols=list(get('watchlist_symbols', ())),
-                    last_tech_scan=self.latest_tech_snapshot(), last_ai_scan=last_ai,
-                    major_risk_alert=state.get('major_risk_alert') or {'active': False},
-                    hold_off_symbols=state.get('hold_off_symbols', []), macro_events=state.get('macro_events', []),
-                    stock_states=state.get('stock_states', {}), economic_calendar=state.get('economic_calendar', []),
+                    watchlist_symbols=list(get('watchlist_symbols', ())), freshness=freshness,
+                    last_success_at=last_ai['last_success_at'],
+                    last_tech_scan=project_tech_snapshot(self.latest_tech_snapshot(), now, radar_cfg), last_ai_scan=last_ai,
+                    major_risk_alert=projected_state['major_risk_alert'],
+                    hold_off_symbols=state.get('hold_off_symbols', []), macro_events=projected_state['macro_events'],
+                    stock_states=projected_state['stock_states'], economic_calendar=[
+                        dict(row, upcoming=event_at > now) for row in state.get('economic_calendar', [])
+                        if isinstance(row, dict) and (event_at := _at(row.get('event_time'))) is not None],
                     recent_runs=runs)
 
     def _research_dashboard(self,db,now):

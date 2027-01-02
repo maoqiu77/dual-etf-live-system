@@ -1,4 +1,6 @@
-"""Serve only synthetic GET responses on loopback for ai_event_panel_probe.js.
+"""Serve synthetic read-only panel responses on loopback for ai_event_panel_probe.js.
+
+The probe intercepts its four intended POSTs and mocks responses in Chromium.
 
 Run from the repository root with python -B -m tests.ai_event_panel_fixture.
 No real Access token, production database or application server is used.
@@ -21,6 +23,71 @@ from dual_etf_live.ops_panel import _load_research_baseline
 from tests.test_ai_event_adversarial import baseline_fixture
 from tests.test_ai_event_scoreboard_and_alpaca_pit import review_data
 from tests.test_ops_panel import panel, rsa
+
+
+def radar_cases(rich, broken, stress, at):
+    tech=dict(symbol='AAPL',data_source='Alpaca SIP',bar_timeframe='4H',bar_close_at=at,last_price=254.18,
+              day_change_pct=1.42,ema_fast=250.12,ema_mid=245.67,ema_slow=240.32,atr14=3.2,
+              atr14_pct=1.26,rsi14=58.71,trend='BULL_ALIGNED',setup='PULLBACK_WATCH',setup_label='观察回踩',stale=False)
+    row=dict(symbol='AAPL',direction='LONG',entry_status='WAIT_PULLBACK',rationale='关注贴近长均线时的承接。',
+             risks=['波动抬升'],source_url='https://www.bls.gov/news.release/cpi.nr0.htm',verified_citation=True)
+    sec=dict(symbol='AAPL',direction='LONG',entry_status='WAIT_PULLBACK',event_title='苹果更新公司业务展望',
+             event_time=at,event_kind='corporate',source_org='Apple',source_url='https://www.apple.com/newsroom/',
+             verified_citation=True,disclosure_summary='服务收入保持增长。',impact_direction='LONG',
+             impact_analysis='观察服务收入趋势能否支持估值。',key_checkpoints=['已收盘柱复核','行业相对表现'],
+             risks=['供应节奏变化'],confidence=.78,macro_checked_at=at,stock_checked_at=at,mapped_etf='AAPU')
+    cpi=dict(id='cpi',risk_level='high',kind='macro',title='美国 CPI 通胀数据高于预期',event_time=at,
+             source_org='美国劳工统计局 BLS',source_url=row['source_url'],verified_citation=True,
+             summary='短端利率与成长股估值可能承受波动。',market_expectation='0.2%',actual_value='0.4%',
+             previous_value='0.1%',daily_view='观察日线是否跌破区间',intraday_view='等待波动回落',mapped_stocks=[row])
+    pmi=dict(id='pmi',risk_level='medium',kind='macro',title='美国制造业 PMI',event_time=at,
+             source_org='ISM',source_url='https://www.ismworld.org/',verified_citation=True,
+             summary='扩张边界附近，注意分项。',actual_value=50.1,market_expectation=49.9,previous_value=49.7,
+             mapped_stocks=[dict(row,symbol='NVDA',direction='SHORT',entry_status='WAIT_REBOUND')])
+    nfp=dict(title='美国非农就业人数',event_time='2027-01-08T08:30:00-05:00',source_org=cpi['source_org'],
+             source_url='https://www.bls.gov/schedule/news_release/empsit.htm',verified_citation=True,
+             actual_value='UNVERIFIED_VALUE',market_expectation='18 万',previous_value='20 万',upcoming=True)
+    calendar=[nfp,{**cpi,'upcoming':False,'linked_macro_id':'cpi'},{**pmi,'upcoming':False,'linked_macro_id':'pmi'}]
+    ai=dict(at=at,status='COMPLETED',model='fixture-search-model',latency_ms=3400,scan_summary='宏观与公司披露已汇总，等待下一次核查。',
+            hour_used=2,day_used=9,calls_per_hour=12,calls_per_day=80)
+    tech_scan=dict(scanned_at=at,symbols=[tech,dict(tech,symbol='NVDA',last_price=165.5,day_change_pct=-2.1,
+                   trend='BEAR_ALIGNED',setup='REBOUND_WATCH',setup_label='观察反抽',stale=True),
+                   dict(tech,symbol='TSLA',last_price=390.01,day_change_pct=0.,trend='NEUTRAL',setup='NO_SETUP',setup_label=''),
+                   dict(tech,symbol='MSFT',last_price=None,trend='UNAVAILABLE',setup='UNAVAILABLE',setup_label='',
+                        bar_close_at=None,error='暂无已收盘 4H 数据')],
+                   trend_changes=dict(added_bull=['AAPL'],added_bear=['NVDA'],exited_bull=['TSLA'],exited_bear=[]))
+    alert=dict(active=True,level='high',headline='通胀意外触发市场风险提示',detail='实际值高于市场预期，关注利率波动。',
+               affected_action='先观察波动回落',event_time=at,source_org=cpi['source_org'],source_url=row['source_url'],
+               verified_citation=True)
+    radar=dict(enabled=True,mode_label='AI 语义雷达',session='intraday',session_label='美东盘中',current_interval_minutes=15,
+               next_scan_at='2026-12-31T09:45:00-05:00',watchlist_symbols=['AAPL','NVDA','TSLA','MSFT'],
+               last_tech_scan=tech_scan,last_ai_scan=ai,major_risk_alert=alert,hold_off_symbols=['TSLA'],macro_events=[cpi,pmi],
+               stock_states=dict(AAPL=sec,NVDA=dict(symbol='NVDA',entry_status='WAIT_REBOUND'),MSFT=dict(symbol='MSFT',entry_status='WAIT_FIRST_BAR')),
+               economic_calendar=calendar,recent_runs=[dict(ai,session_label='美东盘中'),dict(at=at,status='RATE_LIMITED')])
+    settings=dict(watchlist_symbols=radar['watchlist_symbols'],premarket_early_interval_minutes=30,
+                  premarket_peak_interval_minutes=15,intraday_interval_minutes=15,afterhours_interval_minutes=30,
+                  overnight_interval_minutes=60,tech_interval_active_minutes=10,notify_major_risk=True,
+                  notify_trend_changes=False,has_overrides=True)
+    rich.update(radar=radar,settings=dict(rich['settings'],**settings),live_enabled=True)
+    xss='<img src=x onerror=window.radarXSS=1>'
+    broken['radar']=dict(radar,major_risk_alert=dict(alert,headline=xss,event_time='broken',source_url='https://example.org'),
+                         last_ai_scan=dict(ai,status={},model=[],error=xss),last_tech_scan=dict(symbols=[None,False,
+                           dict(tech,last_price={},day_change_pct=[],bar_timeframe={},bar_close_at='broken',error=xss)]),
+                         stock_states=dict(AAPL=dict(sec,event_title=xss,source_url='javascript:alert(1)',confidence={},
+                           event_time={},impact_analysis=xss,risks=[None,1,xss],key_checkpoints={'bad':1})),
+                         macro_events=[None,'bad',{},dict(cpi,title=xss,source_url='http://127.0.0.1',
+                           mapped_stocks=[False,{},dict(row,source_url='https://bad.internal/')])],
+                         economic_calendar=[None,{},dict(nfp,title=xss,source_url='https://unverified.example.com',
+                           verified_citation=False),dict(pmi,source_url='https://missing-citation.example.com',
+                           verified_citation=None,actual_value=[],market_expectation={})])
+    longtext='ABCDEFGHIJKLMNOPQRSTUVWX'*35
+    stress['radar']=dict(radar,last_ai_scan=dict(ai,model=longtext),major_risk_alert=dict(alert,detail=longtext),
+                         macro_events=[dict(cpi,summary=longtext,title=longtext,daily_view=longtext,
+                           mapped_stocks=[dict(row,symbol=f'SYN{i:02}',rationale=longtext) for i in range(32)])],
+                         watchlist_symbols=[f'SYN{i:02}' for i in range(40)],
+                         stock_states={f'SYN{i:02}':dict(sec,symbol=f'SYN{i:02}',event_title=longtext,impact_analysis=longtext) for i in range(40)},
+                         economic_calendar=[dict(nfp,title=longtext,market_expectation=longtext),calendar[1]])
+    stress['settings']=dict(stress['settings'],**dict(settings,watchlist_symbols=stress['radar']['watchlist_symbols']))
 
 
 def cases(base,baseline):
@@ -93,7 +160,9 @@ def cases(base,baseline):
                 watchlist=[dict(assets[0],rationale=longtext,pricing_hypothesis=longtext,risks=[longtext])])
     stress['research_analytics']=dict(rich['research_analytics'],source_quality=[dict(source='X'*2000)],
         rejected_followup=[dict(underlying='X'*2000,arms={SHADOW_ARMS[3]:dict(status='X'*2000)})])
-    return dict(rich=rich,broken=broken,legacy=legacy,empty=base,stress=stress)
+    radar_cases(rich, broken, stress, at)
+    legacy.pop('radar',None)
+    return dict(rich=rich,broken=broken,legacy=legacy,empty=dict(base,radar={}),stress=stress)
 
 
 def fixture():

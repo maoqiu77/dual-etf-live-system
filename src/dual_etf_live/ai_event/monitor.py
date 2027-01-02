@@ -29,7 +29,7 @@ from .dedup_filter import cluster_from_dict, rth, validate_event_freshness
 from .models import LatencyMetrics, MacroFilterResult, TradePlan, VerificationBundle
 from .notifier_cards import build_radar_risk_card, build_radar_trend_change_card
 from .radar_engine import (build_radar_prompt, call_radar_web_search, classify_market_session,
-                           detect_alertable_changes, merge_radar_state, should_run_radar_scan)
+                           detect_alertable_changes, merge_radar_state, project_tech_snapshot, should_run_radar_scan)
 from .tech_scanner import scan_watchlist_technicals
 from .sources import AlpacaNewsStreamSource, _SEC_LIMITER
 from .verifier import verify_event
@@ -865,8 +865,7 @@ class RadarMonitor:
             return {'status': 'RATE_LIMITED'}
         prev = self.store.latest_tech_snapshot()
         session, _, _, _ = classify_market_session(now, radar)
-        minutes = (radar.tech_interval_idle_minutes if session == 'OVERNIGHT_OR_HOLIDAY'
-                   else radar.tech_interval_active_minutes)
+        minutes = self._tech_scan_interval(radar, session)
         old_symbols = tuple(row['symbol'] for row in prev.get('symbols', []))
         if (not force and old_symbols == radar.watchlist_symbols and prev.get('session') == session
                 and now < utcstamp(prev['scanned_at']) + timedelta(minutes=minutes)):
@@ -1020,9 +1019,10 @@ class RadarMonitor:
             burst_key = decision.burst_key
             self.store.set_flag('radar_last_burst_key', burst_key)
             meta['burst_key'] = burst_key
-        latest_rows = {row['symbol']: row for row in tech.get('symbols', [])}
-        tech_prompt = dict(tech, symbols=[latest_rows.get(symbol) or {'symbol': symbol, 'stale': True}
-                                         for symbol in radar.watchlist_symbols])
+        tech_prompt = project_tech_snapshot(tech, now, radar)
+        latest_rows = {row['symbol']: row for row in tech_prompt.get('symbols', [])}
+        tech_prompt['symbols'] = [latest_rows.get(symbol) or {'symbol': symbol, 'stale': True}
+                                  for symbol in radar.watchlist_symbols]
         session_info = dict(code=session[0], label=session[1], interval_minutes=session[2],
                             next_checkpoint_et=session[3].isoformat())
         prompt = build_radar_prompt(now, session_info, tech_prompt, previous, upcoming)
@@ -1053,6 +1053,11 @@ class RadarMonitor:
             self.store.set_flag('radar_ai_retry_at', retry_at.isoformat())
             next_scan_at = max(next_scan_at, retry_at)
         return finish(status, error=error)
+
+    @staticmethod
+    def _tech_scan_interval(radar, session):
+        return (radar.tech_interval_idle_minutes if session == 'OVERNIGHT_OR_HOLIDAY'
+                else radar.tech_interval_active_minutes)
 
     @staticmethod
     def _iso(value):

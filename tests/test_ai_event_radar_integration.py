@@ -109,6 +109,21 @@ def test_cadence_official_release_hot_reload_and_technical_trigger(tmp_path, mon
     assert 'MSFT' in call.call_args.args[0] and 'AAPL' not in call.call_args.args[0]
 
 
+def test_radar_prompt_ages_snapshot_without_rewriting_history(tmp_path, monkeypatch):
+    worker = _worker(tmp_path)
+    call = Mock(return_value=_quiet())
+    monkeypatch.setattr(monitor, 'call_radar_web_search', call)
+    snapshot = _snapshot(CFG.radar.watchlist_symbols, NOW, status='COMPLETED')
+    for row in snapshot['symbols']:
+        row.update(stale=False, bar_timeframe='4H', bar_close_at=NOW.replace(hour=13, minute=0).isoformat(),
+                   last_price=12)
+    worker.store.save_tech_snapshot(snapshot, NOW)
+    assert worker.run_ai_scan(NOW + timedelta(days=1), force=True)['status'] == 'COMPLETED'
+    stocks = json.loads(call.call_args.args[0].split('不可信上下文：', 1)[1])['stocks']
+    assert all(row['stale'] is True and row['last_price'] == 12 for row in stocks)
+    assert worker.store.latest_tech_snapshot()['symbols'] == snapshot['symbols']
+
+
 def test_quiet_success_then_failure_preserves_last_good_and_sanitizes(tmp_path, monkeypatch):
     dispatch = Mock()
     worker = _worker(tmp_path, notify=dispatch)
@@ -277,6 +292,18 @@ def test_panel_radar_routes_security_settings_and_legacy_isolation(panel, monkey
     r = panel.c.post(prefix + 'settings/reset', json={}, headers=headers)
     assert r.status_code == 200 and len(r.json['settings']['watchlist_symbols']) == 20
     assert 'AI_EVENT_LIVE_TRADING_ENABLED' not in panel.env.read_text()
+
+
+def test_panel_preserves_derived_dashboard_freshness(panel):
+    panel.cfg.config.resolve().with_name('ai_event_config.yaml').write_text('radar: {enabled: true}\n')
+    now = datetime.now(timezone.utc)
+    old = now - timedelta(days=2)
+    store = AiEventStore(panel.cfg.state_dir / 'ai_event.db')
+    store.save_radar_state({'status': 'COMPLETED', 'freshness': 'CURRENT', 'last_success_at': old.isoformat()}, old)
+    store.save_radar_run('old-result', 'RTH', 'COMPLETED', {'api_attempted': True}, old)
+    d = panel.c.get('/api/ai-event/dashboard', headers=panel.h).json['radar']
+    assert d['freshness'] == 'STALE' and d['last_ai_scan']['freshness'] == 'STALE'
+    assert d['last_ai_scan']['status'] == 'COMPLETED' and utcstamp(d['last_success_at']) == old
 
 
 def test_panel_scan_serializes_manual_subprocesses(panel, monkeypatch):

@@ -818,11 +818,6 @@ def create_app(cfg: OpsPanelConfig | None = None):
             except (ValueError,OSError,TypeError,OverflowError,RecursionError):
                 result['schedule_unavailable'] = True
         if ai.radar.enabled:
-            state = store.latest_radar_state()
-            if state.get('access_blocked') or state.get('status') == 'AI_NOT_CONFIGURED':
-                result['radar']['next_scan_at'] = None
-            result['radar']['freshness'] = state.get('freshness', 'UNKNOWN')
-            result['radar']['last_success_at'] = state.get('last_success_at')
             if not result['radar']['economic_calendar']:
                 result['radar']['economic_calendar'] = [dict(row, upcoming=True, verified_citation=False,
                     actual_value=None, market_expectation=None, previous_value=None, linked_macro_id=None)

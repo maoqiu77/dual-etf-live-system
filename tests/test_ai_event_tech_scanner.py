@@ -42,8 +42,8 @@ def _make_candles(start, end, interval=30, *, sign=1):
 
 
 class _Schwab:
-    def __init__(self, bars30, bars5=None, quotes=None):
-        self.bars30, self.bars5 = bars30, bars5
+    def __init__(self, bars30, bars5=None, quotes=None, daily=None):
+        self.bars30, self.bars5, self.daily = bars30, bars5, daily
         self.quotes = quotes or {}
         self.calls = []
 
@@ -58,6 +58,10 @@ class _Schwab:
     def get_price_history_every_five_minutes(self, symbol, **kwargs):
         self.calls.append(('5m', symbol, kwargs))
         return self.bars5 if isinstance(self.bars5, _Response) else {'candles': self.bars5 or []}
+
+    def get_price_history_every_day(self, symbol, **kwargs):
+        self.calls.append(('1d', symbol, kwargs))
+        return self.daily if isinstance(self.daily, _Response) else {'candles': self.daily or []}
 
 
 class _Response:
@@ -147,6 +151,82 @@ def test_30m_support_failure_falls_back_to_5m():
     assert market.calls[-1][0:2] == ('5m', 'AMD')
     assert market.calls[-1][-1]['start_datetime'] == now.astimezone(UTC) - timedelta(days=12)
     assert market.calls[-1][-1]['need_extended_hours_data'] is True
+
+
+@pytest.mark.parametrize(('now', 'last'), [
+    ('2025-03-10T21:00', '2025-03-10T16:00:00-04:00'),
+    ('2025-03-11T07:15', '2025-03-10T16:00:00-04:00'),
+    ('2025-11-28T15:30', '2025-11-28T13:00:00-05:00'),
+    ('2025-11-29T10:00', '2025-11-28T13:00:00-05:00'),
+    ('2025-12-01T07:15', '2025-11-28T13:00:00-05:00'),
+    ('2025-11-27T12:31', '2025-11-26T16:00:00-05:00'),
+])
+def test_fresh_regular_close_needs_no_extended_prints(now, last):
+    now = _et(now)
+    candles = _make_candles((now - timedelta(days=48)).date(), now.date())
+
+    def keep(row):
+        stamp = datetime.fromtimestamp(row['datetime'] / 1000, UTC).astimezone(TZ_ET)
+        regular_close = 13 if stamp.date().isoformat() == '2025-11-28' else 16
+        return (9 <= stamp.hour < regular_close and (stamp.hour > 9 or stamp.minute >= 30))
+
+    candles = [row for row in candles if keep(row)]
+    market = _Schwab(candles)
+    row, = scan_watchlist_technicals(['VST'], now, schwab_client=market, allow_yfinance_fallback=False)['symbols']
+    assert row['bar_close_at'] == last
+    assert row['trend'] == 'BULL_ALIGNED' and row['bar_timeframe'] == '4H'
+    assert not row['stale'] and row['error'] is None
+    assert [call[0] for call in market.calls] == ['quotes', '30m']
+
+
+def test_sparse_completed_extended_bucket_uses_only_observed_nonfuture_candles():
+    candles = _make_candles('2025-02-03', '2025-03-10')
+    begin = _ms(_et('2025-03-10T16:00'))
+    sparse = [row for row in candles if row['datetime'] < begin]
+    sparse.append(dict(datetime=_ms(_et('2025-03-10T16:30')), open=160, high=160.1, low=159.9, close=160))
+    sparse.append(dict(datetime=_ms(_et('2025-03-10T19:30')), open=900, high=900.1, low=899.9, close=900))
+    before, = scan_watchlist_technicals(['VST'], _et('2025-03-10T19:45'), schwab_client=_Schwab(sparse),
+                                       allow_yfinance_fallback=False)['symbols']
+    after, = scan_watchlist_technicals(['VST'], _et('2025-03-10T20:00'), schwab_client=_Schwab(sparse),
+                                      allow_yfinance_fallback=False)['symbols']
+    assert before['bar_close_at'] == '2025-03-10T16:00:00-04:00' and before['last_price'] == 160
+    assert after['bar_close_at'] == '2025-03-10T20:00:00-04:00' and after['last_price'] == 900
+    assert after['ema_fast'] > before['ema_fast'] and not after['stale']
+
+
+def test_extended_prints_never_hide_missing_regular_coverage():
+    now = _et('2025-03-10T20:31')
+    candles = _make_candles('2025-02-03', '2025-03-10')
+    partial = [row for row in candles if row['datetime'] != _ms(_et('2025-03-10T14:30'))]
+    row, = scan_watchlist_technicals(['VST'], now, schwab_client=_Schwab(partial),
+                                    allow_yfinance_fallback=False)['symbols']
+    assert row['bar_close_at'] == '2025-03-10T20:00:00-04:00'
+    assert row['stale'] and row['error'] == 'STALE_BARS' and row['trend'] == 'UNAVAILABLE'
+
+
+def _schwab_daily_candles(start, end):
+    result = []
+    for i, day in enumerate(NYSE.schedule(start, end).index):
+        close = 100.0 + i * .25
+        result.append(dict(datetime=_ms(day.tz_localize(UTC)), open=close, high=close + .1,
+                           low=close - .1, close=close))
+    return result
+
+
+def test_schwab_daily_180d_precedes_yahoo_and_excludes_open_daily_bar():
+    now = _et('2025-01-06T12:31')
+    daily = _schwab_daily_candles('2024-07-10', '2025-01-06')
+    daily[-1].update(open=900, high=910, low=890, close=900)
+    market = _Schwab([], daily=daily)
+    fetched = []
+    row, = scan_watchlist_technicals(['VST'], now, schwab_client=market,
+                                    yf_fetcher=lambda *_a, **_k: fetched.append('unexpected'))['symbols']
+    assert [call[0] for call in market.calls] == ['quotes', '30m', '5m', '1d'] and not fetched
+    assert market.calls[-1][-1] == dict(start_datetime=now.astimezone(UTC) - timedelta(days=180),
+                                        end_datetime=now.astimezone(UTC), need_extended_hours_data=False)
+    assert row['bar_timeframe'] == '1D' and row['data_source'] == 'schwab'
+    assert row['bar_close_at'] == '2025-01-03T16:00:00-05:00' and row['last_price'] < 150
+    assert row['trend'] == 'BULL_ALIGNED' and not row['stale']
 
 
 def _yf_frame(start, end, *, interval):
@@ -288,6 +368,45 @@ def test_yahoo_block_not_masked_by_partial_data_or_prior_valid_symbol():
     assert result['trend_changes'] == EMPTY_CHANGES
 
 
+def test_optional_yahoo_429_keeps_schwab_data_and_never_retries():
+    now = _et('2025-03-10T12:31')
+    candles = _make_candles('2025-02-03', '2025-03-10')
+    calls = []
+
+    class MixedSchwab(_Schwab):
+        def get_price_history_every_thirty_minutes(self, symbol, **kwargs):
+            calls.append(('schwab', symbol, '30m'))
+            return {'candles': candles if symbol == 'AMD' else []}
+
+        def get_price_history_every_five_minutes(self, symbol, **kwargs):
+            calls.append(('schwab', symbol, '5m'))
+            return {'candles': []}
+
+        def get_price_history_every_day(self, symbol, **kwargs):
+            calls.append(('schwab', symbol, '1d'))
+            return {'candles': []}
+
+    def fetch(symbol, **kwargs):
+        calls.append(('yfinance', symbol, kwargs['interval']))
+        cause = RuntimeError('hidden provider body')
+        cause.response = _Response(429, headers={'Retry-After': 'Mon, 10 Mar 2025 16:48:00 GMT'})
+        raise cause
+
+    result = scan_watchlist_technicals(['TSLA', 'AMD', 'NVDA'], now, schwab_client=MixedSchwab([]),
+                                      yf_fetcher=fetch,
+                                      prev_snapshot={'symbols': [dict(symbol='AMD', trend='BEAR_ALIGNED')]})
+    assert calls == [('schwab', 'TSLA', '30m'), ('schwab', 'TSLA', '5m'), ('schwab', 'TSLA', '1d'),
+                     ('schwab', 'AMD', '30m'), ('schwab', 'NVDA', '30m'), ('schwab', 'NVDA', '5m'),
+                     ('schwab', 'NVDA', '1d'), ('yfinance', 'TSLA', '60m')]
+    assert result['access_block'] is None
+    assert result['optional_access_block'] == dict(source='yfinance', reason='RATE_LIMITED', status_code=429,
+                                                   retry_after_at='2025-03-10T16:48:00+00:00')
+    failed, healthy, skipped = result['symbols']
+    assert healthy['trend'] == 'BULL_ALIGNED' and healthy['data_source'] == 'schwab' and not healthy['stale']
+    assert failed['error'] == skipped['error'] == 'OPTIONAL_SOURCE_BLOCKED'
+    assert result['trend_changes'] == dict(added_bull=['AMD'], added_bear=[], exited_bull=[], exited_bear=['AMD'])
+
+
 @pytest.mark.parametrize('transport_raises', [False, True])
 def test_yfinance_sdk_cannot_retry_or_hide_transport_denial(monkeypatch, transport_raises):
     import curl_cffi.requests
@@ -362,4 +481,5 @@ def test_config_bounds_normalization_and_persistence(tmp_path):
     assert load_ai_event_config(base, state_dir=state_dir) == cfg
     actual = load_ai_event_config()
     assert actual.radar.enabled and actual.radar.watchlist_symbols == DEFAULT_RADAR_SYMBOLS
+    assert not actual.radar.allow_yfinance_fallback and RadarConfig().allow_yfinance_fallback
     assert (actual.web_search.timeout_seconds, actual.web_search.calls_per_hour, actual.web_search.calls_per_day) == (120, 12, 96)

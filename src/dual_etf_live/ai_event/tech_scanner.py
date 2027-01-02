@@ -56,7 +56,7 @@ def _now_et(now):
 
 @lru_cache(maxsize=12)
 def _market_days(year):
-    schedule = NYSE.schedule(f'{year-1}-09-01', f'{year+1}-02-01', start='pre', end='post')
+    schedule = NYSE.schedule(f'{year-1}-06-01', f'{year+1}-02-01', start='pre', end='post')
     return {day.date(): tuple(row[k].to_pydatetime().astimezone(TZ_ET)
                               for k in ('market_open', 'market_close', 'post'))
             for day, row in schedule.iterrows()}
@@ -323,14 +323,21 @@ def _intraday_bar(stamp, prices, step, days, *, yahoo=False):
     return _bar(stamp, end, prices)
 
 
-def _schwab_bars(raw, step, days):
+def _schwab_bars(raw, step, days, *, daily=False):
     result = []
     candles = raw.get('candles', [])
     if isinstance(candles, list):
         for row in candles:
             stamp = _ms_time(row.get('datetime')) if isinstance(row, Mapping) else None
             if stamp is not None:
-                candle = _intraday_bar(stamp, (row.get(k) for k in ('open', 'high', 'low', 'close')), step, days)
+                prices = (row.get(k) for k in ('open', 'high', 'low', 'close'))
+                if daily:
+                    # Schwab's daily-history candle timestamp labels the UTC
+                    # calendar date; apply actual NYSE execution hours to it.
+                    hours = days.get(stamp.astimezone(UTC).date())
+                    candle = _bar(*hours[:2], prices) if hours else None
+                else:
+                    candle = _intraday_bar(stamp, prices, step, days)
                 if candle:
                     result.append(candle)
     return result
@@ -378,30 +385,43 @@ def _four_hour_bars(bars, now, days, *, yahoo=False):
     groups = defaultdict(list)
     for row in bars:
         start = _bucket(row.start)
-        if row.end <= start + FOUR_HOURS <= now:
-            groups[start].append(row)
-    result = []
-    for start, rows in sorted(groups.items()):
+        _, market_close, _ = days[row.start.date()]
         end = start + FOUR_HOURS
-        opened, closed = _trade_window(start, days)
-        covered_until, required_end = max(start, opened), min(end, closed)
-        if yahoo:
-            market_open, market_close, _ = days[start.date()]
-            # Yahoo's regular candles begin on the half hour. At 12 ET
-            # the candle spanning 11:30–12:30 belongs to neither bucket:
-            # assigning it to either side mixes prices across the boundary.
-            # Accept only the observed, complete candle intervals on each side.
-            if market_open < covered_until < market_close and market_open.minute:
-                covered_until += timedelta(minutes=market_open.minute)
-            if market_open < required_end < market_close and market_open.minute:
-                required_end -= timedelta(minutes=60 - market_open.minute)
-        for row in rows:
-            if row.start > covered_until:
-                break
-            covered_until = max(covered_until, row.end)
-        if covered_until >= required_end:
-            result.append(_Bar(start, end, rows[0].opened, max(r.high for r in rows),
-                               min(r.low for r in rows), rows[-1].close))
+        # A shortened RTH ends its final regular bucket at the actual close;
+        # early post-market prints belong to a separate, optional fragment.
+        if start < market_close < end:
+            if row.start >= market_close:
+                start = market_close
+            else:
+                end = market_close
+        if row.end <= end <= now:
+            groups[start, end].append(row)
+    result = []
+    for (start, end), rows in sorted(groups.items()):
+        market_open, market_close, _ = days[start.date()]
+        required_start, required_end = max(start, market_open), min(end, market_close)
+        if required_start < required_end:
+            if yahoo and market_open.minute:
+                # A 60-minute candle anchored to the half-hour and straddling
+                # a wall boundary cannot be split or assigned to either side.
+                # Require complete coverage of the observable regular periods.
+                if market_open < required_start < market_close:
+                    required_start += timedelta(minutes=market_open.minute)
+                if market_open < required_end < market_close:
+                    required_end -= timedelta(minutes=60 - market_open.minute)
+            covered_until = required_start
+            for row in rows:
+                if row.end <= required_start:
+                    continue
+                if row.start > covered_until:
+                    break
+                covered_until = max(covered_until, row.end)
+            if covered_until < required_end:
+                continue
+        # Pre-/post-market has no mandatory print interval; where the wall
+        # bucket has finished, only observed prices contribute to its OHLC.
+        result.append(_Bar(start, end, rows[0].opened, max(r.high for r in rows),
+                           min(r.low for r in rows), rows[-1].close))
     return result
 
 
@@ -409,14 +429,12 @@ def _expected_close(now, days, daily):
     dates = list(days)
     index = bisect_left(dates, now.date())
     for day in reversed(dates[:index + (now.date() in days)]):
-        if daily:
-            close = days[day][1]
-            if close <= now:
-                return close
-        else:
-            ends = (_et(day, hour) for hour in (20, 16, 12, 8))
-            if (close := next((v for v in ends if v <= now and v - FOUR_HOURS < days[day][2]), None)):
-                return close
+        close = days[day][1]
+        if close <= now:
+            return close
+        noon = _et(day, 12)
+        if not daily and days[day][0] < noon <= now:
+            return noon
     raise ValueError('no previous market session in calendar')
 
 
@@ -489,17 +507,14 @@ def _quote(entry, now, session):
     return px, _number(pct)
 
 
-def _bar_day_pct(source_bars, price, anchor_day, days, *, daily):
-    if daily:
-        prev = next((b.close for b in reversed(source_bars) if b.start.date() < anchor_day), None)
-    else:
-        if anchor_day not in days:
-            return None
-        # For premarket, compare against the last regular-session close, not
-        # the prior evening's final extended quote.
-        previous_session = next(d for d in reversed(days) if d < anchor_day)
-        close_at = days[previous_session][1]
-        prev = next((b.close for b in reversed(source_bars) if b.end == close_at), None)
+def _bar_day_pct(source_bars, price, anchor_day, days):
+    if anchor_day not in days:
+        return None
+    # Compare against actual prior regular close, not a stale session or an
+    # after-hours print. Daily and intraday bars share the same anchor.
+    previous_session = next((d for d in reversed(days) if d < anchor_day), None)
+    close_at = days[previous_session][1] if previous_session else None
+    prev = next((b.close for b in reversed(source_bars) if b.end == close_at), None)
     return _number(100 * (price / prev - 1)) if prev else None
 
 
@@ -521,14 +536,17 @@ def _analyze(symbol, source, raw, now, days, quote, *, daily=False):
     if price is None:
         price = source_bars[-1].close
     if day_pct is None:
-        day_pct = _bar_day_pct(source_bars, price, anchor_day, days, daily=daily)
+        day_pct = _bar_day_pct(source_bars, price, anchor_day, days)
     row = _empty_row(symbol, (price, day_pct))
     row.update(data_source=source, bar_timeframe='1D' if daily else '4H')
     if not completed:
         row.update(error='INCOMPLETE_BARS')
         return row
     close_at = completed[-1].end
-    stale = close_at < _expected_close(now, days, daily)
+    # Optional extended candles can never hide a missing mandatory regular
+    # bucket. E.g. a sparse 16–20 bucket cannot make a missing 12–16 fresh.
+    required_close = _expected_close(now, days, daily)
+    stale = not any(bar.end == required_close for bar in completed)
     row.update(bar_close_at=close_at.isoformat(), stale=stale)
     spans = _spans(len(completed))
     if spans is None:
@@ -598,6 +616,8 @@ def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot
 
     A top-level ``access_block`` means the attempt halted and must not be treated
     as a complete scan, even when some rows retain data from earlier requests.
+    ``optional_access_block`` isolates an opt-in Yahoo denial from independent
+    Schwab observations; callers must stop scheduling that source as indicated.
     """
     symbols = normalize_radar_symbols(symbols)
     now = _now_et(now)
@@ -620,46 +640,70 @@ def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot
             quotes = _payload(schwab_client.get_quotes(list(symbols)))
         except Exception as exc:
             access_block = outcome(exc, 'schwab')
-    fetch = yf_fetcher or _default_yf_fetcher
-    rows = []
+    candidates_by_symbol = {}
     for symbol in symbols:
         quote = _quote(quotes.get(symbol), now, session)
-        candidates = [_empty_row(symbol, quote)]
-        if schwab_client is not None and access_block is None:
-            for method, mins, n_days in (('thirty', 30, 30), ('five', 5, 12)):
-                try:
-                    load = getattr(schwab_client, f'get_price_history_every_{method}_minutes')
-                    payload = _payload(load(symbol, start_datetime=now_utc - n_days * DAY,
-                                            end_datetime=now_utc, need_extended_hours_data=True))
-                    raw = _schwab_bars(payload, timedelta(minutes=mins), days)
-                    row = _analyze(symbol, 'schwab', raw, now, days, quote)
-                    candidates.append(row)
-                    if row['trend'] != 'UNAVAILABLE':
-                        break
-                except Exception as exc:
-                    if (access_block := outcome(exc, 'schwab')) is not None:
-                        break
-        if (allow_yfinance_fallback and access_block is None
-                and not any(r['trend'] != 'UNAVAILABLE' for r in candidates)):
-            for interval, n_days, prepost in (('60m', 60, True), ('1d', 90, False)):
-                try:
-                    daily = interval == '1d'
-                    # Offset the 60-day limit by one minute for network latency.
-                    start = now_utc - n_days * DAY + timedelta(minutes=1)
-                    frame = fetch(symbol, interval=interval, start=start, end=now_utc, prepost=prepost)
-                    row = _analyze(symbol, 'yfinance', _yahoo_bars(frame, daily, days), now, days, quote, daily=daily)
-                    candidates.append(row)
-                    if row['trend'] != 'UNAVAILABLE':
-                        break
-                except Exception as exc:
-                    if (access_block := outcome(exc, 'yfinance')) is not None:
-                        break
+        candidates = candidates_by_symbol[symbol] = [_empty_row(symbol, quote)]
+        if schwab_client is None or access_block is not None:
+            continue
+        for method, mins, n_days in (('every_thirty_minutes', 30, 30), ('every_five_minutes', 5, 12),
+                                     ('every_day', None, 180)):
+            try:
+                daily = mins is None
+                load = getattr(schwab_client, f'get_price_history_{method}')
+                payload = _payload(load(symbol, start_datetime=now_utc - n_days * DAY,
+                                        end_datetime=now_utc, need_extended_hours_data=not daily))
+                raw = _schwab_bars(payload, None if daily else timedelta(minutes=mins), days, daily=daily)
+                row = _analyze(symbol, 'schwab', raw, now, days, quote, daily=daily)
+                candidates.append(row)
+                if row['trend'] != 'UNAVAILABLE':
+                    break
+            except Exception as exc:
+                if (access_block := outcome(exc, 'schwab')) is not None:
+                    break
+
+    # Finish primary Schwab work before making any optional data request.
+    # A Yahoo throttle must neither pause authorized Schwab work nor cause
+    # calls to Schwab in response to a blocked Yahoo request.
+    fetch = yf_fetcher or _default_yf_fetcher
+    optional_access_block = None
+    for symbol, candidates in candidates_by_symbol.items():
+        if not allow_yfinance_fallback or access_block is not None or optional_access_block is not None:
+            break
+        if any(row['trend'] != 'UNAVAILABLE' for row in candidates):
+            continue
+        quote = candidates[0]['last_price'], candidates[0]['day_change_pct']
+        for interval, n_days, prepost in (('60m', 60, True), ('1d', 90, False)):
+            try:
+                daily = interval == '1d'
+                # Offset the 60-day limit by one minute for network latency.
+                start = now_utc - n_days * DAY + timedelta(minutes=1)
+                frame = fetch(symbol, interval=interval, start=start, end=now_utc, prepost=prepost)
+                row = _analyze(symbol, 'yfinance', _yahoo_bars(frame, daily, days), now, days, quote, daily=daily)
+                candidates.append(row)
+                if row['trend'] != 'UNAVAILABLE':
+                    break
+            except Exception as exc:
+                if (blocked := outcome(exc, 'yfinance')) is not None:
+                    if schwab_client is None:
+                        access_block = blocked
+                    else:
+                        optional_access_block = blocked
+                    break
+
+    rows = []
+    for candidates in candidates_by_symbol.values():
         row = _best_row(candidates)
-        if access_block is not None:
+        # Preserve valid independent observations, but do not let optional
+        # Yahoo-derived signals rest on a scan that Yahoo blocked partway.
+        if access_block is not None and row['trend'] == 'UNAVAILABLE':
             row.update(error='ACCESS_BLOCKED', stale=True, trend='UNAVAILABLE',
+                       setup='UNAVAILABLE', setup_label='数据不可用')
+        elif optional_access_block is not None and (row['trend'] == 'UNAVAILABLE' or row['data_source'] == 'yfinance'):
+            row.update(error='OPTIONAL_SOURCE_BLOCKED', stale=True, trend='UNAVAILABLE',
                        setup='UNAVAILABLE', setup_label='数据不可用')
         rows.append(row)
     snapshot = dict(scanned_at=now_utc.isoformat(), session=session, next_checkpoint_et=checkpoint.isoformat(),
-                    symbols=rows, access_block=access_block)
+                    symbols=rows, access_block=access_block, optional_access_block=optional_access_block)
     snapshot['trend_changes'] = diff_trend_changes(prev_snapshot, snapshot)
     return snapshot

@@ -73,6 +73,6 @@ radar:
   overnight_interval_minutes: 90
   release_burst_delay_minutes: 2
   min_trigger_cooldown_minutes: 5
-  allow_yfinance_fallback: true
+  allow_yfinance_fallback: false
   notify_major_risk: true
   notify_trend_changes: true

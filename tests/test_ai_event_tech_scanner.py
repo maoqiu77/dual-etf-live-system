@@ -1,11 +1,13 @@
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
 import yaml
 
+from dual_etf_live.ai_event import tech_scanner
 from dual_etf_live.ai_event.config import (
     DEFAULT_RADAR_SYMBOLS, RadarConfig, load_ai_event_config, public_settings, save_ai_event_settings,
 )
@@ -59,8 +61,9 @@ class _Schwab:
 
 
 class _Response:
-    def __init__(self, status_code, text=''):
+    def __init__(self, status_code, text='', *, headers=None):
         self.status_code, self.text = status_code, text
+        self.headers = headers or {}
 
     def json(self):
         return {'candles': []}
@@ -104,6 +107,7 @@ def test_schwab_batch_quotes_completed_bars_and_dst():
     assert snapshot['session'] == 'RTH'
     assert snapshot['next_checkpoint_et'] == '2025-03-10T12:15:00-04:00'
     assert snapshot['trend_changes'] == EMPTY_CHANGES
+    assert snapshot['access_block'] is None
     nvda, amd = snapshot['symbols']
     assert nvda['last_price'] == 109 and nvda['day_change_pct'] == pytest.approx(9)
     assert amd['last_price'] < 200 and amd['day_change_pct'] is not None
@@ -202,6 +206,8 @@ def test_no_alternate_frequency_or_provider_after_access_block(response):
                                       yf_fetcher=lambda *_a, **_k: fetched.append('unexpected'))
     assert [c[0] for c in market.calls] == ['quotes', '30m'] and not fetched
     assert all(row['error'] == 'ACCESS_BLOCKED' for row in result['symbols'])
+    assert result['access_block']['source'] == 'schwab'
+    assert result['access_block']['status_code'] == response.status_code
 
 
 def test_yahoo_challenge_prevents_daily_fallback_and_remaining_symbols():
@@ -214,6 +220,109 @@ def test_yahoo_challenge_prevents_daily_fallback_and_remaining_symbols():
     result = scan_watchlist_technicals(['NVDA', 'TSLA'], _et('2025-03-10T12:31'), yf_fetcher=fetch)
     assert calls == [('NVDA', '60m')]
     assert all(row['error'] == 'ACCESS_BLOCKED' for row in result['symbols'])
+
+
+@pytest.mark.parametrize(('header', 'deadline'), [
+    ('120', '2025-03-10T16:33:07+00:00'),
+    ('Mon, 10 Mar 2025 16:48:00 GMT', '2025-03-10T16:48:00+00:00'),
+    ('sensitive-not-a-deadline', None),
+])
+def test_schwab_rate_limit_reports_only_sanitized_metadata_and_stops(monkeypatch, header, deadline):
+    ticks = iter((100.0, 107.0))
+    monkeypatch.setattr(tech_scanner, 'monotonic', lambda: next(ticks))
+    response = _Response(429, 'hidden body', headers={'rEtRy-AfTeR': header, 'Authorization': 'sensitive'})
+    market = _Schwab(response)
+    fetched = []
+    result = scan_watchlist_technicals(['AMD', 'NVDA'], _et('2025-03-10T12:31'), schwab_client=market,
+                                      yf_fetcher=lambda *_a, **_k: fetched.append('unexpected'))
+    assert result['access_block'] == dict(source='schwab', reason='RATE_LIMITED', status_code=429,
+                                          retry_after_at=deadline)
+    assert [c[0] for c in market.calls] == ['quotes', '30m'] and not fetched
+    assert 'sensitive' not in json.dumps(result) and 'hidden body' not in json.dumps(result)
+
+
+def test_challenge_with_rate_limit_status_never_suggests_scheduled_retry():
+    response = _Response(429, headers={'CF-Mitigated': 'challenge', 'Retry-After': '60'})
+    market = _Schwab(response)
+    result = scan_watchlist_technicals(['AMD'], _et('2025-03-10T12:31'), schwab_client=market,
+                                      allow_yfinance_fallback=False)
+    assert result['access_block'] == dict(source='schwab', reason='CHALLENGE', status_code=429,
+                                          retry_after_at=None)
+
+
+def test_predecoded_denial_stops_before_history_or_other_provider():
+    market = _Schwab([], quotes={'errors': [{'code': 403, 'message': 'Access denied'}]})
+    fetched = []
+    result = scan_watchlist_technicals(['AMD'], _et('2025-03-10T12:31'), schwab_client=market,
+                                      yf_fetcher=lambda *_a, **_k: fetched.append('unexpected'))
+    assert result['access_block'] == dict(source='schwab', reason='ACCESS_BLOCKED', status_code=403,
+                                          retry_after_at=None)
+    assert market.calls == [('quotes', ['AMD'])] and not fetched
+
+
+def test_yahoo_block_not_masked_by_partial_data_or_prior_valid_symbol():
+    now = _et('2025-03-10T12:15')
+    full = _yf_frame('2025-01-15', '2025-03-10', interval='60m')
+    stale = full[full.index < _et('2025-03-10T08:00')]
+    calls = []
+
+    def fetch(symbol, **kwargs):
+        calls.append((symbol, kwargs['interval']))
+        if symbol == 'AMD':
+            return full
+        if kwargs['interval'] == '60m':
+            return stale
+        cause = RuntimeError('hidden provider body')
+        cause.response = _Response(429, headers={'Retry-After': 'Mon, 10 Mar 2025 16:48:00 GMT'})
+        raise ValueError('history adapter failed') from cause
+
+    result = scan_watchlist_technicals(['AMD', 'TSLA', 'NVDA'], now, yf_fetcher=fetch,
+                                      prev_snapshot={'symbols': [dict(symbol='AMD', trend='BEAR_ALIGNED')]})
+    assert calls == [('AMD', '60m'), ('TSLA', '60m'), ('TSLA', '1d')]
+    assert result['access_block'] == dict(source='yfinance', reason='RATE_LIMITED', status_code=429,
+                                          retry_after_at='2025-03-10T16:48:00+00:00')
+    good, retained, skipped = result['symbols']
+    assert good['trend'] == 'BULL_ALIGNED'
+    assert retained['ema_fast'] is not None and retained['error'] == 'ACCESS_BLOCKED' and retained['stale']
+    assert skipped['error'] == 'ACCESS_BLOCKED' and skipped['last_price'] is None
+    assert result['trend_changes'] == EMPTY_CHANGES
+
+
+@pytest.mark.parametrize('transport_raises', [False, True])
+def test_yfinance_sdk_cannot_retry_or_hide_transport_denial(monkeypatch, transport_raises):
+    import curl_cffi.requests
+    import yfinance
+
+    called = []
+
+    def request(self, method, url, **kwargs):
+        called.append((method, url, kwargs['allow_redirects']))
+        response = _Response(403, 'hidden provider credentials')
+        if transport_raises:
+            exc = RuntimeError('hidden transport credentials')
+            exc.response = response
+            raise exc
+        return response
+
+    def ticker(_symbol, *, session):
+        def history(**kwargs):
+            # Simulate the SDK translating a transport block to empty data,
+            # including an attempt to retry with another method.
+            for endpoint in ('initial', 'alternate'):
+                try:
+                    session.request('GET', endpoint, allow_redirects=True)
+                except RuntimeError:
+                    pass
+            return pd.DataFrame()
+        return SimpleNamespace(history=history)
+
+    monkeypatch.setattr(curl_cffi.requests.Session, 'request', request)
+    monkeypatch.setattr(yfinance, 'Ticker', ticker)
+    result = scan_watchlist_technicals(['AMD', 'NVDA'], _et('2025-03-10T12:31'))
+    assert called == [('GET', 'initial', False)]
+    assert result['access_block'] == dict(source='yfinance', reason='ACCESS_BLOCKED', status_code=403,
+                                          retry_after_at=None)
+    assert 'credentials' not in json.dumps(result)
 
 
 def test_only_confirmed_same_timeframe_transitions():

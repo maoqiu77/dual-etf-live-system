@@ -6,9 +6,11 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 import math
 import re
+from time import monotonic
 
 import pandas as pd
 
@@ -26,16 +28,20 @@ _SESSIONS = (
     ('AFTER_HOURS', '盘后', 'afterhours_interval_minutes'),
     ('OVERNIGHT_OR_HOLIDAY', '夜间或休市', 'overnight_interval_minutes'),
 )
-_YF_ACCESS_DENIED = ContextVar('radar_yf_access_denied', default=False)
+_YF_ACCESS_DENIED = ContextVar('radar_yf_access_denied', default=None)
 _ACCESS_STATUS = frozenset((401, 403, 407, 423, 429, 451, 511))
-_ACCESS_TEXT = re.compile(
-    r'captcha|turnstile|verify (?:that )?you are human|challenge-platform|proof.of.work|'
-    r'cf-chl-|human verification|access denied|forbidden|unauthorized|'
-    r'permission denied|too many requests|rate[ -]?limit|proxy(?:error| (?:authentication|blocked))|'
-    r'invalid[ _-]?(?:token|credential)|token[ _-]?(?:expired|invalid)|'
-    r'authentication (?:failed|required)|login required|'
-    r'\b(?:http(?: error| status)?|status(?: code)?)[: =]+(?:401|403|407|423|429|451|511)\b', re.I,
+_CHALLENGE_TEXT = re.compile(
+    r'captcha|turnstile|verify (?:that )?you are (?:a )?human|challenge-platform|proof.of.work|'
+    r'cf-chl-|human verification|bot (?:check|detected)|checking your browser|'
+    r'enable javascript and cookies to continue', re.I,
 )
+_RATE_TEXT = re.compile(r'too many requests|rate[ _-]?limit', re.I)
+_ACCESS_TEXT = re.compile(
+    r'access denied|forbidden|unauthorized|permission denied|'
+    r'proxy(?:error| (?:authentication|blocked))|invalid[ _-]?(?:token|credential)|'
+    r'token[ _-]?(?:expired|invalid)|authentication (?:failed|required)|login required', re.I,
+)
+_STATUS_TEXT = re.compile(r'\b(?:http(?: error| status)?|status(?: code)?)[: =]+(\d{3})\b', re.I)
 
 
 def _et(day, hour, minute=0):
@@ -98,31 +104,129 @@ class _Bar:
 
 
 class _Blocked(RuntimeError):
-    """Do not retry or switch endpoints/providers after access is denied."""
+    """Stop the scan on provider denial; retain only safe control metadata."""
+
+    def __init__(self, reason, status=None, retry_after=None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+        self.retry_after = retry_after
+
+    def outcome(self, source, received_at):
+        retry = self.retry_after if self.reason == 'RATE_LIMITED' else None
+        if isinstance(retry, int):
+            try:
+                retry = received_at + timedelta(seconds=retry)
+            except OverflowError:
+                retry = datetime.max.replace(tzinfo=UTC)
+        return dict(source=source, reason=self.reason, status_code=self.status,
+                    retry_after_at=retry.isoformat() if retry is not None else None)
 
 
 class _Unavailable(RuntimeError):
     pass
 
 
-def _blocked(exc):
-    status = getattr(getattr(exc, 'response', None), 'status_code', None)
-    return isinstance(exc, _Blocked) or status in _ACCESS_STATUS or bool(_ACCESS_TEXT.search(str(exc)))
+def _header(response, name):
+    headers = getattr(response, 'headers', None)
+    if isinstance(headers, Mapping):
+        return next((v for k, v in headers.items() if isinstance(k, str) and k.casefold() == name), None)
+    return None
+
+
+def _retry_after(response):
+    value = _header(response, 'retry-after')
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    if re.fullmatch(r'[0-9]+', value):
+        digits = value.lstrip('0')
+        # Preserve arbitrarily long server lockouts without integer overflow.
+        return int(digits or '0') if len(digits) <= 18 else datetime.max.replace(tzinfo=UTC)
+    try:
+        stamp = parsedate_to_datetime(value) if len(value) <= 100 else None
+        return stamp.astimezone(UTC) if stamp is not None and stamp.utcoffset() is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _access_error(status=None, text='', *, response=None):
+    text = text[:32_768] if isinstance(text, str) else ''
+    status = status if type(status) is int and 100 <= status <= 599 else None
+    if status is None and (match := _STATUS_TEXT.search(text)):
+        status = int(match.group(1))
+    cf = _header(response, 'cf-mitigated')
+    if (isinstance(cf, str) and cf.strip().casefold() == 'challenge') or _CHALLENGE_TEXT.search(text):
+        return _Blocked('CHALLENGE', status)
+    if status == 429:
+        return _Blocked('RATE_LIMITED', status, _retry_after(response))
+    if status in _ACCESS_STATUS or (status is not None and 300 <= status < 400) or _ACCESS_TEXT.search(text):
+        return _Blocked('ACCESS_BLOCKED', status)
+    if _RATE_TEXT.search(text):
+        return _Blocked('RATE_LIMITED', status, _retry_after(response))
+    return None
+
+
+def _response_block(response):
+    return _access_error(getattr(response, 'status_code', None), getattr(response, 'text', ''), response=response)
+
+
+def _exception_block(exc):
+    if isinstance(exc, _Blocked):
+        return exc
+    seen = set()
+    strongest = None
+    priority = {'RATE_LIMITED': 0, 'ACCESS_BLOCKED': 1, 'CHALLENGE': 2}
+    while exc is not None and id(exc) not in seen and len(seen) < 8:
+        seen.add(id(exc))
+        response = getattr(exc, 'response', None)
+        blocked = exc if isinstance(exc, _Blocked) else _response_block(response)
+        if blocked is None:
+            blocked = _access_error(getattr(exc, 'status_code', None), f'{type(exc).__name__}: {exc}')
+        if blocked is not None:
+            score = lambda b: (priority[b.reason], b.retry_after is not None, b.status is not None)
+            if strongest is None or score(blocked) > score(strongest):
+                strongest = blocked
+        exc = exc.__cause__ or exc.__context__
+    return strongest
+
+
+def _error_parts(value, depth=0):
+    # Limit inspection to error values; valid symbol prices and full candle
+    # arrays must not be searched for strings resembling response statuses.
+    if isinstance(value, str):
+        return value[:1_024]
+    if depth >= 3:
+        return ''
+    if isinstance(value, Mapping):
+        parts = []
+        for k, v in list(value.items())[:12]:
+            key = str(k)[:100]
+            if key.casefold() in ('httpstatus', 'status', 'statuscode', 'status_code', 'code') and type(v) is int:
+                parts.append(f'HTTP {v}')
+            else:
+                parts.append(f'{key}: {_error_parts(v, depth + 1)}')
+        return ' '.join(parts)
+    if isinstance(value, list):
+        return ' '.join(_error_parts(v, depth + 1) for v in value[:12])
+    return ''
 
 
 def _payload(response):
     if isinstance(response, Mapping):  # Allows a pre-decoded injected client.
-        return response
-    status = getattr(response, 'status_code', None)
-    if status in _ACCESS_STATUS or (status is not None and 300 <= status < 400):
-        raise _Blocked()
-    if _ACCESS_TEXT.search(str(getattr(response, 'text', ''))[:8192]):
-        raise _Blocked()
-    if status != 200:
-        raise _Unavailable()
-    decoded = response.json()
+        decoded = response
+    else:
+        if (blocked := _response_block(response)) is not None:
+            raise blocked
+        if getattr(response, 'status_code', None) != 200:
+            raise _Unavailable()
+        decoded = response.json()
     if not isinstance(decoded, Mapping):
         raise _Unavailable()
+    details = ' '.join(_error_parts({key: decoded[key]}) for key in ('error', 'errors', 'message', 'status')
+                       if key in decoded)
+    if (blocked := _access_error(text=details, response=response)) is not None:
+        raise blocked
     return decoded
 
 
@@ -134,16 +238,20 @@ def _yf_session():
 
     class StopOnDenied(Session):
         def request(self, method, url, *args, **options):
-            if _YF_ACCESS_DENIED.get():
-                raise _Blocked()
+            if (blocked := _YF_ACCESS_DENIED.get()) is not None:
+                raise blocked
             options['allow_redirects'] = False
             options['timeout'] = min(options.get('timeout') or 4, 4)
-            response = super().request(method, url, *args, **options)
-            if (response.status_code in _ACCESS_STATUS or 300 <= response.status_code < 400
-                    or _ACCESS_TEXT.search(response.text[:8192])):
-                _YF_ACCESS_DENIED.set(True)
-                raise _Blocked()
-            return response
+            try:
+                response = super().request(method, url, *args, **options)
+                if (blocked := _response_block(response)) is not None:
+                    raise blocked
+                return response
+            except Exception as exc:
+                if (blocked := _exception_block(exc)) is not None:
+                    _YF_ACCESS_DENIED.set(blocked)
+                    raise blocked from None
+                raise
 
     # Keep the guard open: yfinance shares its HTTP session at module level.
     return StopOnDenied()
@@ -152,7 +260,7 @@ def _yf_session():
 def _default_yf_fetcher(symbol, **kwargs):
     import yfinance as yf
 
-    marker = _YF_ACCESS_DENIED.set(False)
+    marker = _YF_ACCESS_DENIED.set(None)
     try:
         return yf.Ticker(symbol.replace('.', '-'), session=_yf_session()).history(
             **kwargs, auto_adjust=False, actions=False, timeout=4, raise_errors=True,
@@ -161,8 +269,8 @@ def _default_yf_fetcher(symbol, **kwargs):
         # The SDK may translate an HTTP error during lookup into missing data.
         denied = _YF_ACCESS_DENIED.get()
         _YF_ACCESS_DENIED.reset(marker)
-        if denied:
-            raise _Blocked() from None
+        if denied is not None:
+            raise denied from None
 
 
 def _number(value, *, positive=False):
@@ -451,6 +559,8 @@ def _snapshot_rows(snapshot):
 def diff_trend_changes(prev_snapshot, current_snapshot):
     """Compare confirmed 4H observations; stale/empty rows never emit exits."""
     changes = {key: [] for key in TRANSITIONS}
+    if any(isinstance(scan, Mapping) and scan.get('access_block') for scan in (prev_snapshot, current_snapshot)):
+        return changes
     previous = _snapshot_rows(prev_snapshot)
     for symbol, current in _snapshot_rows(current_snapshot).items():
         prior = previous.get(symbol)
@@ -484,25 +594,38 @@ def _best_row(rows):
 
 def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot=None,
                               allow_yfinance_fallback=True, yf_fetcher=None):
-    """Scan a watchlist; ``yf_fetcher`` accepts (symbol, **Ticker.history options)."""
+    """Scan a watchlist; ``yf_fetcher`` accepts (symbol, **Ticker.history options).
+
+    A top-level ``access_block`` means the attempt halted and must not be treated
+    as a complete scan, even when some rows retain data from earlier requests.
+    """
     symbols = normalize_radar_symbols(symbols)
     now = _now_et(now)
     now_utc = now.astimezone(UTC)
     days = _market_days(now.year)
     session, _, _, checkpoint = classify_market_session(now)
+    start_tick = monotonic()
     quotes = {}
-    schwab_blocked = yahoo_blocked = False
+    access_block = None
+
+    def outcome(exc, source):
+        blocked = _exception_block(exc)
+        if blocked is not None:
+            received_at = now_utc + timedelta(seconds=monotonic() - start_tick)
+            return blocked.outcome(source, received_at)
+        return None
+
     if schwab_client is not None:
         try:
             quotes = _payload(schwab_client.get_quotes(list(symbols)))
         except Exception as exc:
-            schwab_blocked = _blocked(exc)
+            access_block = outcome(exc, 'schwab')
     fetch = yf_fetcher or _default_yf_fetcher
     rows = []
     for symbol in symbols:
         quote = _quote(quotes.get(symbol), now, session)
         candidates = [_empty_row(symbol, quote)]
-        if schwab_client is not None and not schwab_blocked:
+        if schwab_client is not None and access_block is None:
             for method, mins, n_days in (('thirty', 30, 30), ('five', 5, 12)):
                 try:
                     load = getattr(schwab_client, f'get_price_history_every_{method}_minutes')
@@ -514,10 +637,9 @@ def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot
                     if row['trend'] != 'UNAVAILABLE':
                         break
                 except Exception as exc:
-                    if _blocked(exc):
-                        schwab_blocked = True
+                    if (access_block := outcome(exc, 'schwab')) is not None:
                         break
-        if (allow_yfinance_fallback and not schwab_blocked and not yahoo_blocked
+        if (allow_yfinance_fallback and access_block is None
                 and not any(r['trend'] != 'UNAVAILABLE' for r in candidates)):
             for interval, n_days, prepost in (('60m', 60, True), ('1d', 90, False)):
                 try:
@@ -530,13 +652,14 @@ def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot
                     if row['trend'] != 'UNAVAILABLE':
                         break
                 except Exception as exc:
-                    if _blocked(exc):
-                        yahoo_blocked = True
+                    if (access_block := outcome(exc, 'yfinance')) is not None:
                         break
         row = _best_row(candidates)
-        if row['trend'] == 'UNAVAILABLE' and (schwab_blocked or yahoo_blocked):
-            row['error'] = 'ACCESS_BLOCKED'
+        if access_block is not None:
+            row.update(error='ACCESS_BLOCKED', stale=True, trend='UNAVAILABLE',
+                       setup='UNAVAILABLE', setup_label='数据不可用')
         rows.append(row)
-    snapshot = dict(scanned_at=now_utc.isoformat(), session=session, next_checkpoint_et=checkpoint.isoformat(), symbols=rows)
+    snapshot = dict(scanned_at=now_utc.isoformat(), session=session, next_checkpoint_et=checkpoint.isoformat(),
+                    symbols=rows, access_block=access_block)
     snapshot['trend_changes'] = diff_trend_changes(prev_snapshot, snapshot)
     return snapshot

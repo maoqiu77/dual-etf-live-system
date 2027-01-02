@@ -796,15 +796,20 @@ def create_app(cfg: OpsPanelConfig | None = None):
 
     ai_config_path = cfg.config.resolve().with_name('ai_event_config.yaml')
 
+    def ai_config():
+        return load_ai_event_config(ai_config_path, state_dir=cfg.state_dir)
+
     def ai_store():
         return AiEventStore(cfg.state_dir / 'ai_event.db', create=False)
 
     @app.get('/api/ai-event/dashboard')
     def ai_dashboard():
         from .ai_event.calendar_watcher import schedule_preview
-        ai = load_ai_event_config(ai_config_path,state_dir=cfg.state_dir)
+        ai = ai_config()
         as_of = datetime.now(TZ_UTC)
-        result = ai_store().dashboard(as_of)
+        store = ai_store()
+        result = store.dashboard(as_of)
+        result['radar'] = store.radar_dashboard(as_of, radar_cfg=ai.radar, ws_cfg=ai.web_search)
         result['as_of'] = as_of.isoformat()
         result['official_schedule'] = []
         if ai.monitor.schedule_file:
@@ -812,6 +817,16 @@ def create_app(cfg: OpsPanelConfig | None = None):
                 result['official_schedule'] = schedule_preview(ai_config_path.parent/ai.monitor.schedule_file,as_of)
             except (ValueError,OSError,TypeError,OverflowError,RecursionError):
                 result['schedule_unavailable'] = True
+        if ai.radar.enabled:
+            state = store.latest_radar_state()
+            if state.get('access_blocked') or state.get('status') == 'AI_NOT_CONFIGURED':
+                result['radar']['next_scan_at'] = None
+            result['radar']['freshness'] = state.get('freshness', 'UNKNOWN')
+            result['radar']['last_success_at'] = state.get('last_success_at')
+            if not result['radar']['economic_calendar']:
+                result['radar']['economic_calendar'] = [dict(row, upcoming=True, verified_citation=False,
+                    actual_value=None, market_expectation=None, previous_value=None, linked_macro_id=None)
+                    for row in result['official_schedule']]
         result['research_baseline'] = _load_research_baseline(cfg.state_dir)
         from .ai_event.funnel_audit import build_panel_analytics
         from .ai_event.shadow_sim import ShadowStore
@@ -842,6 +857,8 @@ def create_app(cfg: OpsPanelConfig | None = None):
     def ai_settings():
         if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
             return {'error': '请求来源不匹配'}, 403
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用，请使用雷达设置'}, 409
         try:
             ai = save_ai_event_settings(ai_config_path,g.body,cfg.state_dir,state_dir=cfg.state_dir)
         except (ValueError,OverflowError):
@@ -860,18 +877,64 @@ def create_app(cfg: OpsPanelConfig | None = None):
             return {'error': '无法恢复默认，请核对服务器配置'},400
         return {'settings':public_settings(ai)}
 
-    def run_ai_task(flag,*extra):
+    def run_ai_task(flag,*extra,timeout=None,radar=False):
         if not ai_flight.acquire(blocking=False):
             return {'error': '已有 AI 短线检查在运行'}, 409
         try:
             return run_command([sys.executable, '-m', 'dual_etf_live.ai_event.cli', '--config', str(ai_config_path),
                 '--dual-config', str(cfg.config), '--env', str(cfg.env), '--state-dir', str(cfg.state_dir),
-                '--mode', 'paper', flag, *extra, '--no-notify'], 150 if extra else 120, redactions)
+                *([] if radar else ['--mode', 'paper']), flag, *extra, '--no-notify'],
+                timeout if timeout is not None else (150 if extra else 120), redactions)
         finally:
             ai_flight.release()
 
+    radar_fields = frozenset({
+        'watchlist_symbols', 'tech_interval_active_minutes', 'premarket_early_interval_minutes',
+        'premarket_peak_interval_minutes', 'intraday_interval_minutes', 'afterhours_interval_minutes',
+        'overnight_interval_minutes', 'notify_major_risk', 'notify_trend_changes',
+    })
+
+    def radar_request_error():
+        origin = cfg.public_url or f'http://{cfg.host}:{cfg.port}'
+        if request.headers.get('Origin') != origin:
+            return {'error': '请求来源不匹配'}, 403
+        if request.args:
+            return {'error': '不接受查询参数'}, 400
+        if not ai_config().radar.enabled:
+            return {'error': '语义雷达未启用'}, 409
+        return None
+
+    def radar_action(flag, *extra, timeout):
+        if error := radar_request_error():
+            return error
+        if g.body:
+            return {'error': '不接受扫描参数'}, 400
+        return run_ai_task(flag, *extra, timeout=timeout, radar=True)
+
+    @app.post('/api/ai-event/radar-scan')
+    def ai_radar_scan():
+        return radar_action('--radar-scan', '--force', timeout=210)
+
+    @app.post('/api/ai-event/tech-scan')
+    def ai_tech_scan():
+        return radar_action('--tech-scan', timeout=60)
+
+    @app.post('/api/ai-event/radar-settings')
+    def ai_radar_settings():
+        if error := radar_request_error():
+            return error
+        if not g.body or set(g.body) - radar_fields:
+            return {'error': '雷达设置字段无效'}, 400
+        try:
+            ai = save_ai_event_settings(ai_config_path, g.body, cfg.state_dir, state_dir=cfg.state_dir)
+        except (ValueError, OverflowError):
+            return {'error': '雷达设置无效，请核对股票代码及扫描间隔'}, 400
+        return {'settings': public_settings(ai, has_overrides=True)}
+
     @app.post('/api/ai-event/score-signals')
     def ai_score():
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用；旧版交易监测动作已停用'}, 409
         if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
             return {'error':'请求来源不匹配'},403
         if request.args:
@@ -882,6 +945,8 @@ def create_app(cfg: OpsPanelConfig | None = None):
 
     @app.post('/api/ai-event/premarket-scan')
     def ai_premarket():
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用；旧版交易监测动作已停用'}, 409
         if cfg.public_url and request.headers.get('Origin') != cfg.public_url:
             return {'error':'请求来源不匹配'},403
         if request.args:
@@ -892,6 +957,8 @@ def create_app(cfg: OpsPanelConfig | None = None):
 
     @app.post('/api/ai-event/scan-once')
     def ai_scan():
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用；旧版交易监测动作已停用'}, 409
         # The daemon owns the incremental cursor when running, to avoid competing scans.
         monitor = dotenv_values(cfg.env, interpolate=False).get('AI_EVENT_MONITOR_ENABLED') or ''
         if monitor.strip().lower() == 'true':
@@ -900,10 +967,14 @@ def create_app(cfg: OpsPanelConfig | None = None):
 
     @app.post('/api/ai-event/run-backtest')
     def ai_backtest():
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用；旧版交易监测动作已停用'}, 409
         return run_ai_task('--backtest')
 
     @app.post('/api/ai-event/live-switch')
     def ai_switch():
+        if ai_config().radar.enabled:
+            return {'error': '语义雷达已启用；旧版交易监测动作已停用'}, 409
         enabled = g.body.get('enabled')
         if type(enabled) is not bool or g.body.get('confirm') is not True:
             return {'error': '请明确确认要切换的状态'}, 400

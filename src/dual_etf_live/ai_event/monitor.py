@@ -9,6 +9,7 @@ from pathlib import Path
 import signal
 import threading
 import time
+from uuid import uuid4
 
 from ..calendar_utils import TZ_ET, is_nyse_trading_day
 from .analyzer import analyze_event, watch
@@ -26,6 +27,10 @@ from .models import EventCluster,RawEvent,AssetOpportunity,EventAnalysis,ImpactP
 from ..calendar_utils import get_execution_window
 from .dedup_filter import cluster_from_dict, rth, validate_event_freshness
 from .models import LatencyMetrics, MacroFilterResult, TradePlan, VerificationBundle
+from .notifier_cards import build_radar_risk_card, build_radar_trend_change_card
+from .radar_engine import (build_radar_prompt, call_radar_web_search, classify_market_session,
+                           detect_alertable_changes, merge_radar_state, should_run_radar_scan)
+from .tech_scanner import scan_watchlist_technicals
 from .sources import AlpacaNewsStreamSource, _SEC_LIMITER
 from .verifier import verify_event
 
@@ -757,3 +762,340 @@ class EventTradingOrchestrator:
             self.wake.set()
             for t in threads:
                 t.join(timeout=10)
+
+
+RADAR_TECH_LOCK = 'ai_event_radar_tech.lock'
+RADAR_AI_LOCK = 'ai_event_radar_ai.lock'
+_TREND_KEYS = ('added_bull', 'added_bear', 'exited_bull', 'exited_bear')
+_RADAR_ERRORS = frozenset({'AI_NOT_CONFIGURED', 'RATE_LIMITED', 'ACCESS_BLOCKED', 'HTTP_ERROR',
+                           'WEB_SEARCH_OUTPUT_REJECTED', 'WEB_SEARCH_NO_EVIDENCE', 'WEB_SEARCH_UNAVAILABLE'})
+_RELOAD_ERRORS = (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError)
+
+
+class RadarMonitor:
+    """Two read-only workers; locks also cover manual calls from separate processes."""
+
+    def __init__(self, store, cfg, secrets, *, env='.env', config_path=None, state_dir=None,
+                 market_client_factory=None, notify=None, clock=utcnow, offline=False):
+        self.store, self.cfg, self.secrets = store, cfg, secrets
+        self.env = env
+        self.config_path = Path(config_path) if config_path is not None else None
+        self.state_dir = Path(state_dir) if state_dir is not None else store.path.parent
+        self.market_client_factory, self.notify = market_client_factory, notify
+        self.clock, self.offline = clock, offline
+        self.stop = threading.Event()
+        self._tech_ready = threading.Event()
+        self._config_lock = threading.Lock()
+        self._config_version = None
+        self._calendar_version = None
+        self._client = None
+        self._schedule_file = cfg.monitor.schedule_file
+        self.schedule = ()
+        self._refresh_config()
+
+    @staticmethod
+    def _version(path):
+        if path is None:
+            return None
+        try:
+            info = path.stat(follow_symlinks=False)
+            return info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
+        except OSError as exc:
+            return type(exc).__name__, exc.errno
+
+    def _schedule_path(self):
+        if not self._schedule_file:
+            return None
+        return (self.config_path.parent if self.config_path is not None else Path.cwd()) / self._schedule_file
+
+    def _refresh_config(self):
+        with self._config_lock:
+            config_paths = (self.config_path, settings_override_path(self.state_dir) if self.config_path else None)
+            version = tuple(map(self._version, config_paths))
+            if self.config_path is not None and version != self._config_version:
+                try:
+                    self.cfg = load_ai_event_config(self.config_path, state_dir=self.state_dir)
+                except _RELOAD_ERRORS as exc:
+                    self.store.safe_audit('RADAR_CONFIG_RELOAD_REJECTED', {'type': type(exc).__name__})
+                else:
+                    if self._config_version is not None:
+                        self.store.safe_audit('RADAR_CONFIG_RELOADED', {})
+                self._config_version = version
+            self._schedule_file = self.cfg.monitor.schedule_file
+            path = self._schedule_path()
+            calendar_version = (path, self._version(path))
+            if calendar_version != self._calendar_version:
+                try:
+                    # Only sourced official releases can trigger a burst. No remote
+                    # calendar poller or model-supplied URL is used by this worker.
+                    self.schedule = tuple(row for row in load_schedule(path) if row.source_url)
+                except _RELOAD_ERRORS as exc:
+                    self.store.safe_audit('RADAR_CALENDAR_RELOAD_REJECTED', {'type': type(exc).__name__})
+                self._calendar_version = calendar_version
+            return self.cfg, self.schedule
+
+    @staticmethod
+    def _calendar_window(now, schedule):
+        return tuple(sorted((row for row in schedule if now - timedelta(days=7) <= row.at <= now + timedelta(days=30)),
+                            key=lambda row: row.at))
+
+    def _deliver(self, cards):
+        if self.notify is not None:
+            try:
+                self.notify(cards)
+            except Exception as exc:
+                self.store.safe_audit('RADAR_NOTIFY_FAILED', {'type': type(exc).__name__})
+
+    def run_tech_scan(self, now=None, *, force=False):
+        try:
+            with self.store.lock(RADAR_TECH_LOCK):
+                return self._run_tech_scan(utcstamp(now or self.clock()), force)
+        except BlockingIOError:
+            return {'status': 'BUSY'}
+
+    def _run_tech_scan(self, now, force):
+        cfg, _ = self._refresh_config()
+        radar = cfg.radar
+        if not radar.enabled:
+            return {'status': 'DISABLED'}
+        if self.store.flag('radar_tech_access_blocked', False) is True:
+            return {'status': 'ACCESS_BLOCKED'}
+        retry_at = self.store.flag('radar_tech_retry_at')
+        if retry_at and now < utcstamp(retry_at):
+            return {'status': 'RATE_LIMITED'}
+        prev = self.store.latest_tech_snapshot()
+        session, _, _, _ = classify_market_session(now, radar)
+        minutes = (radar.tech_interval_idle_minutes if session == 'OVERNIGHT_OR_HOLIDAY'
+                   else radar.tech_interval_active_minutes)
+        old_symbols = tuple(row['symbol'] for row in prev.get('symbols', []))
+        if (not force and old_symbols == radar.watchlist_symbols and prev.get('session') == session
+                and now < utcstamp(prev['scanned_at']) + timedelta(minutes=minutes)):
+            return {'status': 'NOT_DUE'}
+        if not self.offline and self._client is None and self.market_client_factory is not None:
+            try:
+                self._client = self.market_client_factory()
+            except Exception as exc:
+                # The factory returns None only for absent local credentials. An
+                # error initializing existing authorization must not switch venues.
+                self.store.set_flag('radar_tech_access_blocked', True)
+                self.store.safe_audit('RADAR_TECH_ACCESS_BLOCKED', {'type': type(exc).__name__})
+                snapshot = dict(scanned_at=now.isoformat(), session=session, status='ACCESS_BLOCKED',
+                                symbols=[dict(row, stale=True, error='ACCESS_BLOCKED')
+                                         for row in prev.get('symbols', [])], trend_changes={})
+                self.store.save_tech_snapshot(snapshot, now)
+                return {'status': 'ACCESS_BLOCKED'}
+        snapshot = scan_watchlist_technicals(radar.watchlist_symbols, now, schwab_client=self._client,
+                    prev_snapshot=prev, allow_yfinance_fallback=radar.allow_yfinance_fallback and not self.offline)
+        rows = snapshot['symbols']
+        access_block = snapshot.get('access_block') or {}
+        if access_block or any(row.get('error') == 'ACCESS_BLOCKED' for row in rows):
+            snapshot['trend_changes'] = {key: [] for key in _TREND_KEYS}
+            if access_block.get('reason') == 'RATE_LIMITED':
+                snapshot['status'] = 'RATE_LIMITED'
+                retry_after = access_block.get('retry_after_at')
+                if retry_after is None:
+                    retry_after = (now + timedelta(minutes=radar.min_trigger_cooldown_minutes)).isoformat()
+                self.store.set_flag('radar_tech_retry_at', retry_after)
+            else:
+                snapshot['status'] = 'ACCESS_BLOCKED'
+                self.store.set_flag('radar_tech_access_blocked', True)
+        else:
+            snapshot['status'] = ('COMPLETED' if any(row.get('trend') not in ('UNAVAILABLE', None) for row in rows)
+                                  else 'DATA_UNAVAILABLE')
+        self.store.save_tech_snapshot(snapshot, now)
+        changes = {**snapshot['trend_changes'], 'scanned_at': snapshot['scanned_at']}
+        if any(changes.get(key) for key in _TREND_KEYS):
+            self.store.set_flag('radar_latest_trend_change', changes)
+            alerts = detect_alertable_changes({}, {}, changes)
+            if (self.store.record_radar_alert_if_new(alerts['trend_fingerprint'], 'TREND_CHANGE',
+                    alerts['trend_changes'], now) and radar.notify_trend_changes):
+                self._deliver(build_radar_trend_change_card(alerts['trend_changes'], ''))
+        return {'status': snapshot['status'], 'scanned_at': snapshot['scanned_at'], 'symbols_checked': len(rows)}
+
+    def _last_api_attempt(self, now):
+        # Use the persisted reservation, even if a child exited before recording
+        # its response. Skipped/manual status rows must not mask an older attempt.
+        with self.store.connect(readonly=True) as db:
+            row = db.execute('SELECT payload FROM radar_runs WHERE api_attempted=1 AND at<=? '
+                             'ORDER BY at DESC,rowid DESC LIMIT 1', (stamp(now),)).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def _quota_reset(self, now, usage, ws):
+        resets = []
+        if usage['hour_used'] >= ws.calls_per_hour:
+            with self.store.connect(readonly=True) as db:
+                row = db.execute('SELECT at FROM radar_runs WHERE api_attempted=1 AND at>=? AND at<=? '
+                                 'ORDER BY at DESC,rowid DESC LIMIT 1 OFFSET ?',
+                                 (stamp(now-timedelta(hours=1)), stamp(now), ws.calls_per_hour-1)).fetchone()
+            resets.append(utcstamp(row[0]) + timedelta(hours=1, microseconds=1) if row else now + timedelta(hours=1))
+        if usage['day_used'] >= ws.calls_per_day:
+            local = now.astimezone(TZ_ET)
+            resets.append(local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
+        return max(resets) if resets else None
+
+    def run_ai_scan(self, now=None, *, force=False):
+        try:
+            with self.store.lock(RADAR_AI_LOCK):
+                return self._run_ai_scan(utcstamp(now or self.clock()), force, live_time=now is None)
+        except BlockingIOError:
+            return {'status': 'BUSY', 'api_attempted': False}
+
+    def _run_ai_scan(self, now, force, *, live_time):
+        cfg, schedule = self._refresh_config()
+        radar, ws = cfg.radar, cfg.web_search
+        if not radar.enabled or self.offline:
+            return {'status': 'DISABLED', 'api_attempted': False}
+        official = self._calendar_window(now, schedule)
+        upcoming = [row for row in official if row.at >= now - timedelta(minutes=45)]
+        session = classify_market_session(now, radar)
+        previous = self.store.latest_radar_state()
+        tech = self.store.latest_tech_snapshot()
+        changes = self.store.flag('radar_latest_trend_change', {})
+        burst_key = self.store.flag('radar_last_burst_key')
+        last = self._last_api_attempt(now)
+        if last.get('status') == 'RUNNING':
+            # Under the AI flock, a reservation still marked RUNNING has no
+            # surviving owner (e.g. the panel's subprocess timed out).
+            self.store.save_radar_run(last['run_id'], last['session'], 'FAILED',
+                                      {**last, 'error': 'INTERRUPTED'}, last['at'])
+            previous = merge_radar_state(previous, {'status': 'FAILED'}, now, official)
+            self.store.save_radar_state(previous, now)
+        decision = should_run_radar_scan(now, last.get('at'), upcoming, radar, tech_change_at=changes.get('scanned_at'),
+                                         last_burst_key=burst_key)
+        block = self.store.flag('radar_ai_access_blocked', False) is True
+        retry_at = self.store.flag('radar_ai_retry_at')
+        retry_at = utcstamp(retry_at) if retry_at else None
+        usage = self.store.radar_usage(now)
+        quota_at = self._quota_reset(now, usage, ws)
+        next_scan_at = decision.next_scan_at
+        if retry_at is not None:
+            next_scan_at = max(next_scan_at, retry_at)
+        if quota_at is not None:
+            next_scan_at = max(next_scan_at, quota_at)
+        run_id = uuid4().hex
+        meta = {'reason': 'MANUAL' if force else decision.reason, 'api_attempted': False}
+
+        def finish(status, *, payload=None, error=None, record=True):
+            at = max(now, utcstamp(self.clock())) if live_time else now
+            summary = payload.get('scan_summary') if payload is not None else None
+            if summary:
+                meta['scan_summary'] = summary
+            if record:
+                self.store.save_radar_run(run_id, session[0], status, {**meta, 'error': error}, now)
+            # Keep the official calendar current independently of new AI scans.
+            state = merge_radar_state(previous, {**(payload or {}), 'status': status}, at, official)
+            if not record:
+                state = dict(previous, economic_calendar=state['economic_calendar'])
+            if record or state != previous or previous.get('next_scan_at') != self._iso(next_scan_at):
+                state.update(next_scan_at=self._iso(next_scan_at), last_burst_key=burst_key,
+                             access_blocked=block, last_tech_scan_at=tech.get('scanned_at'),
+                             trend_changes=tech.get('trend_changes', {}))
+                self.store.save_radar_state(state, at)
+                if payload is not None:
+                    alerts = detect_alertable_changes(previous, state, {})
+                    if self.store.record_radar_alert_if_new(alerts['major_risk_fingerprint'], 'MAJOR_RISK',
+                                                           alerts['major_risk'], at) and radar.notify_major_risk:
+                        self._deliver(build_radar_risk_card(alerts['major_risk'], state['hold_off_symbols']))
+            return {'status': status, **meta, 'error': error}
+
+        if block:
+            next_scan_at = None
+            return finish('ACCESS_BLOCKED', error='ACCESS_BLOCKED', record=force)
+        if retry_at and now < retry_at:
+            return finish('RATE_LIMITED', error='RATE_LIMITED', record=force)
+        if quota_at is not None:
+            return finish('QUOTA_EXHAUSTED', error='QUOTA_EXHAUSTED', record=force)
+        if not decision and not force:
+            return finish(decision.reason, record=False)
+        model = resolve_ai_llm_config(self.env, self.secrets, default_model=ws.model, timeout_override=ws.timeout_seconds)
+        if not ws.enabled or not model.enabled:
+            # Report the transition once; don't emit one row on every daemon tick.
+            had_no_model = previous.get('status') == 'AI_NOT_CONFIGURED'
+            next_scan_at = None
+            return finish('AI_NOT_CONFIGURED', error='AI_NOT_CONFIGURED', record=force or not had_no_model)
+
+        # Reserve against quota before contacting the API, under the same lock.
+        # Avoid storing prompts, raw responses, exception text or endpoint URLs.
+        if decision.burst_key:
+            burst_key = decision.burst_key
+            self.store.set_flag('radar_last_burst_key', burst_key)
+            meta['burst_key'] = burst_key
+        latest_rows = {row['symbol']: row for row in tech.get('symbols', [])}
+        tech_prompt = dict(tech, symbols=[latest_rows.get(symbol) or {'symbol': symbol, 'stale': True}
+                                         for symbol in radar.watchlist_symbols])
+        session_info = dict(code=session[0], label=session[1], interval_minutes=session[2],
+                            next_checkpoint_et=session[3].isoformat())
+        prompt = build_radar_prompt(now, session_info, tech_prompt, previous, upcoming)
+        meta['api_attempted'] = True
+        self.store.save_radar_run(run_id, session[0], 'RUNNING', meta, now)
+        next_scan_at = should_run_radar_scan(now, now, upcoming, radar, last_burst_key=burst_key).next_scan_at
+        try:
+            result = call_radar_web_search(prompt, self.env, self.secrets, ws, now_utc=now)
+        except Exception as exc:
+            self.store.safe_audit('RADAR_API_FAILED', {'type': type(exc).__name__})
+            return finish('FAILED', error='WEB_SEARCH_UNAVAILABLE')
+        model_label = model.model if model.api_key not in model.model and '://' not in model.model else ''
+        meta.update(model=model_label, latency_ms=result.latency_ms)
+        if result.ok and result.status == 'COMPLETED' and result.search_evidence:
+            return finish('COMPLETED', payload=result.payload)
+        error = result.error if result.error in _RADAR_ERRORS else 'WEB_SEARCH_UNAVAILABLE'
+        status = 'FAILED'
+        if error == 'ACCESS_BLOCKED':
+            block, next_scan_at, status = True, None, 'ACCESS_BLOCKED'
+            self.store.set_flag('radar_ai_access_blocked', True)
+        elif error == 'RATE_LIMITED':
+            status = 'RATE_LIMITED'
+            delay = (result.retry_after_seconds if result.retry_after_seconds is not None
+                     else radar.min_trigger_cooldown_minutes * 60)
+            # Measure from receipt, not from the start of a potentially slow request.
+            receipt = max(now, utcstamp(self.clock())) if live_time else now
+            retry_at = receipt + timedelta(seconds=delay)
+            self.store.set_flag('radar_ai_retry_at', retry_at.isoformat())
+            next_scan_at = max(next_scan_at, retry_at)
+        return finish(status, error=error)
+
+    @staticmethod
+    def _iso(value):
+        return value.astimezone(TZ_ET).isoformat() if value is not None else None
+
+    def run_once(self, now=None):
+        """Run technicals then one cadence-eligible research check, without legacy actions."""
+        return {'tech': self.run_tech_scan(now, force=True), 'ai': self.run_ai_scan(now)}
+
+    def run_daemon(self):
+        def loop(scan, delay, *, tech=False):
+            if not tech:
+                self._tech_ready.wait(5)
+            while not self.stop.is_set():
+                try:
+                    scan()
+                except Exception as exc:
+                    self.store.safe_audit('RADAR_WORKER_FAILED', {'worker': threading.current_thread().name,
+                                                                'type': type(exc).__name__})
+                finally:
+                    if tech:
+                        self._tech_ready.set()
+                self.stop.wait(delay)
+
+        def stop(*_):
+            self.stop.set()
+            self._tech_ready.set()
+
+        workers = [threading.Thread(target=loop, args=(self.run_tech_scan, 15), kwargs={'tech': True},
+                                    name='TECH', daemon=True),
+                   threading.Thread(target=loop, args=(self.run_ai_scan, 10), name='AI', daemon=True)]
+        handlers = {}
+        try:
+            if threading.current_thread() is threading.main_thread():
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    handlers[signum] = signal.signal(signum, stop)
+            for worker in workers:
+                worker.start()
+            self.stop.wait()
+        finally:
+            stop()
+            for worker in workers:
+                if worker.ident is not None:
+                    worker.join(timeout=5)
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)

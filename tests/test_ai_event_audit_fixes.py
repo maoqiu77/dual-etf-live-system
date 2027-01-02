@@ -1038,7 +1038,8 @@ def test_M14_no_market_score_command_reports_failure(tmp_path, monkeypatch, caps
 
     AiEventStore(tmp_path / "ai_event.db").record_signal_outcome(watch_row())
     monkeypatch.setattr(cli, "load_schwab_config", Mock(side_effect=SchwabReadOnlyError("fixture")))
-    out = cli.main(["--score-signals", "--env", str(tmp_path / "none"), "--state-dir", str(tmp_path)])
+    out = cli.main(["--score-signals", "--config", str(tmp_path / "legacy.yaml"),
+                    "--env", str(tmp_path / "none"), "--state-dir", str(tmp_path)])
     assert out == 1 and json.loads(capsys.readouterr().out)["status"] == "NO_MARKET_DATA"
 
 

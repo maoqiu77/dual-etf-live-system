@@ -1,8 +1,9 @@
-"""Independent worker CLI; default paper, no network for status or demo replay."""
+"""Independent AI radar CLI and opt-in legacy research tools."""
 import argparse
 from datetime import datetime, timedelta, timezone
 import math
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -13,7 +14,7 @@ from .backtest import demo_fixture,load_jsonl,load_recorded_events,run_historica
 from .config import load_ai_event_config, load_ai_event_secrets, read_ai_event_live_enabled, settings_override_path
 from .etf_universe import get_forbidden_dual_etf_tickers
 from .executor import LiveExecutor
-from .monitor import EventTradingOrchestrator
+from .monitor import EventTradingOrchestrator, RadarMonitor
 from .notifier_cards import build_event_card
 from .paper_broker import PaperBroker, plan_from_dict
 from .risk import RiskManager
@@ -26,8 +27,57 @@ def _show(data):
     print(json.dumps(data,ensure_ascii=False,indent=2,allow_nan=False))
 
 
+def _radar_market_client(env):
+    # Absence of a local authorization can use the explicitly enabled public
+    # fallback. If existing authorization fails, propagate instead of switching.
+    try:
+        config = load_schwab_config(env)
+    except SchwabReadOnlyError:
+        if not all(os.environ.get(name, '').strip() for name in ('SCHWAB_APP_KEY', 'SCHWAB_APP_SECRET')):
+            return None
+        raise
+    try:
+        config.token_path.stat()
+    except FileNotFoundError:
+        return None
+    client = create_readonly_client(config, auth_mode='existing', interactive=False)
+    client.set_timeout(5)
+    client.session.follow_redirects = False
+    return client
+
+
+def _run_radar(args, cfg, db):
+    store = AiEventStore(db)
+    notifications = None
+
+    def notify(cards):
+        nonlocal notifications
+        if notifications is None:
+            notifications = load_config(args.dual_config, env_path=args.env).notifications
+        dispatch_notifications(cards, notifications)
+
+    radar = RadarMonitor(store, cfg, load_ai_event_secrets(args.env), env=args.env,
+                         config_path=args.config, state_dir=args.state_dir,
+                         market_client_factory=lambda: _radar_market_client(args.env),
+                         notify=None if args.no_notify or args.offline else notify, offline=args.offline)
+    if args.daemon:
+        radar.run_daemon()
+        return 0
+    if args.tech_scan:
+        result = radar.run_tech_scan(force=True)
+    elif args.radar_scan:
+        result = radar.run_ai_scan(force=args.force)
+    else:
+        result = radar.run_once()
+        _show(result)
+        return int(result['tech']['status'] not in ('COMPLETED', 'DATA_UNAVAILABLE') or
+                   result['ai']['status'] not in ('COMPLETED', 'NOT_DUE', 'COOLDOWN', 'DISABLED'))
+    _show(result)
+    return int(result['status'] not in ('COMPLETED', 'NOT_DUE', 'COOLDOWN'))
+
+
 def main(argv=None):
-    parser=argparse.ArgumentParser(description='AI 短线事件监测与模拟交易')
+    parser=argparse.ArgumentParser(description='AI 语义雷达（纯研判）与历史研究')
     parser.add_argument('--config',default='ai_event_config.yaml')
     parser.add_argument('--dual-config',default='config.yaml')
     parser.add_argument('--env',default='.env')
@@ -37,9 +87,9 @@ def main(argv=None):
     parser.add_argument('--no-notify',action='store_true')
     parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
     action=parser.add_mutually_exclusive_group(required=True)
-    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan','score-signals','export-alpaca-pit','alpaca-replay','shadow-report'):
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan','score-signals','export-alpaca-pit','alpaca-replay','shadow-report','tech-scan','radar-scan'):
         action.add_argument('--'+name,action='store_true')
-    parser.add_argument('--force',action='store_true',help='仅模拟盘手动扫描，仍受调用配额限制')
+    parser.add_argument('--force',action='store_true',help='手动 AI 扫描，不绕过访问限制或配额')
     parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
     parser.add_argument('--bars',type=Path,help='PIT 行情 JSONL')
     parser.add_argument('--recorded',action='store_true',help='从 SQLite 读已记录的 BUY 决策')
@@ -50,8 +100,8 @@ def main(argv=None):
     parser.add_argument('--run-sweep',action='store_true',help='导出后在同目录写入参数敏感性报告')
     parser.add_argument('--ai-research',action='store_true',help='使用同目录官方公开原文做独立 AI 研究，最多 40 次模型调用')
     args=parser.parse_args(argv)
-    if args.force and not args.premarket_scan:
-        parser.error('--force 仅用于 --premarket-scan')
+    if args.force and not (args.radar_scan or args.premarket_scan):
+        parser.error('--force 仅用于 --radar-scan 或旧版 --premarket-scan')
     if (args.events or args.bars or args.recorded) and (not args.backtest or not args.bars or (bool(args.events)==args.recorded)):
         parser.error('PIT 回放需 --backtest --bars 并二选一 --events 或 --recorded')
     if args.verify_broker and not args.event_id:
@@ -69,6 +119,16 @@ def main(argv=None):
     try:
         cfg=load_ai_event_config(args.config,state_dir=args.state_dir)
         mode=args.mode or cfg.mode
+        if args.tech_scan or args.radar_scan or (cfg.radar.enabled and (args.daemon or args.once)):
+            if not cfg.radar.enabled:
+                parser.error('请先启用 radar.enabled')
+            if args.confirm_live or args.mode in ('live', 'preview'):
+                parser.error('语义雷达纯研判，不支持交易模式')
+            if args.radar_scan and args.offline:
+                parser.error('AI 语义扫描需要授权 API；离线模式不发起网络请求')
+            return _run_radar(args, cfg, db)
+        if cfg.radar.enabled and (args.premarket_scan or args.score_signals or args.check_exits or args.verify_broker):
+            parser.error('语义雷达已启用，旧版交易监测动作不可用')
         if (args.score_signals or args.premarket_scan) and (mode!='paper' or args.confirm_live or args.offline):
             parser.error('联网扫描仅允许 paper 模式')
         if args.shadow_report:
@@ -80,6 +140,9 @@ def main(argv=None):
             return int(not integrity['ok'])
         if args.status:
             store=AiEventStore(db,create=False)
+            if cfg.radar.enabled:
+                _show(store.radar_dashboard(now, radar_cfg=cfg.radar, ws_cfg=cfg.web_search))
+                return 0
             metrics=store.dashboard(now)
             override=settings_override_path(args.state_dir)
             _show(dict(mode=mode,live_enabled=read_ai_event_live_enabled(args.env),

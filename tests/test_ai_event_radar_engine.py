@@ -283,3 +283,14 @@ def test_tech_projection_detects_new_bar_before_scan_timer_expires():
     assert radar.project_tech_snapshot(stored, before, CFG)['symbols'][0]['stale'] is False
     projected = radar.project_tech_snapshot(stored, after, CFG)['symbols'][0]
     assert projected['stale'] and projected['error'] == 'STALE_BARS'
+
+
+@pytest.mark.parametrize('reason', ['ACCESS_BLOCKED', 'RATE_LIMITED'])
+def test_tech_projection_does_not_mark_partial_blocked_scan_fresh(reason):
+    snapshot = {'scanned_at': NOW.isoformat(), 'symbols': [dict(symbol='NVDA', stale=False, last_price=105,
+                bar_timeframe='4H', bar_close_at='2026-11-30T13:00:00+00:00')], 'access_block': {'reason': reason}}
+    projected = radar.project_tech_snapshot(snapshot, NOW, CFG)
+    assert projected['freshness'] == 'STALE'
+    assert projected['symbols'][0]['error'] == reason and projected['symbols'][0]['stale']
+    assert projected['symbols'][0]['last_price'] == 105
+    assert radar.project_tech_snapshot(dict(snapshot, symbols=[]), NOW, CFG)['freshness'] == 'UNKNOWN'

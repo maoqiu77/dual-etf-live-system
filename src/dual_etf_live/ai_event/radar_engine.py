@@ -102,6 +102,10 @@ def project_tech_snapshot(snapshot, now_utc, radar_cfg=None):
                                       else 'tech_interval_active_minutes', 30 if idle else 5))
     # Allow one cadence of scan/worker jitter, but never call old observations fresh.
     scan_stale = scan_at is None or scan_at > now or now - scan_at >= 2 * cadence
+    block = _obj(snapshot.get('access_block'))
+    block_status = snapshot.get('status')
+    blocked = bool(block) or block_status in ('ACCESS_BLOCKED', 'RATE_LIMITED')
+    block_error = 'RATE_LIMITED' if block.get('reason') == 'RATE_LIMITED' or block_status == 'RATE_LIMITED' else 'ACCESS_BLOCKED'
     et = now.astimezone(TZ_ET)
     dates = _market_days(et.year)
     expected = {name: utcstamp(_expected_close(et, dates, name == '1D')) for name in ('4H', '1D')}
@@ -110,9 +114,10 @@ def project_tech_snapshot(snapshot, now_utc, radar_cfg=None):
         closed = _at(row.get('bar_close_at'))
         frame = row.get('bar_timeframe')
         expected_at = expected.get(frame) if isinstance(frame, str) else None
-        expired = (scan_stale or closed is None or closed > now or expected_at is None or closed < expected_at)
+        expired = (blocked or scan_stale or closed is None or closed > now or expected_at is None or closed < expected_at)
         if expired and row.get('stale') is not True:
-            return dict(row, stale=True, error=row.get('error') or ('STALE_SCAN' if scan_stale else 'STALE_BARS'))
+            error = block_error if blocked else 'STALE_SCAN' if scan_stale else 'STALE_BARS'
+            return dict(row, stale=True, error=row.get('error') or error)
         return dict(row)
 
     rows = snapshot.get('symbols')
@@ -122,8 +127,8 @@ def project_tech_snapshot(snapshot, now_utc, radar_cfg=None):
     else:
         projected = [project(row) for row in _list(rows) if isinstance(row, dict)]
         values = projected
-    freshness = ('UNKNOWN' if scan_at is None else 'STALE' if scan_stale or (values and all(row.get('stale') for row in values))
-                 else 'CURRENT')
+    freshness = ('UNKNOWN' if scan_at is None or not values else
+                 'STALE' if blocked or scan_stale or all(row.get('stale') for row in values) else 'CURRENT')
     return dict(snapshot, symbols=projected, freshness=freshness)
 
 

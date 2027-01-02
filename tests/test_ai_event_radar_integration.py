@@ -163,6 +163,42 @@ def test_tech_trend_dedup_and_rate_limit_persist_across_workers(tmp_path, monkey
     assert one.run_tech_scan(NOW + timedelta(minutes=5), force=True)['status'] == 'COMPLETED'
 
 
+@pytest.mark.parametrize(('reason', 'deadline', 'resumes'), [
+    ('CHALLENGE', (NOW + timedelta(minutes=10)).isoformat(), False),
+    ('ACCESS_BLOCKED', None, False),
+    ('RATE_LIMITED', None, False),
+    ('RATE_LIMITED', '2026-11-30T15:13:00', False),  # no timezone is not a valid deadline
+    ('RATE_LIMITED', (NOW + timedelta(minutes=10)).isoformat(), True),
+])
+def test_optional_yahoo_block_survives_restart_without_stopping_schwab(tmp_path, monkeypatch,
+                                                                        reason, deadline, resumes):
+    client = object()
+    check = Mock()
+    block = dict(source='yfinance', reason=reason, status_code=429, retry_after_at=deadline)
+
+    def scan(symbols, now, *, schwab_client, allow_yfinance_fallback, **_):
+        assert schwab_client is client
+        check(allow_yfinance_fallback)
+        outcome = block if now == NOW else None
+        snapshot = _snapshot(symbols, now, optional_access_block=outcome)
+        if outcome:
+            snapshot['symbols'][1].update(trend='UNAVAILABLE', error='OPTIONAL_SOURCE_BLOCKED')
+        return snapshot
+
+    monkeypatch.setattr(monitor, 'scan_watchlist_technicals', scan)
+    worker = _worker(tmp_path, market_client_factory=lambda: client)
+    assert worker.run_tech_scan(NOW, force=True)['status'] == 'COMPLETED'
+    assert worker.store.flag('radar_optional_tech_block') == block
+    assert not worker.store.flag('radar_tech_access_blocked')
+    assert worker.store.latest_tech_snapshot()['symbols'][0]['trend'] == 'BULL_ALIGNED'
+    restarted = _worker(tmp_path, market_client_factory=lambda: client)
+    assert restarted.run_tech_scan(NOW + timedelta(minutes=9), force=True)['status'] == 'COMPLETED'
+    assert restarted.run_tech_scan(NOW + timedelta(minutes=10), force=True)['status'] == 'COMPLETED'
+    assert restarted.run_tech_scan(NOW + timedelta(days=1), force=True)['status'] == 'COMPLETED'
+    assert [call.args[0] for call in check.call_args_list] == [True, False, resumes, resumes]
+    assert restarted.store.flag('radar_optional_tech_block') == (None if resumes else block)
+
+
 def test_ai_retry_after_and_permanent_challenge_are_shared(tmp_path, monkeypatch):
     one = _worker(tmp_path)
     two = _worker(tmp_path)

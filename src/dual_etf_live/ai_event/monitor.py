@@ -883,10 +883,20 @@ class RadarMonitor:
                                          for row in prev.get('symbols', [])], trend_changes={})
                 self.store.save_tech_snapshot(snapshot, now)
                 return {'status': 'ACCESS_BLOCKED'}
+        optional_block = self.store.flag('radar_optional_tech_block')
+        if self._optional_retry_elapsed(optional_block, now):
+            self.store.set_flag('radar_optional_tech_block', None)
+            optional_block = None
         snapshot = scan_watchlist_technicals(radar.watchlist_symbols, now, schwab_client=self._client,
-                    prev_snapshot=prev, allow_yfinance_fallback=radar.allow_yfinance_fallback and not self.offline)
+                    prev_snapshot=prev, allow_yfinance_fallback=(radar.allow_yfinance_fallback and not self.offline
+                                                                 and optional_block is None))
         rows = snapshot['symbols']
         access_block = snapshot.get('access_block') or {}
+        optional_outcome = snapshot.get('optional_access_block')
+        if optional_outcome:
+            # Isolate the optional source without discarding valid independent
+            # Schwab prices or stopping further calls to the authorized client.
+            self.store.set_flag('radar_optional_tech_block', optional_outcome)
         if access_block or any(row.get('error') == 'ACCESS_BLOCKED' for row in rows):
             snapshot['trend_changes'] = {key: [] for key in _TREND_KEYS}
             if access_block.get('reason') == 'RATE_LIMITED':
@@ -910,6 +920,20 @@ class RadarMonitor:
                     alerts['trend_changes'], now) and radar.notify_trend_changes):
                 self._deliver(build_radar_trend_change_card(alerts['trend_changes'], ''))
         return {'status': snapshot['status'], 'scanned_at': snapshot['scanned_at'], 'symbols_checked': len(rows)}
+
+    @staticmethod
+    def _optional_retry_elapsed(block, now):
+        if not isinstance(block, dict) or block.get('reason') != 'RATE_LIMITED':
+            return False
+        retry_after = block.get('retry_after_at')
+        if not isinstance(retry_after, str):
+            return False
+        try:
+            return utcstamp(retry_after) <= now
+        except (ValueError, OverflowError):
+            # Missing or invalid deadlines require operator review, just as a
+            # denial/challenge does. No ordinary retry is safe to schedule.
+            return False
 
     def _last_api_attempt(self, now):
         # Use the persisted reservation, even if a child exited before recording

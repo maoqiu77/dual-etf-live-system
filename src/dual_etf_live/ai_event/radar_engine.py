@@ -60,7 +60,9 @@ _LEVELS = {'LOW', 'MEDIUM', 'ELEVATED', 'HIGH', 'CRITICAL', 'MAJOR'}
 _TRENDS = ('added_bull', 'added_bear', 'exited_bull', 'exited_bear')
 _NO_CHANGE = '本轮未发现有来源支持的重大变化。'
 _CITATION_SCOPE = 'MATCHED_TOOL_SOURCE_NOT_INDEPENDENTLY_VERIFIED'
-_ACCESS_TEXT = re.compile(r'captcha|turnstile|verify (?:that )?you are human|challenge-platform|proof.of.work', re.I)
+_ACCESS_TEXT = re.compile(
+    r'captcha|turnstile|verify (?:that )?you are human|challenge-platform|proof.of.work|checking your browser', re.I)
+_HTML_DOCUMENT = re.compile(r'\A\s*(?:<!doctype\s+html\b|<html(?:\s|>))', re.I)
 _ACCESS_HTTP = {401, 403, 407, 423, 451, 511}
 
 
@@ -388,6 +390,23 @@ def _clean_payload(data, matched, now):
                 macro_events=list(macro.values()), stock_states=stocks, economic_calendar=calendar)
 
 
+def _access_challenge(response, *, inspect_body=False):
+    headers = getattr(response, 'headers', None)
+    if headers is not None:
+        mitigated = headers.get('cf-mitigated')
+        if isinstance(mitigated, str) and mitigated.strip().lower() == 'challenge':
+            return True
+    if not inspect_body:
+        return False
+    # The Responses API uses JSON; interstitial HTML is not a documented API
+    # response. Never resume through it, even if it is delivered with Retry-After.
+    body = getattr(response, 'text', '')
+    if not isinstance(body, str):
+        return False
+    prefix = body[:8192]
+    return bool(_HTML_DOCUMENT.search(prefix) or _ACCESS_TEXT.search(prefix))
+
+
 def _retry_after(response, now):
     value = getattr(response, 'headers', {}).get('Retry-After')
     if not isinstance(value, str) or len(value) > 100:
@@ -420,17 +439,17 @@ def call_radar_web_search(prompt, env_path, secrets, ws_cfg, *, post=None, now_u
             allow_redirects=False)
         result['http'] = response.status_code
         now = utcstamp(now_utc or datetime.now(timezone.utc))
+        if (response.status_code in _ACCESS_HTTP or 300 <= response.status_code < 400
+                or _access_challenge(response, inspect_body=response.status_code != 200)):
+            return finish(error='ACCESS_BLOCKED')
         if response.status_code == 429:
             return finish(error='RATE_LIMITED', retry_after_seconds=_retry_after(response, now))
-        if response.status_code in _ACCESS_HTTP or 300 <= response.status_code < 400:
-            return finish(error='ACCESS_BLOCKED')
         if response.status_code != 200:
             return finish(error='HTTP_ERROR')
         try:
             data = _obj(response.json())
         except ValueError:
-            html = getattr(response, 'text', '')
-            return finish(error='ACCESS_BLOCKED' if isinstance(html, str) and _ACCESS_TEXT.search(html[:8192])
+            return finish(error='ACCESS_BLOCKED' if _access_challenge(response, inspect_body=True)
                           else 'WEB_SEARCH_OUTPUT_REJECTED')
         if data.get('status') != 'completed':
             return finish(error='WEB_SEARCH_NO_EVIDENCE')

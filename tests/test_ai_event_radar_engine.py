@@ -149,6 +149,10 @@ def test_access_challenge_and_retry_after_fail_closed(tmp_path):
         (429, {'Retry-After': 'Mon, 30 Nov 2026 15:08:00 GMT'}, '', 'RATE_LIMITED', 120),
         (429, {'Retry-After': '900000'}, '', 'RATE_LIMITED', 86400),
         (403, {}, 'forbidden', 'ACCESS_BLOCKED', None),
+        (429, {'Retry-After': '20'}, '<html>Checking your browser</html>', 'ACCESS_BLOCKED', None),
+        (429, {'cf-mitigated': 'challenge', 'Retry-After': '60'}, '', 'ACCESS_BLOCKED', None),
+        (503, {'Retry-After': '30'}, '<!doctype html><head><title>Please wait</title></head>', 'ACCESS_BLOCKED', None),
+        (503, {}, 'upstream service unavailable', 'HTTP_ERROR', None),
         (200, {}, '<html>verify you are human</html>', 'ACCESS_BLOCKED', None),
     ]:
         sender = Mock(return_value=Mock(status_code=status, headers=headers, text=text,

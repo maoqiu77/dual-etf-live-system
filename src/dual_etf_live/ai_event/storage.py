@@ -43,6 +43,13 @@ CREATE TABLE IF NOT EXISTS system_flags (id TEXT PRIMARY KEY, payload TEXT NOT N
 CREATE TABLE IF NOT EXISTS backtest_runs (id INTEGER PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS audit_logs (id INTEGER PRIMARY KEY, at TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS audits_kind_at ON audit_logs(kind, at);
+CREATE TABLE IF NOT EXISTS radar_runs (id TEXT PRIMARY KEY, at TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, api_attempted INTEGER NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS radar_runs_time ON radar_runs(at DESC);
+CREATE INDEX IF NOT EXISTS radar_runs_attempt_time ON radar_runs(api_attempted, at DESC);
+CREATE TABLE IF NOT EXISTS radar_tech_snapshots (id INTEGER PRIMARY KEY, at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS radar_tech_time ON radar_tech_snapshots(at DESC);
+CREATE TABLE IF NOT EXISTS radar_state (id INTEGER PRIMARY KEY CHECK(id=1), at TEXT NOT NULL, payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS radar_alerts (fingerprint TEXT PRIMARY KEY, kind TEXT NOT NULL, at TEXT NOT NULL, payload TEXT NOT NULL);
 '''
 
 
@@ -344,6 +351,111 @@ class AiEventStore:
             self.record_signal_outcome(make_watchlist_outcome(x,trigger_kind=x['trigger_kind'],
                 trigger_event_id=x['trigger_event_id'],recorded_at=x['updated_at'],
                 from_direction=x.get('previous_direction') or 'NONE',event_kind=x.get('kind') or 'other')|{'backfilled':True})
+
+    @staticmethod
+    def _radar_table(db, table):
+        return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()
+
+    def _radar_read(self, table, query, params=()):
+        if not self.path.is_file():
+            return []
+        with self.connect(readonly=True) as db:
+            return self._payloads(db, query, params) if self._radar_table(db, table) else []
+
+    def save_tech_snapshot(self, snapshot, at):
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO radar_tech_snapshots(at,payload) VALUES(?,?)',
+                       (stamp(at), dump(dict(snapshot, scanned_at=snapshot.get('scanned_at') or stamp(at)))))
+            db.execute('DELETE FROM radar_tech_snapshots WHERE id IN '
+                       '(SELECT id FROM radar_tech_snapshots ORDER BY at DESC,id DESC LIMIT -1 OFFSET 250)')
+
+    def latest_tech_snapshot(self):
+        return next(iter(self._radar_read('radar_tech_snapshots',
+            'SELECT payload FROM radar_tech_snapshots ORDER BY at DESC,id DESC LIMIT 1')), {})
+
+    def save_radar_run(self, run_id, session, status, payload, at):
+        at = stamp(at)
+        non_attempt = {'SKIPPED', 'COOLDOWN', 'QUOTA_EXHAUSTED', 'DISABLED', 'NOT_DUE', 'AI_NOT_CONFIGURED'}
+        attempted = payload.get('api_attempted')
+        if type(attempted) is not bool:
+            attempted = status not in non_attempt
+        row = dict(payload, run_id=run_id, session=session, status=status, at=at, api_attempted=attempted)
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO radar_runs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET '
+                       'at=excluded.at,session=excluded.session,status=excluded.status,'
+                       'api_attempted=max(radar_runs.api_attempted,excluded.api_attempted),payload=excluded.payload',
+                       (run_id, at, session, status, int(attempted), dump(row)))
+            db.execute('DELETE FROM radar_runs WHERE at<?', (stamp(utcstamp(at) - timedelta(days=30)),))
+
+    def save_radar_state(self, state, at):
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO radar_state VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET '
+                       'at=excluded.at,payload=excluded.payload WHERE excluded.at>=radar_state.at',
+                       (stamp(at), dump(state)))
+
+    def latest_radar_state(self):
+        return next(iter(self._radar_read('radar_state', 'SELECT payload FROM radar_state WHERE id=1')), {})
+
+    def recent_radar_runs(self, limit=15):
+        return self._radar_read('radar_runs', 'SELECT payload FROM radar_runs ORDER BY at DESC,rowid DESC LIMIT ?',
+                                (max(0, min(int(limit), 100)),))
+
+    def record_radar_alert_if_new(self, fingerprint, kind, payload, at):
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return False
+        with self.connect(write=True) as db:
+            return db.execute('INSERT OR IGNORE INTO radar_alerts VALUES(?,?,?,?)',
+                              (fingerprint, kind, stamp(at), dump(payload))).rowcount == 1
+
+    def radar_usage(self, now):
+        """Count separate radar attempts in the rolling hour and US/Eastern date."""
+        now = utcstamp(now)
+        if not self.path.is_file():
+            return dict(hour_used=0, day_used=0)
+        with self.connect(readonly=True) as db:
+            if not self._radar_table(db, 'radar_runs'):
+                return dict(hour_used=0, day_used=0)
+            day = now.astimezone(TZ_ET).replace(hour=0, minute=0, second=0, microsecond=0)
+            query = 'SELECT count(*) FROM radar_runs WHERE api_attempted=1 AND at>=? AND at<=?'
+            return dict(hour_used=db.execute(query, (stamp(now - timedelta(hours=1)), stamp(now))).fetchone()[0],
+                        day_used=db.execute(query, (stamp(day), stamp(now))).fetchone()[0])
+
+    def radar_dashboard(self, now, radar_cfg=None, ws_cfg=None):
+        from .radar_engine import classify_market_session, should_run_radar_scan
+
+        def get(key, default=None):
+            return radar_cfg.get(key, default) if isinstance(radar_cfg, dict) else getattr(radar_cfg, key, default)
+
+        now = utcstamp(now)
+        session, label, interval, checkpoint = classify_market_session(now, radar_cfg)
+        enabled = get('enabled', False) is True
+        runs = self.recent_radar_runs()
+        last_attempt = next(iter(self._radar_read('radar_runs',
+            'SELECT payload FROM radar_runs WHERE api_attempted=1 AND at<=? ORDER BY at DESC,rowid DESC LIMIT 1',
+            (stamp(now),))), {})
+        state = self.latest_radar_state()
+        latest = runs[0] if runs else {}
+        next_at = state.get('next_scan_at')
+        try:
+            valid_next = next_at and utcstamp(next_at) >= now
+        except (ValueError, TypeError, OverflowError):
+            valid_next = False
+        if not valid_next:
+            decision = should_run_radar_scan(now, last_attempt.get('at'), state.get('economic_calendar'), radar_cfg,
+                                             last_burst_key=state.get('last_burst_key'))
+            next_at = decision.next_scan_at.astimezone(TZ_ET).isoformat() if last_attempt else checkpoint.isoformat()
+        last_ai = {key: latest.get(key) for key in ('at', 'status', 'model', 'latency_ms', 'error', 'scan_summary')}
+        last_ai['status'] = last_ai['status'] or 'NOT_RUN'
+        last_ai.update(self.radar_usage(now), calls_per_hour=getattr(ws_cfg, 'calls_per_hour', None),
+                       calls_per_day=getattr(ws_cfg, 'calls_per_day', None))
+        return dict(enabled=enabled, mode_label='AI 语义雷达 · 纯研判不下单', session=session, session_label=label,
+                    current_interval_minutes=interval, next_scan_at=next_at if enabled else None,
+                    watchlist_symbols=list(get('watchlist_symbols', ())),
+                    last_tech_scan=self.latest_tech_snapshot(), last_ai_scan=last_ai,
+                    major_risk_alert=state.get('major_risk_alert') or {'active': False},
+                    hold_off_symbols=state.get('hold_off_symbols', []), macro_events=state.get('macro_events', []),
+                    stock_states=state.get('stock_states', {}), economic_calendar=state.get('economic_calendar', []),
+                    recent_runs=runs)
 
     def _research_dashboard(self,db,now):
         from .scoreboard import build_scoreboard_summary

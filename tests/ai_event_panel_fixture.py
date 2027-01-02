@@ -68,10 +68,12 @@ def radar_cases(rich, broken, stress, at):
                   premarket_peak_interval_minutes=15,intraday_interval_minutes=15,afterhours_interval_minutes=30,
                   overnight_interval_minutes=60,tech_interval_active_minutes=10,notify_major_risk=True,
                   notify_trend_changes=False,has_overrides=True)
-    rich.update(radar=radar,settings=dict(rich['settings'],**settings),live_enabled=True)
+    rich.update(radar=dict(radar, last_ai_scan=dict(ai, freshness='CURRENT', last_success_at=at)),
+                settings=dict(rich['settings'],**settings),live_enabled=True)
     xss='<img src=x onerror=window.radarXSS=1>'
-    broken['radar']=dict(radar,major_risk_alert=dict(alert,headline=xss,event_time='broken',source_url='https://example.org'),
-                         last_ai_scan=dict(ai,status={},model=[],error=xss),last_tech_scan=dict(symbols=[None,False,
+    broken['radar']=dict(radar,major_risk_alert=dict(alert,headline=xss,event_time='broken',source_url='https://example.org',freshness='RECHECK_REQUIRED'),
+                         last_ai_scan=dict(ai,status='FAILED',model=[],error=xss,freshness='CARRIED_FORWARD',
+                           last_success_at='2026-12-31T08:50:00-05:00'),last_tech_scan=dict(symbols=[None,False,
                            dict(tech,last_price={},day_change_pct=[],bar_timeframe={},bar_close_at='broken',error=xss)]),
                          stock_states=dict(AAPL=dict(sec,event_title=xss,source_url='javascript:alert(1)',confidence={},
                            event_time={},impact_analysis=xss,risks=[None,1,xss],key_checkpoints={'bad':1})),
@@ -81,7 +83,8 @@ def radar_cases(rich, broken, stress, at):
                            verified_citation=False),dict(pmi,source_url='https://missing-citation.example.com',
                            verified_citation=None,actual_value=[],market_expectation={})])
     longtext='ABCDEFGHIJKLMNOPQRSTUVWX'*35
-    stress['radar']=dict(radar,last_ai_scan=dict(ai,model=longtext),major_risk_alert=dict(alert,detail=longtext),
+    stress['radar']=dict(radar,freshness='STALE',last_success_at='2026-12-30T15:00:00-05:00',
+                         last_ai_scan=dict(ai,model=longtext),major_risk_alert=dict(alert,detail=longtext,freshness='STALE'),
                          macro_events=[dict(cpi,summary=longtext,title=longtext,daily_view=longtext,
                            mapped_stocks=[dict(row,symbol=f'SYN{i:02}',rationale=longtext) for i in range(32)])],
                          watchlist_symbols=[f'SYN{i:02}' for i in range(40)],
@@ -162,7 +165,8 @@ def cases(base,baseline):
         rejected_followup=[dict(underlying='X'*2000,arms={SHADOW_ARMS[3]:dict(status='X'*2000)})])
     radar_cases(rich, broken, stress, at)
     legacy.pop('radar',None)
-    return dict(rich=rich,broken=broken,legacy=legacy,empty=dict(base,radar={}),stress=stress)
+    unknown=dict(rich,radar=dict(rich['radar'],last_ai_scan=dict(at=at,status='FAILED',freshness={},last_success_at='invalid')))
+    return dict(rich=rich,broken=broken,legacy=legacy,empty=dict(base,radar={}),stress=stress,unknown=unknown)
 
 
 def fixture():

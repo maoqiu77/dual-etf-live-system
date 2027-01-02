@@ -505,7 +505,9 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
     </section>
     <div class="ai-radar-stack" id="ai-radar-main" hidden>
       <section id="ai-radar-alert" aria-labelledby="ai-radar-alert-heading" hidden>
-        <div class="row"><h2 id="ai-radar-alert-heading">重大风险提醒</h2><span id="ai-radar-alert-level" class="badge"></span></div>
+        <div class="row"><h2 id="ai-radar-alert-heading">重大风险提醒</h2><div class="ai-meta">
+          <span id="ai-radar-alert-level" class="badge"></span><span id="ai-radar-alert-freshness" class="badge" data-tone="warn" hidden>待复核</span>
+        </div></div>
         <div id="ai-radar-alert-content" role="status" aria-atomic="true"></div>
       </section>
       <section id="ai-radar-stocks-section" aria-labelledby="ai-radar-stocks-heading">
@@ -2226,6 +2228,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
   const radarChange=v=>Number.isFinite(v)?(v>0?'+':'')+aiPercent(v):'—';
   const radarStatusNames={COMPLETED:'完成',OK:'完成',SUCCESS:'完成',ERROR:'失败',FAILED:'失败',RUNNING:'运行中',
     SKIPPED:'跳过',RATE_LIMITED:'配额受限',QUOTA_EXHAUSTED:'配额已用尽',NOT_DUE:'尚未到期',COOLDOWN:'冷却中',DISABLED:'已停用'};
+  const radarAiFreshness={CURRENT:['当前周期结果','good'],CARRIED_FORWARD:['沿用上次结果','warn'],STALE:['结果已过时','warn'],UNKNOWN:['新鲜度未知','warn']};
   const radarFresh=x=>deskTimeKey(x.bar_close_at)===null?['行情不可用','warn']:
     x.stale===true?['数据已过时','warn']:aiText(x.error)?['行情不完整','warn']:
     x.stale===false?['数据新鲜','good']:['新鲜度待核实','warn'];
@@ -2258,7 +2261,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
     for (const [label,value,detail,style] of items) {
       const item=el('div');
       const dd=el('dd',value||'—',style);
-      if (detail) dd.append(el('small',detail,'ai-radar-muted'));
+      for (const line of Array.isArray(detail)?detail:[detail]) if (line) dd.append(el('small',line,'ai-radar-muted'));
       item.append(el('dt',label),dd);
       dl.append(item);
     }
@@ -2397,6 +2400,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
   function renderRadarAlert(radar) {
     const alert=safeObj(radar.major_risk_alert), box=$('ai-radar-alert-content');
     $('ai-radar-alert').hidden=alert.active!==true;
+    $('ai-radar-alert-freshness').hidden=!['RECHECK_REQUIRED','STALE'].includes(alert.freshness);
     box.replaceChildren();
     if (alert.active!==true) return;
     const [label,tone]=radarRisk(alert.level);
@@ -2540,8 +2544,15 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
     const interval=Number.isSafeInteger(radar.current_interval_minutes)&&radar.current_interval_minutes>0?`AI 每 ${radar.current_interval_minutes} 分钟`:'频率待定';
     const session=aiText(radar.session_label)||aiText(radar.session)||'时段待定';
     const aiDetail=[mappedAi(radarStatusNames,status,status),aiText(ai.model),Number.isFinite(ai.latency_ms)&&fmtLatency(ai.latency_ms)].filter(Boolean).join(' · ');
+    const [freshLabel,freshTone]=mappedAi(radarAiFreshness,ai.freshness,
+      mappedAi(radarAiFreshness,radar.freshness,radarAiFreshness.UNKNOWN));
+    const freshness=aiPill(freshLabel,freshTone);
+    freshness.id='ai-radar-ai-freshness';
+    const lastSuccess=el('span','上次成功：');
+    lastSuccess.id='ai-radar-last-success';
+    lastSuccess.append(radarTime(deskTimeKey(ai.last_success_at)===null?radar.last_success_at:ai.last_success_at));
     const metrics=radarFacts([['当前美东时段',session,interval],['最近技术扫描',radarTime(tech.scanned_at),'4H 优先 · 日线为回退参考'],
-      ['最近 AI 扫描',radarTime(ai.at),aiDetail],['下次 AI 扫描',radarTime(radar.next_scan_at)],
+      ['最近 AI 扫描',radarTime(ai.at),[aiDetail,freshness,lastSuccess]],['下次 AI 扫描',radarTime(radar.next_scan_at)],
       ['AI 扫描配额',`${used(ai.hour_used,ai.calls_per_hour)} 小时`,`${used(ai.day_used,ai.calls_per_day)} 每日`]],'');
     $('ai-radar-metrics').replaceChildren(...metrics.children);
     if (aiText(ai.error)) message('ai-status',`最近 AI 扫描：${ai.error}`,'warn');

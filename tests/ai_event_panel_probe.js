@@ -138,6 +138,15 @@ async page => {
           await settings.locator('summary').click();
           expect((await text('ai-radar-runs')).includes('配额受限'),'recent runs');
         }
+        if (radar) {
+          const last=page.locator('#ai-radar-last-success time');
+          const expectedAt={rich:'2026-12-31T14:35:00.000Z',broken:'2026-12-31T13:50:00.000Z',stress:'2026-12-30T20:00:00.000Z'}[key];
+          expect(await last.isVisible()&&await last.getAttribute('datetime')===expectedAt&&
+            /ET .*北京/.test(await last.textContent()),'last success retained as separate dual time');
+          const scanCell=page.locator('#ai-radar-ai-freshness').locator('..').locator('..');
+          expect((await scanCell.textContent()).includes(key==='broken'?'失败':'完成'),'attempt status remains separate from result freshness');
+          expect(await page.locator('#ai-radar-alert').isVisible(),'active risk remains visible even when stale');
+        }
         if (key==='broken') {
           expect(d.baseline===0&&d.profiles===0&&(await text('ai-radar-alert')).includes('<img'),'malformed data rendered as text');
           await button('ai-radar-stock-grid','查看股票详情：AAPL').click();
@@ -166,6 +175,12 @@ async page => {
           });
           checks++;
           if (layout.page>1||layout.over.length||layout.calendar>2) issues.push({theme,key,width,layout});
+          if (radar) {
+            const freshness={rich:'当前周期结果',broken:'沿用上次结果',stress:'结果已过时'}[key];
+            const observed=await page.locator('#ai-radar-ai-freshness').evaluate(el=>({text:el.textContent,visible:!!el.getClientRects().length}));
+            const review=await page.locator('#ai-radar-alert-freshness').isVisible();
+            if (!observed.visible||observed.text!==freshness||review!==(key!=='rich')) issues.push({theme,key,width,what:'visible AI and alert freshness'});
+          }
           if (key!=='rich'||![390,1440].includes(width)) continue;
           await page.evaluate(()=>{document.querySelector('#ai-legacy-drawer').open=false;window.scrollTo(0,0);});
           await screenshot(`${theme}-${width}`);
@@ -183,6 +198,9 @@ async page => {
           await page.evaluate(()=>{document.querySelector('#ai-legacy-drawer').open=true;});
         }
       }
+      await page.goto(`${origin}?case=unknown#ai-event`,{waitUntil:'networkidle'});
+      if ((await text('ai-radar-ai-freshness'))!=='新鲜度未知'||(await text('ai-radar-last-success'))!=='上次成功：时间待定')
+        issues.push({theme,key:'unknown',what:'unknown freshness and absent success time'});
     }
   } finally {
     await page.unroute('**/*',restrict);

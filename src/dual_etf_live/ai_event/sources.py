@@ -13,7 +13,7 @@ from urllib.parse import unquote, urljoin, urlsplit
 
 import requests
 
-from .dedup_filter import ingest, validate_event_freshness
+from .dedup_filter import SEC_ITEM_CODES, ingest, validate_event_freshness
 from .etf_universe import CIK_TO_TICKER
 from .models import RawEvent, utcstamp
 from .storage import dump, stamp
@@ -185,7 +185,7 @@ class FinancialMediaRssSource(Feed):
 
 
 _SEC_LIMITER = TokenBucketRateLimiter(5)
-SEC_ITEMS = re.compile(r'\b(?:Item(?:s)?\s*)?(1\.01|2\.02|2\.05|4\.02|5\.02|7\.01|8\.01)\b',re.I)
+SEC_ITEMS = re.compile(r'\b(?:Items?\s*)?('+'|'.join(map(re.escape,SEC_ITEM_CODES))+r')\b',re.I)
 
 
 class SecEdgar8kSource(Feed):

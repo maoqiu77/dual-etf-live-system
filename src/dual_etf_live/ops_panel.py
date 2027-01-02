@@ -813,6 +813,13 @@ def create_app(cfg: OpsPanelConfig | None = None):
             except (ValueError,OSError,TypeError,OverflowError,RecursionError):
                 result['schedule_unavailable'] = True
         result['research_baseline'] = _load_research_baseline(cfg.state_dir)
+        from .ai_event.funnel_audit import build_panel_analytics
+        from .ai_event.shadow_sim import ShadowStore
+        try:
+            shadow = ShadowStore(cfg.state_dir/'ai_event_shadow.db',create=False)
+        except (OSError,ValueError):
+            shadow = None
+        result['research_analytics'] = build_panel_analytics(ai_store(),shadow,as_of)
         forbidden = get_forbidden_dual_etf_tickers(settings)
         result['etf_hints'] = {underlying:{direction:[dict(ticker=e.ticker,leverage=e.leverage) for e in
             select_etf_candidates(underlying,direction,forbidden)[:1]] for direction in ('LONG','SHORT')} for underlying in CATALOG}

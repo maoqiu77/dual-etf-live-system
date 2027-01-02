@@ -37,7 +37,7 @@ def main(argv=None):
     parser.add_argument('--no-notify',action='store_true')
     parser.add_argument('--offline',action='store_true',help='不初始化嘉信客户端；不影响公共事件源')
     action=parser.add_mutually_exclusive_group(required=True)
-    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan','score-signals','export-alpaca-pit','alpaca-replay'):
+    for name in ('once','daemon','check-exits','verify-broker','backtest','status','export-pit','premarket-scan','score-signals','export-alpaca-pit','alpaca-replay','shadow-report'):
         action.add_argument('--'+name,action='store_true')
     parser.add_argument('--force',action='store_true',help='仅模拟盘手动扫描，仍受调用配额限制')
     parser.add_argument('--events',type=Path,help='PIT 假设 JSONL')
@@ -71,6 +71,13 @@ def main(argv=None):
         mode=args.mode or cfg.mode
         if (args.score_signals or args.premarket_scan) and (mode!='paper' or args.confirm_live or args.offline):
             parser.error('联网扫描仅允许 paper 模式')
+        if args.shadow_report:
+            from .shadow_sim import ShadowStore
+            shadow = ShadowStore(Path(args.state_dir)/'ai_event_shadow.db',create=False)
+            integrity = shadow.verify_integrity()
+            report = shadow.dashboard_summary(now) if integrity['ok'] else None
+            _show(dict(integrity=integrity,report=report))
+            return int(not integrity['ok'])
         if args.status:
             store=AiEventStore(db,create=False)
             metrics=store.dashboard(now)

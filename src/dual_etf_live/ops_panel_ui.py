@@ -140,6 +140,7 @@ rect:not(.track) {fill:currentColor}
   #strategy-config {display:grid; grid-template-columns:1fr 1.65fr; align-items:center; gap:28px}
   .facts {margin:0; border:0; padding:0 0 0 24px; border-left:1px solid var(--line)}
 }
+#ai-research-curve svg {display:block;width:100%;height:auto;margin:10px 0}
 #shadow-chart svg {display:block; width:100%; margin:12px 0}
 #shadow-chart .p1 {stroke:var(--mint)}
 #shadow-chart .tilt {stroke:var(--amber); stroke-dasharray:6 4}
@@ -170,6 +171,10 @@ rect:not(.track) {fill:currentColor}
 #view-ai-event h3 {margin:0; font-size:14px; font-weight:650}
 .ai-overview {background:linear-gradient(110deg,var(--hero),var(--panel) 64%)}
 #ai-stats {margin-bottom:0}
+#ai-settings-drawer .stats>div {min-width:0}
+#ai-settings-drawer label {overflow-wrap:anywhere; word-break:break-word; line-break:anywhere}
+@media(max-width:440px) { #ai-settings-drawer .stats {grid-template-columns:minmax(0,1fr)}}
+#ai-settings-drawer select {width:100%;min-width:0}
 #ai-stats>div {padding:11px 12px; border:1px solid var(--line); border-radius:10px; background:var(--panel)}
 .ai-source-grid {display:grid; grid-template-columns:repeat(auto-fill,minmax(min(215px,100%),1fr)); gap:10px; margin:12px 0}
 .ai-source-card {display:grid; gap:4px; min-width:0; padding:9px 11px; border:1px solid var(--line); border-radius:10px; background:var(--soft)}
@@ -554,6 +559,20 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
         <summary>离线基线与分段对照（最长 60 天）</summary>
         <div id="ai-research-baseline"></div>
       </details>
+    </section>
+    <section id="ai-research-analytics" aria-labelledby="ai-research-heading">
+      <div class="row"><h2 id="ai-research-heading">影子研究视图</h2><span class="tag">独立账本 · 不占正常模拟仓位与资金</span></div>
+      <p>影子撮合是已完成 5 分钟柱代理，不是 90 秒逐笔成交。缺失和未结不作零收益处理。</p>
+      <div class="statline" id="ai-research-windows" role="group" aria-label="研究统计区间">
+        <button type="button" data-window="today" aria-pressed="true">今日</button><button type="button" data-window="7d">近 7 个交易日</button>
+        <button type="button" data-window="30d">近 30 个交易日</button><button type="button" data-window="60d">近 60 个交易日</button>
+      </div>
+      <p id="ai-research-note" role="status"></p><dl class="stats" id="ai-research-stats"></dl>
+      <h3>漏斗与方向（影子 A 组单信号）</h3><div id="ai-research-cohorts"></div>
+      <details><summary>拦截排行与后续表现</summary><div id="ai-research-rejections"></div><div id="ai-research-followup"></div>
+        <p>同一信号可能出现在多个研究组；金额不可加总为实际错失收益。</p></details>
+      <details><summary>影子 A–G：全期累计已实现盈亏与风险</summary><div id="ai-research-curve"></div><div id="ai-research-arms"></div></details>
+      <details><summary>近 60 个交易日信源质量</summary><div id="ai-research-sources"></div></details>
     </section>
     <section aria-labelledby="ai-tools-heading" class="ai-compact-wrap">
       <h2 id="ai-tools-heading">模拟复盘与工具</h2><div id="ai-reviews"></div>
@@ -1725,7 +1744,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
     return a;
   }
   const aiSymbolMap={SP500:'SPY',NASDAQ100:'QQQ',SEMICONDUCTORS:'SOXX',FINANCIALS:'XLF',ENERGY:'XLE',
-    CRUDE_OIL:'USO',BIOTECH:'XBI',SMALL_CAP:'IWM',LONG_TREASURY:'TLT',GOLD:'GLD'};
+    CRUDE_OIL:'USO',BIOTECH:'XBI',SMALL_CAP:'IWM',LONG_TREASURY:'TLT',GOLD:'GLD',BITCOIN:'IBIT',SILVER:'SLV',DOW30:'DIA'};
   const aiSym=s=>mappedAi(aiSymbolMap,s,aiText(s)||'—');
   function aiSymNode(s) {
     const label=aiSym(s);
@@ -1998,6 +2017,78 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
       ...['30m','t0','t1','t2','t3'].map(k=>aiPercent(x['directional_score_'+k+'_pct']??x['ret_'+k+'_pct'])),
       x.kind==='REVERSAL_EXIT'?[x.actual_pnl,x.hold_pnl,x.hold_counterfactual_status==='DETERMINISTIC'?x.saved_pnl_usd:null].map(aiUsd).join(' / '):'—']));
   }
+  let researchWindow='today';
+  const researchArms={A_BASELINE:'A 基线',B_OUTSIDE_15M:'B 盘外开盘 +15 分钟',C_OUTSIDE_RANGE_BREAK:'C 盘外开盘突破',
+    D_1X_BUFFER_025:'D 反向 1x 缓冲',E_MIN_RR_140:'E 净盈亏比 1.4',F_CONF_60_68:'F 置信度观察',G_PRICED_IN_075:'G 提前定价 0.75'};
+  const researchCodes=s=>typeof s==='string' && /^[A-Za-z0-9_.-]{1,80}$/.test(s)?s:'—';
+  const researchNumber=n=>Number.isFinite(n)?+n.toFixed(3):'—';
+  const armItems=d=>Object.entries(researchArms).filter(([k])=>Object.keys(safeObj(d[k])).length);
+  function researchCurve(arms) {
+    const sets=armItems(arms).map(([k,name])=>[name,records(arms[k]?.portfolio?.series).filter(p=>
+      typeof p.date==='string' && /^\d{4}-\d\d-\d\d$/.test(p.date) && Number.isFinite(p.cumulative_pnl_usd)).slice(-120)]);
+    const dates=[...new Set(sets.flatMap(([,r])=>r.map(x=>x.date)))].sort();
+    if (!dates.length) { aiEmpty('ai-research-curve','还没有已实现的影子组合收益。'); return; }
+    const values=sets.flatMap(([,r])=>r.map(x=>x.cumulative_pnl_usd));
+    const hi=Math.max(.01,...values),lo=Math.min(0,...values),y=n=>12+94*(hi-n)/(hi-lo);
+    const svg=svgNode('svg',{viewBox:'0 0 620 126',role:'img','aria-label':'影子 A 到 G 组累计已实现盈亏'});
+    svg.append(svgNode('line',{x1:12,x2:610,y1:y(0),y2:y(0),class:'axis'}));
+    const colors=['var(--mint)','var(--blue)','var(--amber)','var(--red)','var(--cash)','var(--gain)','var(--text)'];
+    sets.forEach(([name,rows],i)=>{
+      if (!rows.length) return;
+      const at=new Map(rows.map(x=>[x.date,x.cumulative_pnl_usd]));
+      let last=0;
+      const points=[`12,${y(0)}`,...dates.map((date,j)=>{last=at.get(date)??last;return `${12+598*(j+1)/dates.length},${y(last)}`;})];
+      const line=svgNode('polyline',{points:points.join(' '),fill:'none',stroke:colors[i],
+        'stroke-width':2,'vector-effect':'non-scaling-stroke','stroke-dasharray':i===0?'none':`${i+2} ${i%3+2}`});
+      const label=svgNode('title',{});label.textContent=name;line.append(label);svg.append(line);
+    });
+    $('ai-research-curve').replaceChildren(svg,el('p',`${dates[0]} 至 ${dates.at(-1)} · 美元 · 方案数值见下表`));
+  }
+  function renderResearchAnalytics(value) {
+    const d=safeObj(value), w=safeObj(safeObj(d.windows)[researchWindow]);
+    const quality=safeObj(d.reliability), arms=safeObj(d.shadow_arms), bands=safeObj(w.score_bands);
+    const valid=d.is_shadow_isolated===true;
+    text('ai-research-note',!valid || !Object.keys(w).length ? '暂无所选区间的完整研究数据。' :
+      `原始接收 ${aiCount(w.raw_received)} → 新鲜 ${aiCount(w.fresh)} → 识别类型且匹配 ${aiCount(w.typed_and_mapped)} → 规则候选簇 ${aiCount(w.unique_rule_clusters)}；候选不等于核实或研判。`);
+    stats('ai-research-stats',[
+      ['近门槛新鲜消息',`${aiCount(bands['45–54'])} / ${aiCount(bands['55–69'])}`,'45–54 分 / 55–69 分，不降低线上门槛'],
+      ['正常模拟 · 已平仓',aiCount(w.paper_closed),'与影子收益分开统计'],
+      ['正常模拟 · 日均入场',researchNumber(w.entries_per_observed_session),`零成交观测日 ${aiCount(w.zero_entry_observed_sessions)} / ${aiCount(w.observed_sessions)}`],
+      ['影子 · 证据强度',mappedAi({INSUFFICIENT:'样本不足',PRELIMINARY:'初步证据'},quality.rating,'待核实'),
+      `样本 ${aiCount(quality.shadow_signals)} · 缺线 ${aiPercent(quality.missing_pct)} · 未结 ${aiCount(quality.unresolved)} · 止损挂起 ${aiCount(quality.stop_pending)}`]]);
+    const side=safeObj(w.by_side), session=safeObj(w.by_session);
+    const groups=[['看多',side.LONG],['看空',side.SHORT],['盘中发布',session.rth],['盘外发布',session.outside]];
+    table('ai-research-cohorts',['分组','候选','生产通过 / 比率','影子成交 / 比率','影子已实现净额 / 胜率'],groups.filter(([,v])=>safeObj(v)===v).map(([k,v])=>
+      [k,aiCount(v.candidates),pair(aiCount(v.passed),aiPercent(v.pass_pct)),pair(aiCount(v.filled),aiPercent(v.fill_pct)),pair(aiUsd(v.pnl_usd),aiPercent(v.win_rate_pct))]));
+    table('ai-research-rejections',['拦截原因','次数','T+3 有效样本','T+3 方向均分'],records(w.rejections).slice(0,30).map(r=>[
+      mappedAi(aiPlanReasons,r.reason,researchCodes(r.reason)),aiCount(r.count),aiCount(r.settled_t3),aiPercent(r.mean_t3)]));
+    table('ai-research-followup',['决策时间','标的 / 方向','拦截','T+1 / T+3','影子组','结算 / 净额','MFE / MAE'],
+      records(d.rejected_followup).slice(0,30).flatMap(r=>armItems(safeObj(r.arms)).map(([id,name])=>{
+        const x=safeObj(r.arms[id]);
+        return [timeNode(r.at),pair(researchCodes(r.underlying),mappedAi(aiStances,r.direction,['未知'])[0]),
+         mappedAi(aiPlanReasons,r.reason,researchCodes(r.reason)),pair(aiPercent(r.t1),aiPercent(r.t3)),name,
+         pair(researchCodes(x.status),aiUsd(x.pnl_usd)),pair(aiPercent(x.mfe_pct),aiPercent(x.mae_pct))];
+      })));
+    researchCurve(arms);
+    table('ai-research-arms',['组别','单信号已实现','共享组合已实现','共同 / 新增 / 不再成交','共同差 / 新增净额 / 不再发生的净额','回撤','止损挂起 / 缺线 / 未结'],
+      armItems(arms).map(([id,name])=>{
+        const a=arms[id],p=safeObj(a.portfolio),v=safeObj(a.attribution),single=safeObj(a.single);
+        return [name,pair(aiUsd(single.net_pnl_usd),`${aiCount(single.closed)} 笔平仓`),pair(aiUsd(p.net_pnl_usd),`${aiCount(p.closed)} 笔平仓`),
+          [v.common_trades,v.added_trades,v.displaced_trades].map(aiCount).join(' / '),
+          [v.paired_delta_usd,v.added_pnl_usd,v.dropped_pnl_usd].map(aiUsd).join(' / '),aiPercent(p.max_drawdown_pct),
+          [p.stop_pending,p.missing,p.unresolved].map(aiCount).join(' / ')];
+      }));
+    table('ai-research-sources',['信源','已接收','新鲜率','合并比例（代理）','延迟 p50 / p95','方向事件贡献'],records(d.source_quality).slice(0,40).map(x=>[
+      pair(mappedAi(aiSourceNames,x.source,researchCodes(x.source)),x.blocked===true?'停采':''),aiCount(x.raw_received),aiPercent(x.fresh_pct),
+      aiPercent(x.duplicate_proxy_pct),pair(fmtLatency(x.p50_ingest_ms),fmtLatency(x.p95_ingest_ms)),aiCount(x.directional_events)]));
+  }
+  for (const button of $('ai-research-windows').querySelectorAll('button')) {
+    button.onclick=()=>{
+      researchWindow=button.dataset.window;
+      for (const b of $('ai-research-windows').children) b.setAttribute('aria-pressed',String(b===button));
+      renderResearchAnalytics(aiData?.research_analytics);
+    };
+  }
   let aiHadBuyPlans=false;
   function renderAi(input) {
     const d={...safeObj(input)};
@@ -2012,6 +2103,7 @@ main.wrap:has(#view-ai-event:not([hidden])) {width:min(1380px,96%)}
     });
     for (const key of ['settings','flags','latency']) d[key]=safeObj(d[key]);
     aiData=d;
+    try { renderResearchAnalytics(d.research_analytics); } catch { renderResearchAnalytics(null); }
     renderAiPositions(d.positions);
     $('ai-live-switch').disabled=d.live_enabled!==true;
     fillAiSettings(d.settings);

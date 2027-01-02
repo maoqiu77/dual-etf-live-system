@@ -9,7 +9,7 @@ import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from ..calendar_utils import TZ_ET, get_execution_window, get_session_close_utc, is_nyse_trading_day
-from .etf_universe import CATALOG, CIK_TO_TICKER, extract_underlyings_from_text
+from .etf_universe import CATALOG, CIK_TO_TICKER, extract_underlyings_from_text, normalize_underlying
 from .models import EventCluster, RawEvent, utcstamp
 from .storage import dump, stamp
 
@@ -19,6 +19,8 @@ _NOISE = re.compile(
     r'class action|lead plaintiff|shareholder alert|investor alert|deadline alert|reminds (?:shareholders|investors)|law firm)\b',
     re.I,
 )
+SEC_ITEM_CODES = ('1.01','1.02','1.05','2.01','2.02','2.05','2.06','3.01','4.02','5.01','5.02','7.01','8.01')
+_EXTRA_NOISE = re.compile(r'\b(?:price target|reiterates? (?:its )?rating|earnings (?:date|preview)|to report (?:its )?(?:quarterly |financial )?(?:results|earnings)|conference participation|investor conference|regular cash dividend)\b',re.I)
 _KINDS = {
     'earnings': r'\bguidance\b|\bearnings\b|financial results|\breports? .*quarter|item\s+2\.02',
     'macro': (r'\bfomc\b|fed(?:eral reserve)? .*rates?|consumer price index|producer price index|\bcpi\b|\bppi\b|\bpce\b|'
@@ -28,6 +30,16 @@ _KINDS = {
     'regulatory': r'fda .*approv|complete response letter|\brecall\b|\brestatement\b|\b(?:sec|doj)\b.{0,40}\b(?:probe|charges?|investigation)',
     'corporate': r'acquisition|merger|resign|terminates?|material agreement|\bcontract\b|item\s+(?:1\.01|2\.05|4\.02|5\.02|7\.01|8\.01)',
 }
+_EXTRA_KINDS = {
+    'earnings': r'\b(?:revenue outlook|sales outlook|quarterly deliveries|preliminary financial results|(?:beats?|misses?) (?:wall street|estimates))\b',
+    'policy': r'\b(?:export restrictions?|export licensing|trade restrictions?|export ban|opec\+)\b',
+    'regulatory': r'\b(?:antitrust (?:lawsuit|probe|investigation)|regulatory investigation|civil penalty|fda (?:clearance|approval)|item\s+4\.02)\b',
+    'corporate': (r'\b(?:share repurchases?|stock buybacks?|spin[- ]off|definitive agreement|multi[- ]year contract|'
+                  r'convertible (?:notes|debt)|reverse stock split|stock split|appoints? (?:a new )?(?:chief|ceo|cfo)|'
+                  r'launch(?:es|ed) (?:its |a )?(?:new |next-generation )?(?:gpu|chip|processor|ai model)\b|'
+                  r'item\s+(?:1\.02|1\.05|2\.01|2\.06|3\.01|5\.01))\b'),
+}
+_TOPIC = re.compile(r'\b(?:acquisition|merger|buyback|repurchase|contract|guidance|earnings|tariffs?|lawsuit|cpi|gdp|pce|fomc)\b',re.I)
 _TIERS = {'official':35, 'sec':30, 'wire':25, 'issuer':20, 'aggregator':18, 'media':10}
 
 
@@ -129,7 +141,7 @@ def validate_event_freshness(event,now,cfg,*,max_future_seconds=60):
                                           max_future_seconds=max_future_seconds)
 
 
-def score_event_importance(event):
+def score_event_importance(event, *, legacy=False):
     text = f'{event.title} {event.excerpt[:700]}'
     filing = (event.source=='sec-8k' and event.tier=='sec'
               and re.match(r'^\s*8-K(?:/A)?\b.*?\((\d{4,10})\)',event.title,re.I))
@@ -137,14 +149,20 @@ def score_event_importance(event):
         # EDGAR titles contain issuer names such as "... ENERGY INC". Their
         # words are not sector tickers. A known filer ID outranks text aliases.
         symbol = CIK_TO_TICKER.get(filing.group(1).lstrip('0'))
-        subjects = (symbol,) if symbol else ()
+        subjects = (symbol,) if symbol and not (legacy and symbol in ('MU','SMCI')) else ()
     else:
-        subjects = tuple(dict.fromkeys(s for s in (*event.symbols, *extract_underlyings_from_text(text)) if s in CATALOG))
+        provider = event.symbols if legacy else tuple(normalize_underlying(s.strip().upper()) for s in event.symbols if isinstance(s,str))
+        subjects = tuple(dict.fromkeys(s for s in (*provider, *extract_underlyings_from_text(text,legacy=legacy)) if s in CATALOG and not (legacy and s in ('MU','SMCI','BITCOIN','SILVER','DOW30'))))
     kind = next((k for k, pattern in _KINDS.items() if re.search(pattern, text, re.I)), 'other')
+    if not legacy:
+        if re.search(r'\bitem\s+4\.02\b',text,re.I) and event.tier=='sec':
+            kind='regulatory'
+        elif kind=='other':
+            kind=next((k for k,p in _EXTRA_KINDS.items() if re.search(p,text,re.I)), 'other')
     if event.source=='bls' and event.tier=='official' and re.search(r'\b(?:NFP|JOLTS|ECI)\b',event.title):
         kind = 'macro'
     score = _TIERS.get(event.tier,0) + (30 if kind != 'other' else 0) + (20 if subjects else 0)
-    if _NOISE.search(event.title):
+    if _NOISE.search(event.title) or not legacy and _EXTRA_NOISE.search(event.title):
         score -= 75
     if (event.tier == 'media' or (event.tier == 'sec' and (kind == 'other' or not subjects))
             or (event.tier in ('wire','issuer') and not subjects and kind != 'macro')):
@@ -204,7 +222,8 @@ def ingest(db, events, now, cfg, *, return_new=False):
             common = tokens & other
             similarity = len(common)/len(tokens | other)
             same_subject = bool(set(subjects) & set(c.subjects))
-            if same_ref or title == original or (len(common)>=4 and ((similarity>=.55 and (h^simhash(original)).bit_count()<=24)
+            matching_topics = set(_TOPIC.findall(title)) == set(_TOPIC.findall(original))
+            if same_ref or title == original or (matching_topics and bool(subjects)==bool(c.subjects) and len(common)>=4 and ((similarity>=.55 and (h^simhash(original)).bit_count()<=24)
                                                   or (same_subject and similarity>=.40 and (h^simhash(original)).bit_count()<=20))):
                 match = c
                 break

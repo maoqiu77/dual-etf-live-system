@@ -55,6 +55,15 @@ async page => {
           expect(d.baseline===7 && d.profiles===8 && d.funnel.includes('低分跳过 80'),'scoreboard and funnel');
           expect(d.cards.some(s=>s.includes('GDP') && s.includes('2.4%') && !s.includes('0.4%')) &&
                  d.cards.some(s=>s.includes('PCE') && s.includes('0.4%') && !s.includes('2.4%')),'separate releases');
+          const research=page.locator('#ai-research-analytics');
+          expect((await research.textContent()).includes('不占正常模拟仓位与资金'),'shadow isolation label');
+          await click('ai-research-windows','近 7 个交易日');
+          expect((await page.locator('#ai-research-note').textContent()).includes('73'),'research range switch');
+          expect(await research.locator('#ai-research-arms tbody tr').count()===7,'seven isolated arms');
+          expect(await research.locator('#ai-research-curve svg polyline').count()===7,'seven equity lines');
+          expect(await research.locator('#ai-research-rejections tbody tr').count()===1,'veto ranking');
+          expect(await research.locator('#ai-research-sources tbody tr').count()===1,'source quality');
+          await click('ai-research-windows','今日');
           expect(await rows.count()===12,'all catalysts');
           await calendar('官方 30 天');
           const values = await rows.evaluateAll(rs=>rs.map(r=>[...r.cells].slice(1).map(t=>t.innerText).join('')));

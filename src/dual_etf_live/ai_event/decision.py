@@ -1,5 +1,5 @@
 """Deterministic gates; models never select prices, quantities or ETF symbols."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 
@@ -144,7 +144,11 @@ def assess_asset_price(underlying,direction,publication,quote_fetcher,bar_fetche
     return price,q,''
 
 
-def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_fetcher, cfg, forbidden_tickers, now):
+def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_fetcher, cfg, forbidden_tickers, now, *, diagnostics_out=None):
+    facts = diagnostics_out
+    rr_facts = None
+    if facts is not None:
+        facts.update(macro_regime=macro.regime,macro_penalty=macro.penalty,macro_directions=macro.directions,macro_max_days=macro.max_days)
     def watch(reason,**values):
         return TradePlan(cluster.id,now,reason=reason,**values)
     if cluster.parent_id:
@@ -162,6 +166,8 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
     if not verification.verified or verification.confidence<cfg.analysis.min_confidence:
         return watch('NOT_VERIFIED')
     if analysis.stance=='WATCH' or analysis.confidence<cfg.analysis.min_confidence:
+        if facts is not None:
+            facts.update(rejection_threshold=cfg.analysis.min_confidence,rejection_actual=analysis.confidence)
         return watch('ANALYSIS_WATCH')
     if not rth(now):
         return watch('WAIT_FOR_RTH')
@@ -183,11 +189,19 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
     rr_veto = None
     for a in sorted(analysis.assets,key=lambda x:x.strength*x.confidence,reverse=True)[:5]:
         details = dict(underlying=a.underlying,direction=a.direction)
+        if facts is not None:
+            for key in ('etf_ticker','bid','ask','bid_size','ask_size','spread_bps','quote_at','entry_limit',
+                        'target_price','stop_price','stop_limit_price','net_rr','underlying_price','rejection_threshold','rejection_actual'):
+                facts.pop(key,None)
+            facts.update(details)
         if a.direction!=analysis.stance:
             reason = 'STANCE_ASSET_MISMATCH'
             continue
         if a.direction not in macro.directions or min(a.confidence,analysis.confidence)-macro.penalty<cfg.analysis.min_confidence:
             reason = 'DIRECTION_OR_CONFIDENCE_VETO'
+            if facts is not None:
+                facts.update(rejection_threshold=cfg.analysis.min_confidence,
+                             rejection_actual=min(a.confidence,analysis.confidence)-macro.penalty)
             continue
         group = CATALOG.get(a.underlying,())
         if not group:
@@ -198,6 +212,10 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
             continue
         symbol = group[0].reference
         details['priced_in'] = price
+        if facts is not None:
+            facts['underlying_price'] = (q.bid_price+q.ask_price)/2
+            if price.status=='PRICED_IN':
+                facts.update(rejection_threshold=cfg.decision.priced_in_veto_threshold,rejection_actual=price.score)
         if price.status in ('PRICED_IN','INSUFFICIENT_DATA') or price.divergence:
             # Do not replace a vetoed top event thesis with a weaker correlated proxy.
             return watch('EVENT_PRICE_DIVERGENCE' if price.divergence else price.status,**details)
@@ -233,11 +251,18 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
             if not levels:
                 reason='RISK_REWARD_OR_LEVELS_VETO'
                 continue
+            if facts is not None:
+                quote_at = datetime.fromtimestamp(quote.quote_time_ms/1000,timezone.utc)
+                facts.update(etf_ticker=asset.ticker,bid=quote.bid_price,ask=quote.ask_price,
+                             bid_size=quote.bid_size,ask_size=quote.ask_size,spread_bps=quote.spread_bps,quote_at=quote_at,
+                             entry_limit=entry,target_price=levels[0],stop_price=levels[1],stop_limit_price=levels[2],net_rr=levels[3])
             if levels[3]+1e-9<cfg.decision.min_rr_ratio:
                 reason='RR_BELOW_MINIMUM'
                 # Keep the highest-ranked failed check for the WATCH record.
                 # A subsequent eligible ETF can still pass all the normal gates.
                 if rr_veto is None:
+                    if facts is not None:
+                        rr_facts = dict(facts,rejection_threshold=cfg.decision.min_rr_ratio,rejection_actual=levels[3])
                     rr_veto=watch(reason,**details,ticker=asset.ticker,leverage=asset.leverage,rr=levels[3],
                                   rr_minimum=cfg.decision.min_rr_ratio,rr_spread_bps=quote.spread_bps,
                                   rr_buffer_pct=cfg.decision.stop_limit_buffer_pct if cfg.execution.stop_order_type=='STOP_LIMIT' else None,
@@ -254,4 +279,7 @@ def build_trade_plan(cluster, analysis, verification, macro, quote_fetcher, bar_
                              underlying_stop=us,etf_tp_pct=et,etf_sl_pct=es,stop_order_type=cfg.execution.stop_order_type)
         if waiting_timing and reason=='NO_LIQUID_ETF_OR_ENTRY':
             return watch('WAIT_FOR_ENTRY_TIMING',**details)
+    if facts is not None and rr_facts is not None:
+        facts.clear()
+        facts.update(rr_facts)
     return rr_veto or watch(reason,**details)

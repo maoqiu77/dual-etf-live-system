@@ -52,6 +52,22 @@ def cases(base,baseline):
                                  by_state=dict(ANALYZED=7,AWAITING_EVIDENCE=3,LOW_SCORE=80,EXPIRED=30)),
               latest_backtest=dict(dataset='SYNTHETIC_DEMO_FIXTURE',results=[dict(latency_minutes=15,trades=5,
                   priced_in=3,unfilled=1,unresolved=0,level_vetoes=dict(RR_BELOW_MINIMUM=2),net_pnl_usd=1.2)]))
+    from dual_etf_live.ai_event.shadow_sim import SHADOW_ARMS
+    cohort=dict(candidates=3,passed=2,filled=1,pass_pct=66.67,fill_pct=33.33,pnl_usd=-.4,win_rate_pct=0)
+    metrics=dict(net_pnl_usd=.7,closed=2,missing=1,unresolved=0,stop_pending=1,max_drawdown_pct=-.27,
+                 series=[dict(date='2026-12-30',cumulative_pnl_usd=-.5),dict(date='2026-12-31',cumulative_pnl_usd=.7)])
+    arm=dict(portfolio=metrics,single=metrics,attribution=dict(common_trades=1,added_trades=1,displaced_trades=0,
+         paired_delta_usd=.3,added_pnl_usd=.4,dropped_pnl_usd=0))
+    window=dict(raw_received=42,fresh=20,typed_and_mapped=7,unique_rule_clusters=3,score_bands={'45–54':6,'55–69':2},
+        paper_closed=1,observed_sessions=2,zero_entry_observed_sessions=1,entries_per_observed_session=.5,
+        by_side={'LONG':cohort,'SHORT':cohort},by_session={'rth':cohort,'outside':cohort},
+        rejections=[dict(reason='RR_BELOW_MINIMUM',count=2,settled_t3=1,mean_t3=1.2)])
+    rich['research_analytics']=dict(is_shadow_isolated=True,windows={'today':window,'7d':dict(window,raw_received=73),
+        '30d':window,'60d':window},shadow_arms={k:arm for k in SHADOW_ARMS},
+        reliability=dict(rating='INSUFFICIENT',shadow_signals=6,missing_pct=3.5,unresolved=1,stop_pending=1),
+        source_quality=[dict(source='alpaca',raw_received=8,fresh_pct=90.,duplicate_proxy_pct=5.,directional_events=2)],
+        rejected_followup=[dict(at=at,underlying='AAPL',direction='SHORT',reason='RR_BELOW_MINIMUM',t1=1.3,t3=-.2,
+            arms={SHADOW_ARMS[3]:dict(status='CLOSED',pnl_usd=-.3,mfe_pct=.8,mae_pct=-1.5)})])
     broken=dict(rich,live_enabled='false',schedule_unavailable=True,settings={},
                 official_schedule=[None,{},dict(title='FAKE_SCHEDULE',event_time='2027-01-10T10:00:00-05:00',
                                                 source_org='FED',source_url='https://example.org')],
@@ -64,7 +80,9 @@ def cases(base,baseline):
                 latest_backtest={'results':'broken'},scoreboard=dict(cohorts=[{}],by_timing=[{}],reviews=[
                     dict(postmortem=dict(variants={'BAD':dict(status='CLOSED',triggered=True)}))]),
                 research_baseline=dict(strict_pit=False,start_utc='broken',trading_days=1))
-    legacy=dict(rich,scoreboard=dict(summary={},by_timing=None,reviews=[None,{}]),
+    broken['research_analytics']=dict(is_shadow_isolated=True,windows={'today':dict(rejections=[None,{'reason':'<img>'}])},
+        shadow_arms={'A_BASELINE': {'portfolio':{'series':[{'date':{},'cumulative_pnl_usd':[]}]}}},source_quality=[{'source':'<img>'}])
+    legacy=dict(rich,research_analytics=None,scoreboard=dict(summary={},by_timing=None,reviews=[None,{}]),
                 research_baseline={**baseline,'candidate_comparison':None,'splits':None},
                 latest_backtest={'results':[None,{'latency_minutes':15}],'ablation':None},
                 watchlist=[],recent_catalysts=[],official_schedule=[])
@@ -73,6 +91,8 @@ def cases(base,baseline):
                 previous_value=longtext,daily_view=longtext,symbols=['LONGSYMBOL1234567890','SPY'],
                 source_url='https://'+('verylongsubdomain.'*6)+'example.com/news/article')],
                 watchlist=[dict(assets[0],rationale=longtext,pricing_hypothesis=longtext,risks=[longtext])])
+    stress['research_analytics']=dict(rich['research_analytics'],source_quality=[dict(source='X'*2000)],
+        rejected_followup=[dict(underlying='X'*2000,arms={SHADOW_ARMS[3]:dict(status='X'*2000)})])
     return dict(rich=rich,broken=broken,legacy=legacy,empty=base,stress=stress)
 
 

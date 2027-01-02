@@ -1,5 +1,6 @@
 """Continuously ingest independently from model/market and execution work."""
 from dataclasses import replace
+from inspect import Parameter, signature
 import json
 import logging
 from queue import Queue, Full
@@ -17,6 +18,7 @@ from .storage import dump, stamp
 from .paper_broker import PAPER_LOCK
 from .scoreboard import make_watchlist_outcome,make_plan_veto_outcome,settle_signal_outcomes,build_scoreboard_summary
 from .decision import build_trade_plan, assess_asset_price
+from .shadow_sim import ShadowStore, build_shadow_signal, settle_shadow_signals, simulate_shadow_portfolios
 from .config import resolve_ai_llm_config
 from .web_search import run_premarket_web_search,run_intraday_web_search
 from .etf_universe import CATALOG
@@ -26,6 +28,13 @@ from .dedup_filter import cluster_from_dict, rth, validate_event_freshness
 from .models import LatencyMetrics, MacroFilterResult, TradePlan, VerificationBundle
 from .sources import AlpacaNewsStreamSource, _SEC_LIMITER
 from .verifier import verify_event
+
+
+def _call_build_trade_plan(fn,*args,diagnostics_out=None):
+    if diagnostics_out is not None and any(p.name=='diagnostics_out' or p.kind==Parameter.VAR_KEYWORD
+                                            for p in signature(fn).parameters.values()):
+        return fn(*args,diagnostics_out=diagnostics_out)
+    return fn(*args)
 
 
 def utcnow():
@@ -38,7 +47,7 @@ def _analysis_from_dict(data):
 
 
 class EventTradingOrchestrator:
-    def __init__(self,store,cfg,secrets,registry,paper,*,market=None,executor=None,env='.env',mode='paper',alert=None,config_path=None,state_dir=None):
+    def __init__(self,store,cfg,secrets,registry,paper,*,market=None,executor=None,env='.env',mode='paper',alert=None,config_path=None,state_dir=None,shadow_store=None):
         self.store,self.cfg,self.secrets,self.registry,self.paper=store,cfg,secrets,registry,paper
         self.market,self.executor,self.env,self.mode=market,executor,env,mode
         self.notify=alert or (lambda *a:None)
@@ -62,6 +71,12 @@ class EventTradingOrchestrator:
         self._notified_keys = set()
         self._notice_queue = Queue(maxsize=128)
         self._daemon_running = False
+        self.shadow = shadow_store if mode=='paper' else None
+        if mode=='paper' and self.shadow is None:
+            try:
+                self.shadow = ShadowStore(store.path.with_name('ai_event_shadow.db'))
+            except Exception as exc:
+                logging.getLogger(__name__).warning('SHADOW_INIT_FAILED %s',type(exc).__name__)
 
     def _load_schedule(self,cfg):
         filename=cfg.monitor.schedule_file
@@ -315,8 +330,26 @@ class EventTradingOrchestrator:
                     forbidden=self.paper.risk_forbidden if self.paper else (),stats_out=stats)
                 scanned,skipped = stats['scanned'],stats['skipped_missing_data']
                 status,reason = ('COMPLETED' if scanned else 'NO_DUE_SAMPLES'),('MISSING_MARKET_BARS' if skipped else '')
+            if self.shadow is not None and self.market:
+                try:
+                    as_of = clock()
+                    settle_shadow_signals(self.shadow,self.market,as_of,forbidden=self.paper.risk_forbidden if self.paper else ())
+                    simulate_shadow_portfolios(self.shadow,now=as_of)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning('SHADOW_SETTLEMENT_FAILED %s',type(exc).__name__)
             return dict(status=status,ok=bool(self.market),settled=settled,pending=pending,scanned=scanned,skipped=skipped,
                         skip_reason=reason,summary=build_scoreboard_summary(self.store.all_signal_outcomes(-1))['summary'])
+
+    def _capture_shadow(self,cluster,verified,analysis,plan,verified_at,facts,dispatch):
+        if self.shadow is None:
+            return
+        try:
+            row = build_shadow_signal(cluster,verified,analysis,plan,self.cfg,verified_at=verified_at,diagnostics=facts,
+                forbidden=self.paper.risk_forbidden if self.paper else (),risk_veto_reason=dispatch.get('reason'))
+            if row is not None:
+                self.shadow.record_signal(row)
+        except Exception as exc:
+            logging.getLogger(__name__).warning('SHADOW_CAPTURE_FAILED %s',type(exc).__name__)
 
     def _track_plan(self,c,p):
         if self.mode!='paper' or not p.underlying or p.direction not in ('LONG','SHORT'):
@@ -348,7 +381,7 @@ class EventTradingOrchestrator:
         asset = AssetOpportunity(sym,x['direction'],x['strength'],x['confidence'],x['hold_days'],x['rationale'])
         a = EventAnalysis(e.title,asset.direction,asset.confidence,(ImpactPath(asset.rationale,('W1',)),),
                           (asset,),tuple(x['risks']),model,x['pricing_hypothesis'])
-        self.store.save_decision(c,v,a,TradePlan(key,now,reason='WAIT_FOR_RTH'),LatencyMetrics(),state='DEFERRED',upsert_cluster=True)
+        self.store.save_decision(c,v,a,TradePlan(key,now,reason='WAIT_FOR_RTH'),LatencyMetrics(),state='DEFERRED',upsert_cluster=True,market={'verified_at':stamp(now)} if self.shadow else None)
 
     def run_premarket_briefing(self,clock=utcnow,*,force=False,apply_actions=False):
         self._refresh_config()
@@ -411,11 +444,13 @@ class EventTradingOrchestrator:
             self.store.save_decision(cluster,VerificationBundle((),0.,False,'EXPIRED'),watch('EXPIRED'),p,LatencyMetrics(),state='EXPIRED')
             return p
         result = None
+        verified_at = None
         after_verify = time.monotonic()
         if not pending:
             verified=verify_event(cluster,now,self.cfg.filter,sec_user_agent=self.secrets.sec_edgar_user_agent,sec_limiter=self.sec_limiter)
             after_verify=time.monotonic()
             now=clock()
+            verified_at = now
             if self._can_intraday_web_search(cluster,now):
                 day = now.astimezone(TZ_ET).date().isoformat()
                 web = run_intraday_web_search(cluster,verified.evidence,now,self.env,self.secrets,self.cfg.web_search)
@@ -431,6 +466,7 @@ class EventTradingOrchestrator:
                         verified = VerificationBundle((),0.,False,web.error or 'WEB_SEARCH_NO_EVIDENCE')
                     self.store.record_briefing_run('intraday:'+cluster.id,'intraday_web_search',day,web.status,self._report(web,day),now,db=db)
         if pending:
+            verified_at = utcstamp(pending['completed_at'])
             verified = VerificationBundle(**pending['verification'])
             result = _analysis_from_dict(pending['analysis'])
             pub = utcstamp(pending['published_at'])
@@ -464,12 +500,13 @@ class EventTradingOrchestrator:
         after_ai=time.monotonic()
         now=clock()
         current = self.store.current_watchlist_map()
+        facts = {}
         if self.market and rth(now) and result.stance!='WATCH':
             try:
                 macro=self.market.macro_filter(now)
                 now=clock()  # Macro cache warm-up may take time; don't decide using an old clock.
-                p=build_trade_plan(cluster,result,verified,macro,self.market.quote,self.market.bars,
-                                   self.cfg,self.paper.risk_forbidden,now)
+                p=_call_build_trade_plan(build_trade_plan,cluster,result,verified,macro,self.market.quote,self.market.bars,
+                                   self.cfg,self.paper.risk_forbidden,now,diagnostics_out=facts if self.shadow else None)
             except Exception:
                 p=TradePlan(cluster.id,clock(),reason='MARKET_INPUT_UNAVAILABLE')
         else:
@@ -482,14 +519,17 @@ class EventTradingOrchestrator:
         elapsed=round(max(0,(clock()-publication).total_seconds())*1000) if publication else None
         latency=LatencyMetrics(min((ms for _,ms in sample_fresh),default=None),round((after_verify-started)*1000),
                                round((after_ai-after_verify)*1000),elapsed,backlog=not realtime_fresh)
-        p=self._submit_current(p,cluster,current,clock())
-        self.store.save_decision(cluster,verified,result,p,latency,upsert_cluster=bool(pending),state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
+        dispatch = {}
+        p=self._submit_current(p,cluster,current,clock(),dispatch_out=dispatch)
+        self.store.save_decision(cluster,verified,result,p,latency,upsert_cluster=bool(pending),
+            market={'verified_at':stamp(verified_at)} if self.shadow and verified_at is not None else None,state='DEFERRED' if p.reason in ('WAIT_FOR_RTH','WAIT_FOR_ENTRY_TIMING') else 'ANALYZED')
         self._track_plan(cluster,p)
+        self._capture_shadow(cluster,verified,result,p,verified_at,facts,dispatch)
         if pending:
             self.store.mark_pending_web_result(cluster.id,'APPLIED',clock())
         return p
 
-    def _submit_current(self,p,cluster,current,now):
+    def _submit_current(self,p,cluster,current,now,*,dispatch_out=None):
         from .decision import publication_is_fresh
         if p.action!='BUY':
             return p
@@ -498,6 +538,8 @@ class EventTradingOrchestrator:
         prior = current.get(p.underlying)
         expected = int(prior.get('version',0)) if prior else -1
         code = self._dispatch(p,now,expected_watchlist_version=expected)
+        if dispatch_out is not None and code != 'WORKING':
+            dispatch_out['reason'] = code
         if code in ('THESIS_SUPERSEDED','WATCHDOG_FROZEN'):
             return replace(p,action='WATCH',reason=code)
         return p
@@ -554,6 +596,8 @@ class EventTradingOrchestrator:
             c=cluster_from_dict(json.loads(raw))
             d=json.loads(info)
             v=VerificationBundle(**d['verification'])
+            verified_at = (d.get('market') or {}).get('verified_at')
+            facts = {}
             a=_analysis_from_dict(d['analysis'])
             pool = c.kind=='premarket_pool'
             if pool and now<get_execution_window(now.astimezone(TZ_ET).date()).market_open_utc+timedelta(minutes=5):
@@ -573,13 +617,16 @@ class EventTradingOrchestrator:
                 try:
                     still_fresh=publication_is_fresh(c,now,self.cfg)
                     macro=self.market.macro_filter(now) if still_fresh else MacroFilterResult('DATA_UNAVAILABLE')
-                    p=build_trade_plan(c,a,v,macro,self.market.quote,self.market.bars,self.cfg,self.paper.risk_forbidden,clock())
+                    p=_call_build_trade_plan(build_trade_plan,c,a,v,macro,self.market.quote,self.market.bars,self.cfg,self.paper.risk_forbidden,clock(),
+                                       diagnostics_out=facts if self.shadow else None)
                 except Exception:
                     p=TradePlan(c.id,clock(),reason='MARKET_INPUT_UNAVAILABLE')
             latency=LatencyMetrics(**d['latency'])
-            p=self._submit_current(p,c,current,clock())
-            self.store.save_decision(c,v,a,p,latency,state='DEFERRED' if p.reason=='WAIT_FOR_ENTRY_TIMING' else 'ANALYZED')
+            dispatch = {}
+            p=self._submit_current(p,c,current,clock(),dispatch_out=dispatch)
+            self.store.save_decision(c,v,a,p,latency,market=d.get('market'),state='DEFERRED' if p.reason=='WAIT_FOR_ENTRY_TIMING' else 'ANALYZED')
             self._track_plan(c,p)
+            self._capture_shadow(c,v,a,p,verified_at,facts,dispatch)
 
     def run_once(self,now=None):
         clock=(lambda: now) if now else utcnow

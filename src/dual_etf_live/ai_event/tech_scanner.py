@@ -1,0 +1,542 @@
+"""Read-only stock technicals on completed New York wall-time bars."""
+
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Mapping
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, time, timedelta, timezone
+from functools import lru_cache
+import math
+import re
+
+import pandas as pd
+
+from ..calendar_utils import NYSE, TZ_ET
+from .config import RadarConfig, normalize_radar_symbols
+
+UTC = timezone.utc
+DAY = timedelta(days=1)
+FOUR_HOURS = timedelta(hours=4)
+TRANSITIONS = ('added_bull', 'added_bear', 'exited_bull', 'exited_bear')
+_SESSIONS = (
+    ('PREMARKET_EARLY', '盘前早段', 'premarket_early_interval_minutes'),
+    ('PREMARKET_PEAK', '盘前重点时段', 'premarket_peak_interval_minutes'),
+    ('RTH', '常规交易', 'intraday_interval_minutes'),
+    ('AFTER_HOURS', '盘后', 'afterhours_interval_minutes'),
+    ('OVERNIGHT_OR_HOLIDAY', '夜间或休市', 'overnight_interval_minutes'),
+)
+_YF_ACCESS_DENIED = ContextVar('radar_yf_access_denied', default=False)
+_ACCESS_STATUS = frozenset((401, 403, 407, 423, 429, 451, 511))
+_ACCESS_TEXT = re.compile(
+    r'captcha|turnstile|verify (?:that )?you are human|challenge-platform|proof.of.work|'
+    r'cf-chl-|human verification|access denied|forbidden|unauthorized|'
+    r'permission denied|too many requests|rate[ -]?limit|proxy(?:error| (?:authentication|blocked))|'
+    r'invalid[ _-]?(?:token|credential)|token[ _-]?(?:expired|invalid)|'
+    r'authentication (?:failed|required)|login required|'
+    r'\b(?:http(?: error| status)?|status(?: code)?)[: =]+(?:401|403|407|423|429|451|511)\b', re.I,
+)
+
+
+def _et(day, hour, minute=0):
+    return datetime.combine(day, time(hour, minute), TZ_ET)
+
+
+def _now_et(now):
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        raise ValueError('scanner requires a timezone-aware datetime')
+    return now.astimezone(TZ_ET)
+
+
+@lru_cache(maxsize=12)
+def _market_days(year):
+    schedule = NYSE.schedule(f'{year-1}-09-01', f'{year+1}-02-01', start='pre', end='post')
+    return {day.date(): tuple(row[k].to_pydatetime().astimezone(TZ_ET)
+                              for k in ('market_open', 'market_close', 'post'))
+            for day, row in schedule.iterrows()}
+
+
+def market_session_bounds(now_utc):
+    """Return the session code and inclusive/exclusive ET phase boundaries."""
+    now = _now_et(now_utc)
+    day = now.date()
+    days = _market_days(day.year)
+    hours = days.get(day)
+    if hours:
+        regular_open, regular_close, _ = hours
+        edges = (_et(day, 4), _et(day, 7, 30), regular_open, regular_close, _et(day, 20))
+        for idx, (start, end) in enumerate(zip(edges, edges[1:])):
+            if start <= now < end:
+                return _SESSIONS[idx][0], start, end
+    past = next(d for d in reversed(days) if _et(d, 20) <= now)
+    future = next(d for d in days if now < _et(d, 4))
+    return _SESSIONS[-1][0], _et(past, 20), _et(future, 4)
+
+
+def classify_market_session(now_utc, radar_cfg=None):
+    """Return ``(code, label, cadence_minutes, next_checkpoint_et)``."""
+    now = _now_et(now_utc)
+    code, opened, closes = market_session_bounds(now)
+    _, label, field = next(item for item in _SESSIONS if item[0] == code)
+    cadence = getattr(radar_cfg or RadarConfig(), field)
+    interval = timedelta(minutes=cadence)
+    # Cadence uses elapsed time so the fall DST fold cannot duplicate a checkpoint.
+    start_utc = opened.astimezone(UTC)
+    elapsed = now.astimezone(UTC) - start_utc
+    next_tick = start_utc + (elapsed // interval + 1) * interval
+    return code, label, cadence, min(next_tick, closes.astimezone(UTC)).astimezone(TZ_ET)
+
+
+@dataclass(frozen=True)
+class _Bar:
+    start: datetime
+    end: datetime
+    opened: float
+    high: float
+    low: float
+    close: float
+
+
+class _Blocked(RuntimeError):
+    """Do not retry or switch endpoints/providers after access is denied."""
+
+
+class _Unavailable(RuntimeError):
+    pass
+
+
+def _blocked(exc):
+    status = getattr(getattr(exc, 'response', None), 'status_code', None)
+    return isinstance(exc, _Blocked) or status in _ACCESS_STATUS or bool(_ACCESS_TEXT.search(str(exc)))
+
+
+def _payload(response):
+    if isinstance(response, Mapping):  # Allows a pre-decoded injected client.
+        return response
+    status = getattr(response, 'status_code', None)
+    if status in _ACCESS_STATUS or (status is not None and 300 <= status < 400):
+        raise _Blocked()
+    if _ACCESS_TEXT.search(str(getattr(response, 'text', ''))[:8192]):
+        raise _Blocked()
+    if status != 200:
+        raise _Unavailable()
+    decoded = response.json()
+    if not isinstance(decoded, Mapping):
+        raise _Unavailable()
+    return decoded
+
+
+@lru_cache(maxsize=1)
+def _yf_session():
+    # The library's normal endpoint is used with a supported custom session so
+    # an access denial is raised *before* yfinance can retry by rotating cookies.
+    from curl_cffi.requests import Session
+
+    class StopOnDenied(Session):
+        def request(self, method, url, *args, **options):
+            if _YF_ACCESS_DENIED.get():
+                raise _Blocked()
+            options['allow_redirects'] = False
+            options['timeout'] = min(options.get('timeout') or 4, 4)
+            response = super().request(method, url, *args, **options)
+            if (response.status_code in _ACCESS_STATUS or 300 <= response.status_code < 400
+                    or _ACCESS_TEXT.search(response.text[:8192])):
+                _YF_ACCESS_DENIED.set(True)
+                raise _Blocked()
+            return response
+
+    # Keep the guard open: yfinance shares its HTTP session at module level.
+    return StopOnDenied()
+
+
+def _default_yf_fetcher(symbol, **kwargs):
+    import yfinance as yf
+
+    marker = _YF_ACCESS_DENIED.set(False)
+    try:
+        return yf.Ticker(symbol.replace('.', '-'), session=_yf_session()).history(
+            **kwargs, auto_adjust=False, actions=False, timeout=4, raise_errors=True,
+        )
+    finally:
+        # The SDK may translate an HTTP error during lookup into missing data.
+        denied = _YF_ACCESS_DENIED.get()
+        _YF_ACCESS_DENIED.reset(marker)
+        if denied:
+            raise _Blocked() from None
+
+
+def _number(value, *, positive=False):
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) and (not positive or result > 0) else None
+
+
+def _ms_time(value):
+    millis = _number(value, positive=True)
+    if millis is None:
+        return None
+    try:
+        return datetime.fromtimestamp(millis / 1000, UTC).astimezone(TZ_ET)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _bar(start, end, prices):
+    vals = [_number(value, positive=True) for value in prices]
+    if any(v is None for v in vals):
+        return None
+    opened, high, low, close = vals
+    if low <= min(opened, close) <= max(opened, close) <= high:
+        return _Bar(start, end, opened, high, low, close)
+    return None
+
+
+def _trade_window(stamp, days):
+    day = stamp.date()
+    hours = days.get(day)
+    return (_et(day, 4), hours[2]) if hours else None
+
+
+def _intraday_bar(stamp, prices, step, days, *, yahoo=False):
+    window = _trade_window(stamp, days)
+    if not window or not window[0] <= stamp < window[1]:
+        return None
+    end = min(stamp + step, window[1])
+    if yahoo:
+        # Yahoo 60m bars are separately anchored at the RTH/post-market
+        # boundaries, so 09:00/15:30 candles can be shorter than 60 minutes.
+        for edge in days[stamp.date()][:2]:
+            if stamp < edge < end:
+                end = edge
+    return _bar(stamp, end, prices)
+
+
+def _schwab_bars(raw, step, days):
+    result = []
+    candles = raw.get('candles', [])
+    if isinstance(candles, list):
+        for row in candles:
+            stamp = _ms_time(row.get('datetime')) if isinstance(row, Mapping) else None
+            if stamp is not None:
+                candle = _intraday_bar(stamp, (row.get(k) for k in ('open', 'high', 'low', 'close')), step, days)
+                if candle:
+                    result.append(candle)
+    return result
+
+
+def _yahoo_bars(frame, daily, days):
+    if not isinstance(frame, pd.DataFrame) or not isinstance(frame.index, pd.DatetimeIndex):
+        return []
+    names = ['Open', 'High', 'Low', 'Close']
+    if not all(k in frame for k in names):
+        return []
+    result = []
+    for idx, *prices in frame[names].itertuples(name=None):
+        if pd.isna(idx):
+            continue
+        if daily:
+            day = idx.tz_convert(TZ_ET).date() if idx.tzinfo else idx.date()
+            hours = days.get(day)
+            candle = _bar(*hours[:2], prices) if hours else None
+        elif idx.tzinfo is not None:
+            candle = _intraday_bar(idx.tz_convert(TZ_ET).to_pydatetime(), prices, timedelta(hours=1), days, yahoo=True)
+        else:
+            candle = None  # Cannot safely infer a timezone for point-in-time bars.
+        if candle:
+            result.append(candle)
+    return result
+
+
+def _unique_completed(bars, now):
+    by_start = {}
+    conflicts = set()
+    for row in bars:
+        if row.end <= now:
+            if row.start in by_start and by_start[row.start] != row:
+                conflicts.add(row.start)
+            by_start[row.start] = row
+    return [by_start[t] for t in sorted(by_start.keys() - conflicts)]
+
+
+def _bucket(stamp):
+    return _et(stamp.date(), stamp.hour // 4 * 4)
+
+
+def _four_hour_bars(bars, now, days, *, yahoo=False):
+    groups = defaultdict(list)
+    for row in bars:
+        start = _bucket(row.start)
+        if row.end <= start + FOUR_HOURS <= now:
+            groups[start].append(row)
+    result = []
+    for start, rows in sorted(groups.items()):
+        end = start + FOUR_HOURS
+        opened, closed = _trade_window(start, days)
+        covered_until, required_end = max(start, opened), min(end, closed)
+        if yahoo:
+            market_open, market_close, _ = days[start.date()]
+            # Yahoo's regular candles begin on the half hour. At 12 ET
+            # the candle spanning 11:30–12:30 belongs to neither bucket:
+            # assigning it to either side mixes prices across the boundary.
+            # Accept only the observed, complete candle intervals on each side.
+            if market_open < covered_until < market_close and market_open.minute:
+                covered_until += timedelta(minutes=market_open.minute)
+            if market_open < required_end < market_close and market_open.minute:
+                required_end -= timedelta(minutes=60 - market_open.minute)
+        for row in rows:
+            if row.start > covered_until:
+                break
+            covered_until = max(covered_until, row.end)
+        if covered_until >= required_end:
+            result.append(_Bar(start, end, rows[0].opened, max(r.high for r in rows),
+                               min(r.low for r in rows), rows[-1].close))
+    return result
+
+
+def _expected_close(now, days, daily):
+    dates = list(days)
+    index = bisect_left(dates, now.date())
+    for day in reversed(dates[:index + (now.date() in days)]):
+        if daily:
+            close = days[day][1]
+            if close <= now:
+                return close
+        else:
+            ends = (_et(day, hour) for hour in (20, 16, 12, 8))
+            if (close := next((v for v in ends if v <= now and v - FOUR_HOURS < days[day][2]), None)):
+                return close
+    raise ValueError('no previous market session in calendar')
+
+
+def _spans(n):
+    if n >= 105:
+        return 20, 50, 100
+    if n >= 52:
+        return 10, 20, 50
+    if n >= 36:
+        return 8, 20, 34
+    return None
+
+
+def _wilder(series, period=14):
+    avg = sum(series[:period]) / period
+    for value in series[period:]:
+        avg = (avg * (period - 1) + value) / period
+    return avg
+
+
+def _indicators(bars, spans):
+    close = pd.Series([bar.close for bar in bars], dtype=float)
+    fast, mid, slow = (float(close.ewm(span=n, adjust=False).mean().iloc[-1]) for n in spans)
+    moves = [b.close - a.close for a, b in zip(bars, bars[1:])]
+    gains = _wilder([max(v, 0) for v in moves])
+    losses = _wilder([max(-v, 0) for v in moves])
+    rsi = 100 - 100 / (1 + gains / losses) if losses else (100.0 if gains else 50.0)
+    atr = _wilder([max(b.high - b.low, abs(b.high - a.close), abs(b.low - a.close))
+                   for a, b in zip(bars, bars[1:])])
+    return fast, mid, slow, atr, rsi
+
+
+def _setup(price, fast, mid, atr, rsi, trend):
+    direction = {'BULL_ALIGNED': 1, 'BEAR_ALIGNED': -1}.get(trend)
+    if direction is None:
+        return 'NO_SETUP', '无明确形态'
+    distance = (price - fast) * direction
+    if distance > 1.75 * atr or (distance > 0.75 * atr and (rsi >= 75 if direction > 0 else rsi <= 25)):
+        return 'OVEREXTENDED', '偏离均线过远'
+    if abs(distance) <= 0.75 * atr and (price - mid) * direction >= 0:
+        return ('PULLBACK_WATCH', '观察回踩') if direction > 0 else ('REBOUND_WATCH', '观察反抽')
+    if distance >= 0:
+        return 'TREND_HOLD', '趋势延续观察'
+    return 'NO_SETUP', '无明确形态'
+
+
+def _quote(entry, now, session):
+    if not isinstance(entry, Mapping) or entry.get('realtime') is False:
+        return None, None
+    regular = entry.get('quote')
+    if not isinstance(regular, Mapping):
+        return None, None
+    extended = entry.get('extended')
+    candidates = []
+    for is_regular, q in ((True, regular), (False, extended)):
+        if isinstance(q, Mapping):
+            px = _number(q.get('lastPrice'), positive=True)
+            at = _ms_time(q.get('tradeTime') or q.get('quoteTime'))
+            if px is not None and at is not None and at <= now:
+                candidates.append((at, is_regular, px))
+    if not candidates:
+        return None, None
+    at, is_regular, px = max(candidates)
+    if session != 'OVERNIGHT_OR_HOLIDAY' and now - at > timedelta(minutes=15):
+        return None, None
+    base = _number(regular.get('closePrice'), positive=True)
+    pct = 100 * (px / base - 1) if base else None
+    if (reported := _number(regular.get('netPercentChange'))) is not None and is_regular:
+        pct = reported
+    return px, _number(pct)
+
+
+def _bar_day_pct(source_bars, price, anchor_day, days, *, daily):
+    if daily:
+        prev = next((b.close for b in reversed(source_bars) if b.start.date() < anchor_day), None)
+    else:
+        if anchor_day not in days:
+            return None
+        # For premarket, compare against the last regular-session close, not
+        # the prior evening's final extended quote.
+        previous_session = next(d for d in reversed(days) if d < anchor_day)
+        close_at = days[previous_session][1]
+        prev = next((b.close for b in reversed(source_bars) if b.end == close_at), None)
+    return _number(100 * (price / prev - 1)) if prev else None
+
+
+def _empty_row(symbol, quote):
+    return dict(symbol=symbol, data_source=None, bar_timeframe=None, bar_close_at=None,
+                last_price=quote[0], day_change_pct=quote[1], ema_fast=None, ema_mid=None,
+                ema_slow=None, atr14=None, atr14_pct=None, rsi14=None, trend='UNAVAILABLE',
+                setup='UNAVAILABLE', setup_label='数据不可用', stale=True, error='NO_DATA')
+
+
+def _analyze(symbol, source, raw, now, days, quote, *, daily=False):
+    source_bars = _unique_completed(raw, now)
+    if not source_bars:
+        return _empty_row(symbol, quote)
+    completed = source_bars if daily else _four_hour_bars(source_bars, now, days, yahoo=source == 'yfinance')
+    price, day_pct = quote
+    anchor_day = (now.date() if price is not None and now.date() in days and now.hour >= 4
+                  else source_bars[-1].start.date())
+    if price is None:
+        price = source_bars[-1].close
+    if day_pct is None:
+        day_pct = _bar_day_pct(source_bars, price, anchor_day, days, daily=daily)
+    row = _empty_row(symbol, (price, day_pct))
+    row.update(data_source=source, bar_timeframe='1D' if daily else '4H')
+    if not completed:
+        row.update(error='INCOMPLETE_BARS')
+        return row
+    close_at = completed[-1].end
+    stale = close_at < _expected_close(now, days, daily)
+    row.update(bar_close_at=close_at.isoformat(), stale=stale)
+    spans = _spans(len(completed))
+    if spans is None:
+        row['error'] = 'STALE_BARS' if stale else 'INSUFFICIENT_BARS'
+        return row
+    fast, mid, slow, atr, rsi = _indicators(completed, spans)
+    if not all(math.isfinite(x) for x in (fast, mid, slow, atr, rsi)):
+        row.update(error='INVALID_BARS')
+        return row
+    row.update(ema_fast=fast, ema_mid=mid, ema_slow=slow, atr14=atr, rsi14=rsi,
+               atr14_pct=_number(100 * atr / price), error='STALE_BARS' if stale else None)
+    if not stale:
+        trend = 'BULL_ALIGNED' if fast > mid > slow else 'BEAR_ALIGNED' if fast < mid < slow else 'NEUTRAL'
+        setup, label = _setup(price, fast, mid, atr, rsi, trend)
+        row.update(trend=trend, setup=setup, setup_label=label)
+    return row
+
+
+def _snapshot_rows(snapshot):
+    rows = snapshot.get('symbols', ()) if isinstance(snapshot, Mapping) else ()
+    if isinstance(rows, Mapping):
+        return {k: v for k, v in rows.items() if isinstance(v, Mapping)}
+    if isinstance(rows, (list, tuple)):
+        return {v['symbol']: v for v in rows if isinstance(v, Mapping) and isinstance(v.get('symbol'), str)}
+    return {}
+
+
+def diff_trend_changes(prev_snapshot, current_snapshot):
+    """Compare confirmed 4H observations; stale/empty rows never emit exits."""
+    changes = {key: [] for key in TRANSITIONS}
+    previous = _snapshot_rows(prev_snapshot)
+    for symbol, current in _snapshot_rows(current_snapshot).items():
+        prior = previous.get(symbol)
+        if not prior or prior.get('stale') or current.get('stale'):
+            continue
+        # Daily is a degraded display fallback, not comparable with a 4H signal.
+        if any(row.get('bar_timeframe', '4H') != '4H' for row in (prior, current)):
+            continue
+        before, after = prior.get('trend'), current.get('trend')
+        if ('UNAVAILABLE' in (before, after) or before is None or after is None or before == after):
+            continue
+        if before == 'BULL_ALIGNED':
+            changes['exited_bull'].append(symbol)
+        elif before == 'BEAR_ALIGNED':
+            changes['exited_bear'].append(symbol)
+        if after == 'BULL_ALIGNED':
+            changes['added_bull'].append(symbol)
+        elif after == 'BEAR_ALIGNED':
+            changes['added_bear'].append(symbol)
+    return changes
+
+
+def _best_row(rows):
+    def rank(row):
+        # Prefer usable fresh 4H, then usable fresh daily, then whichever
+        # source provides the strongest partial/stale observation.
+        return (row['trend'] != 'UNAVAILABLE', not row['stale'], row['ema_fast'] is not None,
+                row['bar_timeframe'] == '4H', row['bar_close_at'] or '')
+    return max(rows, key=rank)
+
+
+def scan_watchlist_technicals(symbols, now, *, schwab_client=None, prev_snapshot=None,
+                              allow_yfinance_fallback=True, yf_fetcher=None):
+    """Scan a watchlist; ``yf_fetcher`` accepts (symbol, **Ticker.history options)."""
+    symbols = normalize_radar_symbols(symbols)
+    now = _now_et(now)
+    now_utc = now.astimezone(UTC)
+    days = _market_days(now.year)
+    session, _, _, checkpoint = classify_market_session(now)
+    quotes = {}
+    schwab_blocked = yahoo_blocked = False
+    if schwab_client is not None:
+        try:
+            quotes = _payload(schwab_client.get_quotes(list(symbols)))
+        except Exception as exc:
+            schwab_blocked = _blocked(exc)
+    fetch = yf_fetcher or _default_yf_fetcher
+    rows = []
+    for symbol in symbols:
+        quote = _quote(quotes.get(symbol), now, session)
+        candidates = [_empty_row(symbol, quote)]
+        if schwab_client is not None and not schwab_blocked:
+            for method, mins, n_days in (('thirty', 30, 30), ('five', 5, 12)):
+                try:
+                    load = getattr(schwab_client, f'get_price_history_every_{method}_minutes')
+                    payload = _payload(load(symbol, start_datetime=now_utc - n_days * DAY,
+                                            end_datetime=now_utc, need_extended_hours_data=True))
+                    raw = _schwab_bars(payload, timedelta(minutes=mins), days)
+                    row = _analyze(symbol, 'schwab', raw, now, days, quote)
+                    candidates.append(row)
+                    if row['trend'] != 'UNAVAILABLE':
+                        break
+                except Exception as exc:
+                    if _blocked(exc):
+                        schwab_blocked = True
+                        break
+        if (allow_yfinance_fallback and not schwab_blocked and not yahoo_blocked
+                and not any(r['trend'] != 'UNAVAILABLE' for r in candidates)):
+            for interval, n_days, prepost in (('60m', 60, True), ('1d', 90, False)):
+                try:
+                    daily = interval == '1d'
+                    # Offset the 60-day limit by one minute for network latency.
+                    start = now_utc - n_days * DAY + timedelta(minutes=1)
+                    frame = fetch(symbol, interval=interval, start=start, end=now_utc, prepost=prepost)
+                    row = _analyze(symbol, 'yfinance', _yahoo_bars(frame, daily, days), now, days, quote, daily=daily)
+                    candidates.append(row)
+                    if row['trend'] != 'UNAVAILABLE':
+                        break
+                except Exception as exc:
+                    if _blocked(exc):
+                        yahoo_blocked = True
+                        break
+        row = _best_row(candidates)
+        if row['trend'] == 'UNAVAILABLE' and (schwab_blocked or yahoo_blocked):
+            row['error'] = 'ACCESS_BLOCKED'
+        rows.append(row)
+    snapshot = dict(scanned_at=now_utc.isoformat(), session=session, next_checkpoint_et=checkpoint.isoformat(), symbols=rows)
+    snapshot['trend_changes'] = diff_trend_changes(prev_snapshot, snapshot)
+    return snapshot

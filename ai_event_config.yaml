@@ -48,15 +48,31 @@ backtest:
 web_search:
   enabled: true
   model: gpt-6.3-astra
-  timeout_seconds: 90.0
+  timeout_seconds: 120.0
   premarket_enabled: true
   premarket_time_et: "08:40"
   premarket_lookback_hours: 48
   premarket_lookahead_days: 7
   intraday_enabled: true
   intraday_min_score: 70
-  calls_per_hour: 4
-  calls_per_day: 12
+  calls_per_hour: 12
+  calls_per_day: 96
   ticker_cooldown_minutes: 20
   reversal_policy: close_only
   reversal_min_confidence: 0.75
+# 语义研究与观察用途，不发出订单。
+radar:
+  enabled: true
+  watchlist_symbols: [NVDA, TSLA, AAPL, MSFT, AMZN, GOOGL, META, AMD, AVGO, ASML, MU, PLTR, VRT, VST, COIN, MSTR, SOFI, RIVN, NIO, CRCL]
+  tech_interval_active_minutes: 5
+  tech_interval_idle_minutes: 30
+  premarket_early_interval_minutes: 30
+  premarket_peak_interval_minutes: 15
+  intraday_interval_minutes: 15
+  afterhours_interval_minutes: 20
+  overnight_interval_minutes: 90
+  release_burst_delay_minutes: 2
+  min_trigger_cooldown_minutes: 5
+  allow_yfinance_fallback: true
+  notify_major_risk: true
+  notify_trend_changes: true

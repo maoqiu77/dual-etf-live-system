@@ -14,6 +14,28 @@ from dotenv import dotenv_values
 import yaml
 
 LIVE_FLAG = 'AI_EVENT_LIVE_TRADING_ENABLED'
+DEFAULT_RADAR_SYMBOLS = (
+    'NVDA', 'TSLA', 'AAPL', 'MSFT', 'AMZN', 'GOOGL', 'META', 'AMD', 'AVGO', 'ASML',
+    'MU', 'PLTR', 'VRT', 'VST', 'COIN', 'MSTR', 'SOFI', 'RIVN', 'NIO', 'CRCL',
+)
+RADAR_AI_INTERVAL_FIELDS = (
+    'premarket_early_interval_minutes', 'premarket_peak_interval_minutes',
+    'intraday_interval_minutes', 'afterhours_interval_minutes', 'overnight_interval_minutes',
+)
+_TICKER = re.compile(r'[A-Z][A-Z0-9.-]{0,9}')
+
+
+def normalize_radar_symbols(value):
+    if not isinstance(value, (list, tuple)) or not 1 <= len(value) <= 40:
+        raise ValueError('雷达自选股须提供 1–40 个股票代码')
+    symbols = []
+    for token in value:
+        symbol = token.strip().upper() if isinstance(token, str) and token.isascii() else ''
+        if not _TICKER.fullmatch(symbol):
+            raise ValueError('雷达自选股含无效股票代码')
+        if symbol not in symbols:
+            symbols.append(symbol)
+    return tuple(symbols)
 
 
 @dataclass(frozen=True)
@@ -102,6 +124,24 @@ class WebSearchConfig:
 
 
 @dataclass(frozen=True)
+class RadarConfig:
+    enabled: bool = False
+    watchlist_symbols: tuple = DEFAULT_RADAR_SYMBOLS
+    tech_interval_active_minutes: int = 5
+    tech_interval_idle_minutes: int = 30
+    premarket_early_interval_minutes: int = 30
+    premarket_peak_interval_minutes: int = 15
+    intraday_interval_minutes: int = 15
+    afterhours_interval_minutes: int = 20
+    overnight_interval_minutes: int = 90
+    release_burst_delay_minutes: int = 2
+    min_trigger_cooldown_minutes: int = 5
+    allow_yfinance_fallback: bool = True
+    notify_major_risk: bool = True
+    notify_trend_changes: bool = True
+
+
+@dataclass(frozen=True)
 class AiEventConfig:
     web_search: WebSearchConfig = WebSearchConfig()
     mode: str = 'paper'
@@ -112,6 +152,7 @@ class AiEventConfig:
     risk: RiskConfig = RiskConfig()
     execution: ExecutionConfig = ExecutionConfig()
     backtest: BacktestConfig = BacktestConfig()
+    radar: RadarConfig = RadarConfig()
 
 
 @dataclass(frozen=True)
@@ -196,7 +237,9 @@ def _parse(raw, cls):
         t = allowed[k]
         if t is float and type(v) in (float, int) and math.isfinite(v):
             continue
-        if t not in (float, int, str, bool):
+        if cls is RadarConfig and k == 'watchlist_symbols':
+            raw = {**raw, k: normalize_radar_symbols(v)}
+        elif t not in (float, int, str, bool):
             raw = {**raw, k: _parse(v, t)}
         elif t is float or type(v) is not t:
             raise ValueError(f'{cls.__name__}.{k}: 类型或数值错误')
@@ -206,12 +249,19 @@ def _parse(raw, cls):
 def _validate_config_dict(raw):
     c = _parse(raw, AiEventConfig)
     m, f, a, d, r, e, b = c.monitor, c.filter, c.analysis, c.decision, c.risk, c.execution, c.backtest
+    radar = c.radar
+    if not (all(5 <= getattr(radar, fld) <= 240 for fld in RADAR_AI_INTERVAL_FIELDS)
+            and 1 <= radar.tech_interval_active_minutes <= 120
+            and 1 <= radar.tech_interval_idle_minutes <= 120
+            and 0 <= radar.release_burst_delay_minutes <= 15
+            and 1 <= radar.min_trigger_cooldown_minutes <= 30):
+        raise ValueError('雷达间隔配置超出允许范围')
     w = c.web_search
-    if not (is_valid_model_id(w.model) and 75 <= w.timeout_seconds <= 90
+    if not (is_valid_model_id(w.model) and 60 <= w.timeout_seconds <= 180
             and re.fullmatch(r'0[78]:[0-5][0-9]|09:[01][0-9]|09:20',w.premarket_time_et)
             and 1 <= w.premarket_lookback_hours <= 168 and 1 <= w.premarket_lookahead_days <= 14
             and 55 <= w.intraday_min_score <= 100 and 1 <= w.calls_per_hour <= min(w.calls_per_day,30)
-            and w.calls_per_day <= 60 and 1 <= w.ticker_cooldown_minutes <= 240
+            and w.calls_per_day <= 200 and 1 <= w.ticker_cooldown_minutes <= 240
             and w.reversal_policy in ('close_only','alert_only') and .5 <= w.reversal_min_confidence <= 1):
         raise ValueError('联网配置超出允许范围')
     if not (c.mode in ('paper', 'preview', 'live')
@@ -248,6 +298,8 @@ _EDITABLE = {
     'max_daily_trades':'risk', 'max_daily_underlyings':'risk', 'max_daily_loss_usd':'risk',
     'cooldown_minutes_per_ticker':'risk', 'stop_order_type':'execution',
     'trading_day_only':'monitor', 'preopen_minutes':'monitor',
+    **{name: 'radar' for name in (*RADAR_AI_INTERVAL_FIELDS, 'watchlist_symbols',
+                                 'tech_interval_active_minutes', 'notify_major_risk', 'notify_trend_changes')},
 }
 
 
@@ -342,6 +394,8 @@ def save_ai_event_settings(config_path, updates, lock_dir, *, state_dir=None):
         else:
             content = {**_read_overrides(state_dir), **updates}
             validated = _validate_config_dict(_merge_overrides(base, content))
+            if 'watchlist_symbols' in content:
+                content['watchlist_symbols'] = list(validated.radar.watchlist_symbols)
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         _atomic_yaml(path, content)
         return validated

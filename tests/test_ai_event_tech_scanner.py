@@ -1,0 +1,256 @@
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+import json
+
+import pandas as pd
+import pytest
+import yaml
+
+from dual_etf_live.ai_event.config import (
+    DEFAULT_RADAR_SYMBOLS, RadarConfig, load_ai_event_config, public_settings, save_ai_event_settings,
+)
+from dual_etf_live.ai_event.tech_scanner import (
+    classify_market_session, diff_trend_changes, scan_watchlist_technicals,
+)
+from dual_etf_live.calendar_utils import NYSE, TZ_ET
+
+
+UTC = timezone.utc
+EMPTY_CHANGES = dict(added_bull=[], added_bear=[], exited_bull=[], exited_bear=[])
+
+
+def _et(value):
+    return datetime.fromisoformat(value).replace(tzinfo=TZ_ET)
+
+
+def _ms(stamp):
+    return int(stamp.timestamp() * 1_000)
+
+
+def _make_candles(start, end, interval=30, *, sign=1):
+    rows = []
+    for day, hours in NYSE.schedule(start, end, start='pre', end='post').iterrows():
+        current = hours.pre.to_pydatetime()
+        post = hours.post.to_pydatetime()
+        while current < post:
+            close = 100 + sign * len(rows) * .01
+            rows.append(dict(datetime=_ms(current), open=close, high=close + .1, low=close - .1, close=close))
+            current += timedelta(minutes=interval)
+    return rows
+
+
+class _Schwab:
+    def __init__(self, bars30, bars5=None, quotes=None):
+        self.bars30, self.bars5 = bars30, bars5
+        self.quotes = quotes or {}
+        self.calls = []
+
+    def get_quotes(self, symbols):
+        self.calls.append(('quotes', symbols))
+        return self.quotes
+
+    def get_price_history_every_thirty_minutes(self, symbol, **kwargs):
+        self.calls.append(('30m', symbol, kwargs))
+        return self.bars30 if isinstance(self.bars30, _Response) else {'candles': self.bars30}
+
+    def get_price_history_every_five_minutes(self, symbol, **kwargs):
+        self.calls.append(('5m', symbol, kwargs))
+        return self.bars5 if isinstance(self.bars5, _Response) else {'candles': self.bars5 or []}
+
+
+class _Response:
+    def __init__(self, status_code, text=''):
+        self.status_code, self.text = status_code, text
+
+    def json(self):
+        return {'candles': []}
+
+
+def test_session_dst_and_early_close():
+    march = datetime(2025, 3, 7, 9, tzinfo=UTC)
+    monday = datetime(2025, 3, 10, 8, tzinfo=UTC)
+    assert classify_market_session(march)[0] == classify_market_session(monday)[0] == 'PREMARKET_EARLY'
+    assert classify_market_session(march)[3].isoformat() == '2025-03-07T04:30:00-05:00'
+    assert classify_market_session(monday)[3].isoformat() == '2025-03-10T04:30:00-04:00'
+    custom = replace(RadarConfig(), premarket_peak_interval_minutes=17)
+    assert classify_market_session(_et('2025-03-10T07:30'), custom)[2:] == (17, _et('2025-03-10T07:47'))
+    assert classify_market_session(_et('2025-03-10T09:29'), custom)[3] == _et('2025-03-10T09:30')
+    assert classify_market_session(_et('2025-11-28T12:59'))[0] == 'RTH'
+    assert classify_market_session(_et('2025-11-28T13:00'))[0] == 'AFTER_HOURS'
+    assert classify_market_session(_et('2025-11-28T20:00'))[0] == 'OVERNIGHT_OR_HOLIDAY'
+    assert classify_market_session(_et('2025-11-27T10:00'))[0] == 'OVERNIGHT_OR_HOLIDAY'
+    with pytest.raises(ValueError):
+        classify_market_session(datetime(2025, 11, 28, 9))
+
+
+def test_schwab_batch_quotes_completed_bars_and_dst():
+    now = _et('2025-03-10T12:05')
+    candles = _make_candles('2025-02-03', '2025-03-10')
+    # Make the still-open sub-bar large, and prove it cannot affect either
+    # completed 4H indicators or the fallback price for the unquoted symbol.
+    for candle in candles:
+        if candle['datetime'] >= _ms(_et('2025-03-10T12:00')):
+            candle.update(open=9_000, high=9_100, low=8_900, close=9_000)
+    quotes = {'NVDA': {'realtime': True, 'quote': {'lastPrice': 109, 'closePrice': 100,
+                                                 'tradeTime': _ms(now - timedelta(minutes=1))}}}
+    market = _Schwab(candles, quotes=quotes)
+    snapshot = scan_watchlist_technicals([' nvda ', 'AMD', 'NVDA'], now, schwab_client=market,
+                                        allow_yfinance_fallback=False)
+    assert market.calls == [('quotes', ['NVDA', 'AMD']), *[
+        ('30m', symbol, dict(start_datetime=now.astimezone(UTC) - timedelta(days=30),
+                             end_datetime=now.astimezone(UTC), need_extended_hours_data=True))
+        for symbol in ('NVDA', 'AMD')]]
+    assert snapshot['scanned_at'] == '2025-03-10T16:05:00+00:00'
+    assert snapshot['session'] == 'RTH'
+    assert snapshot['next_checkpoint_et'] == '2025-03-10T12:15:00-04:00'
+    assert snapshot['trend_changes'] == EMPTY_CHANGES
+    nvda, amd = snapshot['symbols']
+    assert nvda['last_price'] == 109 and nvda['day_change_pct'] == pytest.approx(9)
+    assert amd['last_price'] < 200 and amd['day_change_pct'] is not None
+    for row in snapshot['symbols']:
+        assert row['data_source'] == 'schwab' and row['bar_timeframe'] == '4H'
+        assert row['bar_close_at'] == '2025-03-10T12:00:00-04:00'
+        assert row['trend'] == 'BULL_ALIGNED' and not row['stale'] and row['error'] is None
+        assert row['ema_slow'] < row['ema_mid'] < row['ema_fast'] < 200
+        assert row['rsi14'] == 100 and row['atr14'] > 0
+    json.dumps(snapshot, allow_nan=False)
+
+
+def test_stale_partial_and_empty_do_not_fake_trend_exits():
+    now = _et('2025-03-10T12:31')
+    full = _make_candles('2025-02-14', '2025-03-10')
+    prior = scan_watchlist_technicals(['NVDA'], now, schwab_client=_Schwab(full), allow_yfinance_fallback=False)
+    assert prior['symbols'][0]['trend'] == 'BULL_ALIGNED'
+    partial = [row for row in full if row['datetime'] != _ms(_et('2025-03-10T11:30'))]
+    scan = scan_watchlist_technicals(['NVDA'], now, schwab_client=_Schwab(partial), prev_snapshot=prior,
+                                    allow_yfinance_fallback=False)
+    row = scan['symbols'][0]
+    assert row['bar_close_at'] == '2025-03-10T08:00:00-04:00'
+    assert row['ema_fast'] is not None and row['stale'] and row['error'] == 'STALE_BARS'
+    assert row['trend'] == row['setup'] == 'UNAVAILABLE'
+    assert scan['trend_changes'] == EMPTY_CHANGES
+    missing = scan_watchlist_technicals(['NVDA'], now, allow_yfinance_fallback=False, prev_snapshot=prior)
+    assert missing['trend_changes'] == EMPTY_CHANGES
+    assert missing['symbols'][0]['error'] == 'NO_DATA'
+    assert missing['symbols'][0]['last_price'] is None
+
+
+def test_30m_support_failure_falls_back_to_5m():
+    now = _et('2025-03-07T12:31')
+    market = _Schwab(_Response(400, 'Invalid frequency'), _make_candles('2025-02-24', '2025-03-07', 5, sign=-1))
+    row, = scan_watchlist_technicals(['AMD'], now, schwab_client=market, allow_yfinance_fallback=False)['symbols']
+    assert row['trend'] == 'BEAR_ALIGNED'
+    assert market.calls[-1][0:2] == ('5m', 'AMD')
+    assert market.calls[-1][-1]['start_datetime'] == now.astimezone(UTC) - timedelta(days=12)
+    assert market.calls[-1][-1]['need_extended_hours_data'] is True
+
+
+def _yf_frame(start, end, *, interval):
+    points = []
+    for day, hours in NYSE.schedule(start, end, start='pre', end='post').iterrows():
+        if interval == '1d':
+            points.append(day.tz_localize(TZ_ET))
+            continue
+        for a, b in zip(('pre', 'market_open', 'market_close'), ('market_open', 'market_close', 'post')):
+            points.extend(pd.date_range(hours[a], hours[b], freq='h', inclusive='left'))
+    values = [100 + i * .1 for i in range(len(points))]
+    return pd.DataFrame(dict(Open=values, High=[v + .2 for v in values], Low=[v - .2 for v in values], Close=values),
+                        index=pd.DatetimeIndex(points))
+
+
+def test_yahoo_hourly_off_session_and_half_hour_clipped_buckets():
+    now = _et('2025-03-10T12:15')
+    frame = _yf_frame('2025-01-15', '2025-03-10', interval='60m')
+    frame.loc[_et('2025-03-10T11:30'), :] = [9999, 10000, 9998, 9999]
+    calls = []
+
+    def fetch(symbol, **kwargs):
+        calls.append((symbol, kwargs))
+        return frame
+
+    row, = scan_watchlist_technicals(['TSLA'], now, yf_fetcher=fetch)['symbols']
+    assert len(calls) == 1
+    symbol, kwargs = calls[0]
+    assert symbol == 'TSLA' and kwargs['prepost'] and kwargs['interval'] == '60m'
+    assert kwargs['end'] - kwargs['start'] == timedelta(days=60, minutes=-1)
+    assert row['last_price'] < 200 and row['ema_fast'] < 200
+    assert row['trend'] == 'BULL_ALIGNED' and row['bar_timeframe'] == '4H'
+    assert row['bar_close_at'] == '2025-03-10T12:00:00-04:00'
+
+
+def test_yahoo_daily_fallback_excludes_unclosed_session():
+    now = _et('2025-03-10T12:31')
+    calls = []
+
+    def fetch(symbol, **kwargs):
+        calls.append(kwargs)
+        return (_yf_frame('2024-12-10', '2025-03-10', interval='1d')
+                if kwargs['interval'] == '1d' else pd.DataFrame())
+
+    row, = scan_watchlist_technicals(['TSLA'], now, yf_fetcher=fetch)['symbols']
+    assert [(c['interval'], c['prepost']) for c in calls] == [('60m', True), ('1d', False)]
+    assert row['data_source'] == 'yfinance' and row['bar_timeframe'] == '1D'
+    assert row['bar_close_at'] == '2025-03-07T16:00:00-05:00'
+    assert row['day_change_pct'] > 0 and not row['stale']
+
+
+@pytest.mark.parametrize('response', [_Response(403), _Response(429), _Response(503, 'Verify you are human')])
+def test_no_alternate_frequency_or_provider_after_access_block(response):
+    market = _Schwab(response)
+    fetched = []
+    result = scan_watchlist_technicals(['TSLA', 'NVDA'], _et('2025-03-10T12:31'), schwab_client=market,
+                                      yf_fetcher=lambda *_a, **_k: fetched.append('unexpected'))
+    assert [c[0] for c in market.calls] == ['quotes', '30m'] and not fetched
+    assert all(row['error'] == 'ACCESS_BLOCKED' for row in result['symbols'])
+
+
+def test_yahoo_challenge_prevents_daily_fallback_and_remaining_symbols():
+    calls = []
+
+    def fetch(symbol, **kwargs):
+        calls.append((symbol, kwargs['interval']))
+        raise RuntimeError('CAPTCHA verification required')
+
+    result = scan_watchlist_technicals(['NVDA', 'TSLA'], _et('2025-03-10T12:31'), yf_fetcher=fetch)
+    assert calls == [('NVDA', '60m')]
+    assert all(row['error'] == 'ACCESS_BLOCKED' for row in result['symbols'])
+
+
+def test_only_confirmed_same_timeframe_transitions():
+    def snapshot(values):
+        return {'symbols': [dict(symbol=sym, trend=trend, bar_timeframe=tf, stale=stale)
+                            for sym, trend, tf, stale in values]}
+
+    before = snapshot([('NVDA', 'BULL_ALIGNED', '4H', False), ('AMD', 'BEAR_ALIGNED', '4H', False),
+                       ('CRCL', 'BEAR_ALIGNED', '4H', True), ('COIN', 'BULL_ALIGNED', '4H', False)])
+    after = snapshot([('NVDA', 'BEAR_ALIGNED', '4H', False), ('AMD', 'NEUTRAL', '4H', False),
+                      ('CRCL', 'BULL_ALIGNED', '4H', False), ('COIN', 'BEAR_ALIGNED', '1D', False),
+                      ('TSLA', 'BULL_ALIGNED', '4H', False)])
+    assert diff_trend_changes(before, after) == dict(added_bull=[], added_bear=['NVDA'], exited_bull=['NVDA'],
+                                                    exited_bear=['AMD'])
+
+
+def test_config_bounds_normalization_and_persistence(tmp_path):
+    base = tmp_path / 'worker.yaml'
+    assert not load_ai_event_config(base).radar.enabled
+    assert load_ai_event_config(base).radar.watchlist_symbols == DEFAULT_RADAR_SYMBOLS
+    base.write_text('radar:\n  enabled: true\n  intraday_interval_minutes: 240\n'
+                    'web_search:\n  timeout_seconds: 180\n  calls_per_day: 200\n')
+    state_dir = tmp_path / 'state'
+    cfg = save_ai_event_settings(base, {'watchlist_symbols': (' msft ', 'nvda', 'MSFT', 'brk.b'),
+                                       'tech_interval_active_minutes': 1, 'notify_major_risk': False},
+                                 tmp_path, state_dir=state_dir)
+    assert load_ai_event_config(base, state_dir=state_dir) == cfg
+    assert public_settings(cfg)['watchlist_symbols'] == ('MSFT', 'NVDA', 'BRK.B')
+    assert yaml.safe_load((state_dir / 'ai_event_settings.yaml').read_text())['watchlist_symbols'] == ['MSFT', 'NVDA', 'BRK.B']
+    for key, value in [('watchlist_symbols', []), ('watchlist_symbols', ['A'] * 41),
+                       ('watchlist_symbols', ['A', 'A@B']), ('watchlist_symbols', ['ϹOIN']),
+                       ('watchlist_symbols', ['NIO', True]), ('watchlist_symbols', 'NVDA'),
+                       ('intraday_interval_minutes', 4), ('intraday_interval_minutes', 241),
+                       ('tech_interval_active_minutes', 121), ('notify_major_risk', 0)]:
+        with pytest.raises(ValueError):
+            save_ai_event_settings(base, {key: value}, tmp_path, state_dir=state_dir)
+    assert load_ai_event_config(base, state_dir=state_dir) == cfg
+    actual = load_ai_event_config()
+    assert actual.radar.enabled and actual.radar.watchlist_symbols == DEFAULT_RADAR_SYMBOLS
+    assert (actual.web_search.timeout_seconds, actual.web_search.calls_per_hour, actual.web_search.calls_per_day) == (120, 12, 96)
